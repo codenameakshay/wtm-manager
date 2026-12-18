@@ -19,7 +19,8 @@ use std::collections::VecDeque;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use crossterm::event::{self, Event};
@@ -40,6 +41,38 @@ use crate::worktree::{self, ListOptions};
 use app::{App, Effect, Msg};
 
 type Tui = Terminal<CrosstermBackend<io::Stderr>>;
+
+/// Poll timeout while background work (status list, detail load, fetch) is in
+/// flight, keeping background-result display latency under ~2ms.
+const POLL_ACTIVE: Duration = Duration::from_millis(2);
+/// Poll timeout when no background work is running (fewer idle wakeups).
+const POLL_IDLE: Duration = Duration::from_millis(250);
+
+fn poll_timeout(in_flight: usize) -> Duration {
+    if in_flight > 0 {
+        POLL_ACTIVE
+    } else {
+        POLL_IDLE
+    }
+}
+
+/// RAII counter guard for background TUI tasks. Acquired on the event-loop
+/// thread before spawning and moved into the worker so it drops (with
+/// `Release` ordering) only after the worker has sent its result or unwound.
+struct InFlightGuard(Arc<AtomicUsize>);
+
+impl InFlightGuard {
+    fn acquire(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
 
 /// Launch the interactive TUI. Returns after the terminal is fully restored;
 /// when the user picked a worktree to switch to, the cd file is written (or
@@ -99,8 +132,8 @@ pub fn run(global: &GlobalArgs) -> Result<()> {
 /// the model changed, then poll input. Returns the switch target, if any.
 ///
 /// Idle frames draw only when a key or a terminal resize changed something;
-/// polling still wakes every 100ms to drain status/detail channels, but a
-/// quiet poll with no queued input paints nothing.
+/// polling adapts between 2ms while background tasks are in flight (for low
+/// result latency) and 250ms when completely idle (to minimize wakeups).
 fn event_loop(
     app: &mut App,
     terminal: &mut Tui,
@@ -109,6 +142,7 @@ fn event_loop(
     pending: Vec<Effect>,
 ) -> Result<Option<PathBuf>> {
     let (tx, rx) = mpsc::channel::<Msg>();
+    let in_flight = Arc::new(AtomicUsize::new(0));
     let mut effects: VecDeque<Effect> = pending.into();
     let mut needs_draw = true;
 
@@ -120,7 +154,7 @@ fn event_loop(
                 Effect::Quit => return Ok(None),
                 Effect::Switch { path } => return Ok(Some(path)),
                 other => {
-                    if let Some(msg) = run_effect(other, terminal, ctx, config, &tx)? {
+                    if let Some(msg) = run_effect(other, terminal, ctx, config, &tx, &in_flight)? {
                         effects.extend(app.update(msg));
                     }
                     needs_draw = true;
@@ -142,7 +176,20 @@ fn event_loop(
             needs_draw = false;
         }
 
-        if event::poll(Duration::from_millis(100))? {
+        let active = in_flight.load(Ordering::Acquire);
+        if active == 0 {
+            // Workers send on `tx` before dropping their `InFlightGuard`
+            // (Release). If the last worker finished between the drain above
+            // and this Acquire load, its result is already queued in `rx` —
+            // pick it up immediately instead of sleeping for `POLL_IDLE`.
+            if let Ok(msg) = rx.try_recv() {
+                effects.extend(app.update(msg));
+                needs_draw = true;
+                continue;
+            }
+        }
+
+        if event::poll(poll_timeout(active))? {
             match event::read()? {
                 Event::Key(key) => {
                     effects.extend(app.update(Msg::Key(key)));
@@ -163,6 +210,7 @@ fn run_effect(
     ctx: &RepoContext,
     config: &Config,
     tx: &mpsc::Sender<Msg>,
+    in_flight: &Arc<AtomicUsize>,
 ) -> Result<Option<Msg>> {
     match effect {
         Effect::Quit | Effect::Switch { .. } => unreachable!("handled by the loop"),
@@ -173,7 +221,9 @@ fn run_effect(
             let ctx = ctx.clone();
             let configured = config.default_base.clone();
             let tx = tx.clone();
+            let guard = InFlightGuard::acquire(in_flight);
             std::thread::spawn(move || {
+                let _guard = guard;
                 let base = match worktree::listing_base(&ctx, configured.as_deref()) {
                     Ok(base) => base,
                     Err(e) => {
@@ -203,7 +253,9 @@ fn run_effect(
         }
         Effect::LoadDetails { generation, path } => {
             let tx = tx.clone();
+            let guard = InFlightGuard::acquire(in_flight);
             std::thread::spawn(move || {
+                let _guard = guard;
                 let details = worktree::details(&path);
                 let _ = tx.send(Msg::Details {
                     generation,
@@ -351,7 +403,9 @@ fn run_effect(
             // freezing until git returns.
             let ctx = ctx.clone();
             let tx = tx.clone();
+            let guard = InFlightGuard::acquire(in_flight);
             std::thread::spawn(move || {
+                let _guard = guard;
                 let msg = match fetch::fetch(&ctx, None) {
                     Ok(outcome) => Msg::ActionOutcome {
                         text: if outcome.updated_refs == 0 {
@@ -492,4 +546,35 @@ fn install_panic_hook() {
             previous(info);
         }));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poll_timeout_adapts_to_in_flight_work() {
+        assert_eq!(poll_timeout(0), POLL_IDLE);
+        assert_eq!(poll_timeout(1), POLL_ACTIVE);
+        assert_eq!(poll_timeout(4), POLL_ACTIVE);
+    }
+
+    #[test]
+    fn in_flight_guard_tracks_lifetime_and_panics() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        {
+            let _g1 = InFlightGuard::acquire(&counter);
+            let _g2 = InFlightGuard::acquire(&counter);
+            assert_eq!(counter.load(Ordering::Acquire), 2);
+        }
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+
+        let guard = InFlightGuard::acquire(&counter);
+        let handle = std::thread::spawn(move || {
+            let _guard = guard;
+            panic!("simulated worker panic");
+        });
+        assert!(handle.join().is_err());
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+    }
 }
