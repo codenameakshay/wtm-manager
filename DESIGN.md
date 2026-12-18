@@ -421,10 +421,11 @@ Key behaviors:
   destination exists (`DestinationExists`). Creation first attempts the native
   in-process fast path (`src/gitfast/create.rs`), which checks a strict safety
   gate (no executable `post-checkout`/`reference-transaction` hooks, no
-  `filter.*`, sparse-checkout, `worktreeConfig`, `reftable`, `sha256`,
+  sparse-checkout, `worktreeConfig`, `reftable`, `sha256`,
   `worktree.useRelativePaths`, `core.symlinks = false`, `core.autocrlf`/
-  `core.eol`, checkout-transforming `.gitattributes`, or `.gitmodules`/
-  gitlinks), creates the branch/admin files, materializes `pure_tracked`
+  `core.eol`, checkout-transforming `.gitattributes` — including `filter=...`
+  so inert global `[filter "lfs"]` configs never disable the fast path — or
+  `.gitmodules`/gitlinks), creates the branch/admin files, materializes `pure_tracked`
   subtrees via macOS APFS directory `clonefile(2)` (strictly excluding
   untracked/ignored/dirty files) and remaining blobs directly from the ODB,
   writes a stat-clean binary v2 index with `TREE` cache-tree + SHA-1 checksum,

@@ -332,7 +332,6 @@ fn check_safety_gate(
     let snapshot = cfg.snapshot().ok()?;
     let mut entries = snapshot.entries(None).ok()?;
 
-    let mut filters: HashMap<String, String> = HashMap::new();
     let mut extensions: HashMap<String, String> = HashMap::new();
     let mut sparse_checkout: Option<String> = None;
     let mut split_index: Option<String> = None;
@@ -355,9 +354,7 @@ fn check_safety_gate(
         let lower = name.to_ascii_lowercase();
         let val = entry.value().unwrap_or("").to_string();
 
-        if lower.starts_with("filter.") {
-            filters.insert(lower, val);
-        } else if lower.starts_with("extensions.") {
+        if lower.starts_with("extensions.") {
             extensions.insert(lower, val);
         } else {
             match lower.as_str() {
@@ -376,10 +373,6 @@ fn check_safety_gate(
                 _ => {}
             }
         }
-    }
-
-    if filters.values().any(|v| !v.is_empty()) {
-        return None;
     }
 
     if let Some(ver) = repo_format_version.as_deref() {
@@ -2499,14 +2492,13 @@ mod tests {
         git(&main, &["config", "--unset", "core.hooksPath"]);
 
         // 3. Config-based safety gates (`core.autocrlf`, `core.eol`, `core.symlinks=false`,
-        //    `core.sparseCheckout`, `worktree.useRelativePaths`, `filter.*`).
+        //    `core.sparseCheckout`, `worktree.useRelativePaths`).
         for (key, val) in [
             ("core.autocrlf", "true"),
             ("core.eol", "crlf"),
             ("core.symlinks", "false"),
             ("core.sparseCheckout", "true"),
             ("worktree.useRelativePaths", "true"),
-            ("filter.lfs.smudge", "git-lfs smudge -- %f"),
         ] {
             git(&main, &["config", key, val]);
             let res = try_create_worktree(
@@ -2526,7 +2518,38 @@ mod tests {
             git(&main, &["config", "--unset", key]);
         }
 
-        // 4. `.gitattributes` with `filter=...` or `eol=...` triggers fallback.
+        // 4. Global/included `[filter "lfs"]` WITHOUT `.gitattributes` is inert
+        //    in Git and must NOT disable the native fast path; adding a
+        //    `.gitattributes` rule with `filter=lfs` MUST trigger fallback.
+        let fake_global = tmp.path().join("fake-global.gitconfig");
+        fs::write(
+            &fake_global,
+            "[filter \"lfs\"]\n\tclean = git-lfs clean -- %f\n\tsmudge = git-lfs smudge -- %f\n\tprocess = git-lfs filter-process\n\trequired = true\n",
+        )
+        .unwrap();
+        git(
+            &main,
+            &["config", "include.path", fake_global.to_str().unwrap()],
+        );
+        let wt_lfs_inert = tmp.path().join("wt-lfs-inert");
+        let out_inert = try_create_worktree(
+            &ctx,
+            &repo,
+            &RepoConfig::load(&ctx.git_dir),
+            &wt_lfs_inert,
+            CreateMode::Detached,
+            head_oid,
+            None,
+        )
+        .unwrap();
+        assert!(
+            matches!(out_inert, NativeCreateOutcome::Created { .. }),
+            "inert [filter \"lfs\"] without .gitattributes must still use native fast path"
+        );
+        assert_eq!(git(&wt_lfs_inert, &["status", "--porcelain"]).trim(), "");
+        git(&wt_lfs_inert, &["fsck", "--full"]);
+
+        // 5. `.gitattributes` with `filter=...` triggers fallback.
         fs::write(main.join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
         git(&main, &["add", ".gitattributes"]);
         git(&main, &["commit", "-m", "add lfs attr"]);
@@ -2543,7 +2566,7 @@ mod tests {
         .unwrap();
         assert!(matches!(out2, NativeCreateOutcome::Fallback));
 
-        // 5. `.gitmodules` in target tree triggers fallback.
+        // 6. `.gitmodules` in target tree triggers fallback.
         fs::remove_file(main.join(".gitattributes")).unwrap();
         fs::write(main.join(".gitmodules"), "[submodule \"x\"]\n").unwrap();
         git(&main, &["add", "-A"]);

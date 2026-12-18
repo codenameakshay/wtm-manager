@@ -217,6 +217,56 @@ fn add_falls_back_on_gitattributes_eol_and_filter() {
 }
 
 #[test]
+fn add_handles_global_filter_lfs_config_with_and_without_gitattributes() {
+    let repo = TestRepo::new();
+    let global_cfg = repo.base().join("global-lfs.gitconfig");
+    fs::write(
+        &global_cfg,
+        concat!(
+            "[filter \"lfs\"]\n",
+            "\tclean = git-lfs clean -- %f\n",
+            "\tsmudge = git-lfs smudge -- %f\n",
+            "\tprocess = git-lfs filter-process\n",
+            "\trequired = true\n",
+            "[filter \"upper\"]\n",
+            "\tsmudge = tr a-z A-Z\n",
+            "\tclean = tr A-Z a-z\n",
+        ),
+    )
+    .unwrap();
+
+    // 1. Without `.gitattributes`, global `[filter "lfs"]` is inert and `wtm add`
+    //    succeeds cleanly via the native fast path.
+    repo.wtm()
+        .env("GIT_CONFIG_GLOBAL", &global_cfg)
+        .args(["add", "no-attrs"])
+        .assert()
+        .success();
+    let wt1 = canon(&repo.default_worktree_path("no-attrs"));
+    assert_eq!(repo.git(&wt1, &["status", "--porcelain"]).trim(), "");
+    repo.git(&wt1, &["fsck", "--full"]);
+
+    // 2. With `.gitattributes` assigning `filter=upper`, `wtm add` falls back
+    //    to `git` and the smudge filter transforms the checked-out bytes.
+    fs::write(repo.root().join(".gitattributes"), "*.up filter=upper\n").unwrap();
+    fs::write(repo.root().join("msg.up"), "hello world\n").unwrap();
+    repo.git(repo.root(), &["add", "."]);
+    repo.git(repo.root(), &["commit", "-m", "add filtered file"]);
+
+    repo.wtm()
+        .env("GIT_CONFIG_GLOBAL", &global_cfg)
+        .args(["add", "with-filter"])
+        .assert()
+        .success();
+    let wt2 = canon(&repo.default_worktree_path("with-filter"));
+    assert_eq!(
+        fs::read_to_string(wt2.join("msg.up")).unwrap(),
+        "HELLO WORLD\n",
+        "fallback to git must execute configured smudge filter from GIT_CONFIG_GLOBAL"
+    );
+}
+
+#[test]
 fn add_handles_slashed_non_ascii_and_registry_name_collisions() {
     let repo = TestRepo::new();
 

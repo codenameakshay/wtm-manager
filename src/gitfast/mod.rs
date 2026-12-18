@@ -16,9 +16,9 @@ pub(crate) mod refs;
 pub(crate) mod registry;
 pub(crate) mod status;
 
-/// Shared macOS `getattrlistbulk(2)` FFI declaration so all `gitfast` callers
-/// (`create`, `registry`, `status`) share one extern signature without
-/// `clashing_extern_declarations` warnings.
+// Shared macOS `getattrlistbulk(2)` FFI declaration so all `gitfast` callers
+// (`create`, `registry`, `status`) share one extern signature without
+// `clashing_extern_declarations` warnings.
 #[cfg(target_os = "macos")]
 extern "C" {
     pub(crate) fn getattrlistbulk(
