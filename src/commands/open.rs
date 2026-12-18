@@ -65,21 +65,10 @@ pub fn spawn_editor(config: &Config, path: &Path) -> Result<()> {
     // Literal commands can be checked without running them. Rich shell forms
     // (environment assignments, `$HOME`, `~`, command substitution) are left
     // to the same shell that launches them so valid expansion is not rejected.
-    if is_literal_program(&program) {
-        let preflight = Command::new("sh")
-            .arg("-c")
-            .arg("command -v -- \"$1\" >/dev/null 2>&1")
-            .arg("wtm-editor-check")
-            .arg(&program)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?;
-        if !preflight.success() {
-            return Err(Error::Config(format!(
-                "editor command is not available: {editor}"
-            )));
-        }
+    if is_literal_program(&program) && !preflight_program_available(&program)? {
+        return Err(Error::Config(format!(
+            "editor command is not available: {editor}"
+        )));
     }
 
     // `sh -c '<editor> "$0"' <path>` keeps paths with spaces intact without
@@ -93,6 +82,109 @@ pub fn spawn_editor(config: &Config, path: &Path) -> Result<()> {
         .stderr(Stdio::inherit())
         .spawn()?;
     Ok(())
+}
+
+fn preflight_program_available(program: &str) -> Result<bool> {
+    if has_shell_metachar(program) || is_posix_builtin(program) {
+        return preflight_via_shell(program);
+    }
+
+    if program.contains('/') {
+        return Ok(is_executable_file(Path::new(program)));
+    }
+
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return preflight_via_shell(program);
+    };
+
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = if dir.as_os_str().is_empty() {
+            Path::new(program).to_path_buf()
+        } else {
+            dir.join(program)
+        };
+        if is_executable_file(&candidate) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn preflight_via_shell(program: &str) -> Result<bool> {
+    let status = Command::new("sh")
+        .arg("-c")
+        .arg("command -v -- \"$1\" >/dev/null 2>&1")
+        .arg("wtm-editor-check")
+        .arg(program)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    Ok(status.success())
+}
+
+fn has_shell_metachar(program: &str) -> bool {
+    program.bytes().any(|b| {
+        matches!(
+            b,
+            b';' | b'|' | b'&' | b'(' | b')' | b'<' | b'>' | b'*' | b'?' | b'[' | b']' | b'\n'
+        )
+    })
+}
+
+fn is_posix_builtin(program: &str) -> bool {
+    matches!(
+        program,
+        ":" | "."
+            | "alias"
+            | "bg"
+            | "break"
+            | "cd"
+            | "command"
+            | "continue"
+            | "eval"
+            | "exec"
+            | "exit"
+            | "export"
+            | "false"
+            | "fc"
+            | "fg"
+            | "getopts"
+            | "hash"
+            | "jobs"
+            | "kill"
+            | "newgrp"
+            | "pwd"
+            | "read"
+            | "readonly"
+            | "return"
+            | "set"
+            | "shift"
+            | "times"
+            | "trap"
+            | "true"
+            | "type"
+            | "ulimit"
+            | "umask"
+            | "unalias"
+            | "unset"
+            | "wait"
+    )
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `cpath` is a valid NUL-terminated path string.
+    unsafe { libc::access(cpath.as_ptr(), libc::X_OK) == 0 }
 }
 
 fn is_literal_program(program: &str) -> bool {
@@ -180,7 +272,7 @@ fn env_nonempty(key: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{first_shell_word, is_literal_program};
+    use super::{first_shell_word, is_literal_program, preflight_program_available};
 
     #[test]
     fn editor_program_supports_arguments_and_quoted_paths() {
@@ -198,5 +290,29 @@ mod tests {
         assert!(!is_literal_program("~/bin/editor"));
         assert!(!is_literal_program("$HOME/bin/editor"));
         assert!(!is_literal_program("TERM=xterm-256color"));
+    }
+
+    #[test]
+    fn preflight_checks_executable_bit_path_and_builtins() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir_with_spaces = tmp.path().join("my tools");
+        std::fs::create_dir(&dir_with_spaces).unwrap();
+
+        let exec_file = dir_with_spaces.join("my editor");
+        std::fs::write(&exec_file, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&exec_file, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let non_exec = dir_with_spaces.join("not-exec");
+        std::fs::write(&non_exec, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert!(preflight_program_available(exec_file.to_str().unwrap()).unwrap());
+        assert!(!preflight_program_available(non_exec.to_str().unwrap()).unwrap());
+        assert!(!preflight_program_available(dir_with_spaces.to_str().unwrap()).unwrap());
+        assert!(!preflight_program_available("definitely-not-a-real-wtm-editor").unwrap());
+        assert!(preflight_program_available("sh").unwrap());
+        assert!(preflight_program_available(":").unwrap());
     }
 }

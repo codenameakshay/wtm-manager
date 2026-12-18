@@ -12,24 +12,30 @@ use crate::worktree;
 /// Deliberately never a picker.
 pub fn run(args: &PathArgs, global: &GlobalArgs) -> Result<()> {
     // No config needed here; keep startup lazy.
-    let ctx = repo::discover(global.repo.as_deref())?;
-    let path = match args.name.as_deref() {
-        Some(name) => worktree::find(&ctx, name)?.path,
-        None => {
-            let cwd = std::env::current_dir()?;
-            let discovered = if global.repo.is_none() {
-                git2::Repository::discover(&cwd)
-                    .ok()
-                    .and_then(|git_repo| git_repo.workdir().map(repo::canonicalize_lossy))
-            } else {
-                None
-            };
-            match discovered {
+    let path = match (args.name.as_deref(), global.repo.as_deref()) {
+        (None, None) => {
+            let (ctx, current_root) = repo::discover_with_current_root(None)?;
+            match current_root {
                 Some(root) => root,
-                None => match worktree::containing(&ctx, &cwd)? {
-                    Some(wt) => wt.path,
-                    None => ctx.main_root.clone(),
-                },
+                None => {
+                    let cwd = std::env::current_dir()?;
+                    match worktree::containing_light(&ctx, &cwd)? {
+                        Some(wt) => wt.path,
+                        None => ctx.main_root,
+                    }
+                }
+            }
+        }
+        (Some(name), repo_override) => {
+            let ctx = repo::discover(repo_override)?;
+            worktree::find_light(&ctx, name)?.path
+        }
+        (None, Some(repo_override)) => {
+            let ctx = repo::discover(Some(repo_override))?;
+            let cwd = std::env::current_dir()?;
+            match worktree::containing_light(&ctx, &cwd)? {
+                Some(wt) => wt.path,
+                None => ctx.main_root,
             }
         }
     };

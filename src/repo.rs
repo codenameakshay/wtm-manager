@@ -32,38 +32,165 @@ impl RepoContext {
 /// to the MAIN working tree even when invoked from inside a linked worktree or
 /// any subdirectory. Errors: RepoNotFound, BareRepo.
 pub fn discover(start: Option<&Path>) -> Result<RepoContext> {
+    discover_with_current_root(start).map(|(ctx, _)| ctx)
+}
+
+/// Discover the repository together with the canonical root of the specific
+/// working tree (main or linked) containing `start`.
+///
+/// Uses a pure-filesystem upward walk for normal repositories and linked
+/// worktrees, avoiding `libgit2` repository opens and config parsing on the
+/// hot path. Falls back to `git2::Repository::discover` when git environment
+/// overrides are present, when a directory looks bare or inside `.git/`, or
+/// for non-standard `.git` files (such as submodules or `--separate-git-dir`).
+pub(crate) fn discover_with_current_root(
+    start: Option<&Path>,
+) -> Result<(RepoContext, Option<PathBuf>)> {
     let start_path = match start {
         Some(p) => p.to_path_buf(),
         None => std::env::current_dir()?,
     };
 
-    let repo = git2::Repository::discover(&start_path)
-        .map_err(|_| Error::RepoNotFound(start_path.clone()))?;
+    if has_git_discovery_env() {
+        return discover_via_git2(&start_path);
+    }
 
-    let (main_root, git_dir) = if repo.is_worktree() {
+    let Ok(canon_start) = std::fs::canonicalize(&start_path) else {
+        return discover_via_git2(&start_path);
+    };
+    if !canon_start.is_dir() {
+        return discover_via_git2(&start_path);
+    }
+
+    for dir in canon_start.ancestors() {
+        let dot_git = dir.join(".git");
+        if let Ok(sym_meta) = std::fs::symlink_metadata(&dot_git) {
+            let is_symlink = sym_meta.file_type().is_symlink();
+            let meta = if is_symlink {
+                std::fs::metadata(&dot_git).ok()
+            } else {
+                Some(sym_meta)
+            };
+
+            if let Some(meta) = meta {
+                if meta.is_dir() {
+                    if dot_git.join("HEAD").is_file() {
+                        if dot_git.join("commondir").is_file() {
+                            return discover_via_git2(&start_path);
+                        }
+                        if dot_git.join("objects").is_dir() {
+                            let git_dir = if is_symlink {
+                                canonicalize_lossy(&dot_git)
+                            } else {
+                                dot_git
+                            };
+                            let main_root = dir.to_path_buf();
+                            let current_root = Some(main_root.clone());
+                            return Ok((build_context(main_root, git_dir), current_root));
+                        }
+                    }
+                } else if meta.is_file() {
+                    if let Some(gitdir_path) = parse_gitdir_file(&dot_git, dir) {
+                        if let Some(common_path) = read_commondir(&gitdir_path) {
+                            if gitdir_path.join("HEAD").is_file() {
+                                let git_dir = canonicalize_lossy(&common_path);
+                                if git_dir.join("HEAD").is_file() {
+                                    let main_root =
+                                        git_dir.parent().ok_or(Error::BareRepo)?.to_path_buf();
+                                    let current_root = Some(dir.to_path_buf());
+                                    return Ok((build_context(main_root, git_dir), current_root));
+                                }
+                            }
+                        }
+                    }
+                    // Submodule, `--separate-git-dir`, or broken `.git` file:
+                    // delegate to libgit2 for exact compatibility.
+                    return discover_via_git2(&start_path);
+                }
+            }
+        }
+
+        // Bare repository root or invocation from inside `.git/` / `.git/worktrees/<name>`:
+        // preserve exact `Error::BareRepo` and inside-`.git` behavior via libgit2.
+        if dir.join("HEAD").is_file()
+            && (dir.join("objects").is_dir() || dir.join("commondir").is_file())
+        {
+            return discover_via_git2(&start_path);
+        }
+    }
+
+    Err(Error::RepoNotFound(start_path))
+}
+
+fn has_git_discovery_env() -> bool {
+    std::env::var_os("GIT_DIR").is_some()
+        || std::env::var_os("GIT_WORK_TREE").is_some()
+        || std::env::var_os("GIT_CEILING_DIRECTORIES").is_some()
+}
+
+fn discover_via_git2(start_path: &Path) -> Result<(RepoContext, Option<PathBuf>)> {
+    let repo = git2::Repository::discover(start_path)
+        .map_err(|_| Error::RepoNotFound(start_path.to_path_buf()))?;
+
+    let (main_root, git_dir, current_root) = if repo.is_worktree() {
         // For a linked worktree, the common dir is the main repository's
         // .git directory; the main working tree root is its parent.
         let git_dir = canonicalize_lossy(repo.commondir());
         let main_root = git_dir.parent().ok_or(Error::BareRepo)?.to_path_buf();
-        (main_root, git_dir)
+        let current_root = repo.workdir().map(canonicalize_lossy);
+        (main_root, git_dir, current_root)
     } else {
         let workdir = repo.workdir().ok_or(Error::BareRepo)?;
-        (
-            canonicalize_lossy(workdir),
-            canonicalize_lossy(repo.commondir()),
-        )
+        let main_root = canonicalize_lossy(workdir);
+        let git_dir = canonicalize_lossy(repo.commondir());
+        (main_root.clone(), git_dir, Some(main_root))
     };
 
+    Ok((build_context(main_root, git_dir), current_root))
+}
+
+fn build_context(main_root: PathBuf, git_dir: PathBuf) -> RepoContext {
     let repo_name = main_root
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "repo".to_string());
 
-    Ok(RepoContext {
+    RepoContext {
         main_root,
         git_dir,
         repo_name,
-    })
+    }
+}
+
+/// Parse a `.git` file containing `gitdir: <path>`, resolving relative paths
+/// against `worktree_dir`.
+pub(crate) fn parse_gitdir_file(dot_git: &Path, worktree_dir: &Path) -> Option<PathBuf> {
+    let content = std::fs::read_to_string(dot_git).ok()?;
+    let first_line = content.lines().next()?;
+    let raw = first_line.strip_prefix("gitdir:")?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    Some(resolve_relative(worktree_dir, raw))
+}
+
+/// Read `<gitdir>/commondir`, resolving relative paths against `gitdir`.
+pub(crate) fn read_commondir(gitdir: &Path) -> Option<PathBuf> {
+    let content = std::fs::read_to_string(gitdir.join("commondir")).ok()?;
+    let raw = content.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    Some(resolve_relative(gitdir, raw))
+}
+
+pub(crate) fn resolve_relative(base: &Path, target: &str) -> PathBuf {
+    let path = Path::new(target);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    }
 }
 
 /// Canonicalize when possible (resolves macOS `/tmp` vs `/private/tmp`,
@@ -144,6 +271,83 @@ mod tests {
     fn missing_repository_is_reported() {
         let tmp = tempfile::TempDir::new().unwrap();
         let err = discover(Some(tmp.path())).unwrap_err();
+        assert!(matches!(err, Error::RepoNotFound(_)), "got: {err}");
+    }
+
+    #[test]
+    fn discover_with_current_root_handles_linked_nested_and_symlinked_dirs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let main = tmp.path().join("main");
+        init_repo(&main);
+        let canon_main = fs::canonicalize(&main).unwrap();
+
+        let (ctx, cur) = discover_with_current_root(Some(&main)).unwrap();
+        assert_eq!(ctx.main_root, canon_main);
+        assert_eq!(cur.as_deref(), Some(canon_main.as_path()));
+
+        // Linked worktree outside main.
+        let wt = tmp.path().join("wts").join("feat");
+        git(
+            &main,
+            &["worktree", "add", "-b", "feat", wt.to_str().unwrap()],
+        );
+        let sub = wt.join("a").join("b");
+        fs::create_dir_all(&sub).unwrap();
+        let canon_wt = fs::canonicalize(&wt).unwrap();
+
+        let (ctx, cur) = discover_with_current_root(Some(&sub)).unwrap();
+        assert_eq!(ctx.main_root, canon_main);
+        assert_eq!(cur.as_deref(), Some(canon_wt.as_path()));
+
+        // Nested linked worktree inside main (e.g. `.claude/worktrees/agent`).
+        let nested = main.join(".claude").join("worktrees").join("agent");
+        git(
+            &main,
+            &["worktree", "add", "-b", "agent", nested.to_str().unwrap()],
+        );
+        let nested_sub = nested.join("deep");
+        fs::create_dir_all(&nested_sub).unwrap();
+        let canon_nested = fs::canonicalize(&nested).unwrap();
+
+        let (ctx, cur) = discover_with_current_root(Some(&nested_sub)).unwrap();
+        assert_eq!(ctx.main_root, canon_main);
+        assert_eq!(cur.as_deref(), Some(canon_nested.as_path()));
+
+        // Symlink pointing into a linked worktree subdir resolves cleanly.
+        let link = tmp.path().join("sym-sub");
+        std::os::unix::fs::symlink(&sub, &link).unwrap();
+        let (ctx, cur) = discover_with_current_root(Some(&link)).unwrap();
+        assert_eq!(ctx.main_root, canon_main);
+        assert_eq!(cur.as_deref(), Some(canon_wt.as_path()));
+    }
+
+    #[test]
+    fn discover_handles_inside_dot_git_bare_subdirs_and_missing_paths() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let main = tmp.path().join("main");
+        init_repo(&main);
+
+        // Inside `.git/objects` falls back to git2 and preserves its exact result.
+        let inside_git = main.join(".git").join("objects");
+        let via_discover = discover_with_current_root(Some(&inside_git));
+        let via_git2 = discover_via_git2(&inside_git);
+        assert_eq!(via_discover.is_ok(), via_git2.is_ok());
+        if let (Ok((c1, r1)), Ok((c2, r2))) = (via_discover, via_git2) {
+            assert_eq!(c1.main_root, c2.main_root);
+            assert_eq!(c1.git_dir, c2.git_dir);
+            assert_eq!(r1, r2);
+        }
+
+        // Subdirectory of a bare repository still yields Error::BareRepo.
+        let bare = tmp.path().join("bare.git");
+        fs::create_dir(&bare).unwrap();
+        git(&bare, &["init", "--bare"]);
+        let bare_refs = bare.join("refs");
+        let err = discover(Some(&bare_refs)).unwrap_err();
+        assert!(matches!(err, Error::BareRepo), "got: {err}");
+
+        // Non-existent start path yields Error::RepoNotFound.
+        let err = discover(Some(&tmp.path().join("does-not-exist"))).unwrap_err();
         assert!(matches!(err, Error::RepoNotFound(_)), "got: {err}");
     }
 }
