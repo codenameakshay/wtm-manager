@@ -43,8 +43,8 @@ use gpui::{
     actions, div, fill, point, px, size, App, Bounds, ClipboardItem, Context, CursorStyle,
     ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
     Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextRun,
-    UTF16Selection, UnderlineStyle, Window,
+    MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, Subscription, Task,
+    TextRun, UTF16Selection, UnderlineStyle, Window,
 };
 
 use crate::theme::{Theme, RADIUS_CONTROL, SPACE_6, SPACE_8};
@@ -100,10 +100,18 @@ pub struct TextInput {
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
-    /// Flipped on an interval by a background task to blink the caret.
-    /// Only consulted while painting a focused field with no selection —
-    /// with a selection there is no caret quad, blinking or otherwise.
+    /// Flipped on an interval by `blink_task` while this field is focused in
+    /// an active window. Only consulted while painting a focused field with no
+    /// selection — with a selection there is no caret quad, blinking or
+    /// otherwise.
     cursor_visible: bool,
+    /// Active caret-blink loop; `None` whenever unfocused or the window is
+    /// inactive so idle inputs do zero background wakeups and trigger zero
+    /// repaints. Dropping the `Task` cancels the timer immediately.
+    blink_task: Option<Task<()>>,
+    _focus_sub: Subscription,
+    _blur_sub: Subscription,
+    _activation_sub: Subscription,
     /// When set, [`TextInput::render`] skips its own background/border
     /// entirely — see [`TextInput::borderless`]'s doc.
     borderless: bool,
@@ -117,12 +125,33 @@ pub struct TextInput {
 }
 
 impl TextInput {
-    pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        placeholder: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self::ensure_keymap(cx);
-        Self::start_blinking(cx);
+        let focus_handle = cx.focus_handle();
+        let focus_sub = cx.on_focus(&focus_handle, window, |this, window, cx| {
+            if window.is_window_active() {
+                this.start_blinking(cx);
+            } else {
+                this.stop_blinking(cx);
+            }
+        });
+        let blur_sub = cx.on_blur(&focus_handle, window, |this, _window, cx| {
+            this.stop_blinking(cx);
+        });
+        let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() && this.focus_handle.is_focused(window) {
+                this.start_blinking(cx);
+            } else {
+                this.stop_blinking(cx);
+            }
+        });
 
         Self {
-            focus_handle: cx.focus_handle(),
+            focus_handle,
             content: "".into(),
             placeholder: placeholder.into(),
             selected_range: 0..0,
@@ -132,6 +161,10 @@ impl TextInput {
             last_bounds: None,
             is_selecting: false,
             cursor_visible: true,
+            blink_task: None,
+            _focus_sub: focus_sub,
+            _blur_sub: blur_sub,
+            _activation_sub: activation_sub,
             borderless: false,
             tab_stop: true,
         }
@@ -239,10 +272,38 @@ impl TextInput {
         ]);
     }
 
-    /// Loop forever, flipping `cursor_visible` on an interval, until the
-    /// entity is dropped (at which point `this.update` fails and the loop
-    /// exits instead of leaking a timer per field that has ever existed).
-    fn start_blinking(cx: &mut Context<Self>) {
+    /// Start blinking the caret while this field has focus in an active
+    /// window. A no-op if a blink task is already running.
+    fn start_blinking(&mut self, cx: &mut Context<Self>) {
+        if self.blink_task.is_some() {
+            return;
+        }
+        self.cursor_visible = true;
+        self.blink_task = Some(Self::spawn_blink_task(cx));
+    }
+
+    /// Stop blinking immediately by dropping the timer `Task` (which cancels
+    /// it in gpui) and restore `cursor_visible = true` so refocusing never
+    /// starts on the invisible half of a blink cycle.
+    fn stop_blinking(&mut self, cx: &mut Context<Self>) {
+        if self.blink_task.take().is_some() {
+            self.cursor_visible = true;
+            cx.notify();
+        }
+    }
+
+    /// Keep the caret solid for a full blink interval after an edit or cursor
+    /// move when blinking is active.
+    fn reset_blink_timer(&mut self, cx: &mut Context<Self>) {
+        self.cursor_visible = true;
+        if self.blink_task.is_some() {
+            self.blink_task = Some(Self::spawn_blink_task(cx));
+        }
+    }
+
+    /// Flip `cursor_visible` on [`CURSOR_BLINK_INTERVAL`] until the returned
+    /// `Task` is dropped (on blur, window deactivation, or entity drop).
+    fn spawn_blink_task(cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| loop {
             // `cx.background_executor().timer(..)`, not `gpui::Timer`/
             // `smol::Timer::after`: the latter is a raw wall-clock timer
@@ -263,7 +324,6 @@ impl TextInput {
                 break;
             }
         })
-        .detach();
     }
 
     fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
@@ -379,7 +439,7 @@ impl TextInput {
         self.selected_range = offset..offset;
         // A movement always shows the caret immediately, rather than
         // risking the keystroke landing during the blink's invisible half.
-        self.cursor_visible = true;
+        self.reset_blink_timer(cx);
         cx.notify()
     }
 
@@ -419,7 +479,7 @@ impl TextInput {
             self.selection_reversed = !self.selection_reversed;
             self.selected_range = self.selected_range.end..self.selected_range.start;
         }
-        self.cursor_visible = true;
+        self.reset_blink_timer(cx);
         cx.notify()
     }
 
@@ -565,7 +625,7 @@ impl EntityInputHandler for TextInput {
                 .into();
         self.selected_range = range.start + new_text.len()..range.start + new_text.len();
         self.marked_range.take();
-        self.cursor_visible = true;
+        self.reset_blink_timer(cx);
         cx.emit(InputEvent::Changed);
         cx.notify();
     }
@@ -598,7 +658,7 @@ impl EntityInputHandler for TextInput {
             .map(|new_range| new_range.start + range.start..new_range.end + range.end)
             .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
 
-        self.cursor_visible = true;
+        self.reset_blink_timer(cx);
         cx.emit(InputEvent::Changed);
         cx.notify();
     }
@@ -840,6 +900,13 @@ impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx);
         let focused = self.focus_handle.is_focused(window);
+        // Keep the blink timer reconciled with focus + window-active state
+        // even if focus was set before the first paint.
+        if focused && window.is_window_active() {
+            self.start_blinking(cx);
+        } else if self.blink_task.take().is_some() {
+            self.cursor_visible = true;
+        }
 
         // `.track_focus(&self.focus_handle)` below hands gpui an
         // *already-built* `FocusHandle`, which bypasses the auto-create-and-
@@ -961,5 +1028,104 @@ mod tests {
         assert_eq!(utf16_offset_from_utf8(s, 5), 3);
         assert_eq!(utf8_offset_from_utf16(s, 3), 5);
         assert_eq!(utf8_offset_from_utf16(s, 1), 1);
+    }
+
+    #[gpui::test]
+    fn blink_timer_only_runs_while_focused_and_window_active(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::theme::init);
+        let (input, cx) = cx.add_window_view(|window, cx| TextInput::new("Filter", window, cx));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+
+        // 1. Active window, unfocused input: zero blink timer spawned, advancing
+        // the clock must never flip `cursor_visible`.
+        input.read_with(cx, |ti, _| {
+            assert!(
+                ti.blink_task.is_none(),
+                "unfocused TextInput must not run a blink timer"
+            );
+            assert!(ti.cursor_visible);
+        });
+        cx.executor().advance_clock(CURSOR_BLINK_INTERVAL * 3);
+        cx.run_until_parked();
+        input.read_with(cx, |ti, _| {
+            assert!(ti.blink_task.is_none());
+            assert!(
+                ti.cursor_visible,
+                "unfocused TextInput must not tick cursor_visible"
+            );
+        });
+
+        // 2. Focusing in an active window starts the blink timer and flips
+        // `cursor_visible` on interval.
+        input.update_in(cx, |ti, window, _cx| {
+            window.focus(&ti.focus_handle);
+        });
+        cx.run_until_parked();
+        input.read_with(cx, |ti, _| {
+            assert!(
+                ti.blink_task.is_some(),
+                "focused TextInput in active window must start blink timer"
+            );
+            assert!(ti.cursor_visible);
+        });
+
+        cx.executor().advance_clock(CURSOR_BLINK_INTERVAL);
+        cx.run_until_parked();
+        input.read_with(cx, |ti, _| {
+            assert!(!ti.cursor_visible, "caret must blink off after interval");
+        });
+
+        // 3. Deactivating the window stops blinking even while the input holds
+        // focus, so background windows stay at 0 Hz.
+        cx.deactivate_window();
+        cx.run_until_parked();
+        input.read_with(cx, |ti, _| {
+            assert!(
+                ti.blink_task.is_none(),
+                "focused TextInput in inactive window must drop its blink timer"
+            );
+            assert!(ti.cursor_visible);
+        });
+        cx.executor().advance_clock(CURSOR_BLINK_INTERVAL * 3);
+        cx.run_until_parked();
+        input.read_with(cx, |ti, _| {
+            assert!(ti.blink_task.is_none());
+            assert!(ti.cursor_visible);
+        });
+
+        // 4. Reactivating the window resumes blinking for the focused input.
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        input.read_with(cx, |ti, _| {
+            assert!(
+                ti.blink_task.is_some(),
+                "reactivating window must resume blinking for focused TextInput"
+            );
+        });
+
+        // 5. Blurring cancels the timer immediately and restores visible caret.
+        let other_focus = cx.update(|_window, cx| cx.focus_handle());
+        cx.update(|window, _cx| {
+            window.focus(&other_focus);
+        });
+        cx.run_until_parked();
+        input.read_with(cx, |ti, _| {
+            assert!(
+                ti.blink_task.is_none(),
+                "blurred TextInput must drop its blink timer"
+            );
+            assert!(ti.cursor_visible);
+        });
+
+        cx.executor().advance_clock(CURSOR_BLINK_INTERVAL * 3);
+        cx.run_until_parked();
+        input.read_with(cx, |ti, _| {
+            assert!(ti.blink_task.is_none());
+            assert!(
+                ti.cursor_visible,
+                "blurred TextInput must stay idle after advancing clock"
+            );
+        });
     }
 }

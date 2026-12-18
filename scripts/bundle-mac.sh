@@ -146,7 +146,15 @@ binary="$target_dir/$profile/wtm-gui"
 
 if [ "$skip_build" = false ]; then
 	build_args=(build -p wtm-gui)
-	[ "$profile" = release ] && build_args+=(--release)
+	if [ "$profile" = release ]; then
+		build_args+=(--release)
+		if xcrun -f metal >/dev/null 2>&1; then
+			echo "==> Metal toolchain detected; embedding precompiled shaders"
+			build_args+=(--no-default-features)
+		else
+			echo "==> Metal toolchain not found (install via 'xcodebuild -downloadComponent MetalToolchain'); falling back to runtime shaders"
+		fi
+	fi
 	echo "==> cargo ${build_args[*]}"
 	(cd "$repo_root" && cargo "${build_args[@]}")
 fi

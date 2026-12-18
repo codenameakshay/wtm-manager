@@ -15,23 +15,47 @@ impl WtmApp {
     // Type-to-filter
     // -------------------------------------------------------------
 
-    /// Indices into `self.rows` that pass the current filter, in original
-    /// row order — a filter narrows *which* rows show, it does not
-    /// re-rank them the way the palette's results do; the list's own
-    /// "main first" ordering is part of what makes it scannable. An empty
-    /// (or all-whitespace) query is every row, cheaply, without scoring.
-    pub(super) fn visible_row_indices(&self, cx: &App) -> Vec<usize> {
+    /// Refresh all row-derived caches (`rows_version`, `cached_prunable_count`,
+    /// and `visible_rows`). Called whenever `self.rows` is loaded, cleared, or
+    /// re-sorted so render paths read cached values in O(1) instead of
+    /// recomputing on every frame.
+    pub(super) fn on_rows_changed(&mut self, cx: &App) {
+        self.rows_version = self.rows_version.wrapping_add(1);
+        self.cached_prunable_count = self
+            .active
+            .as_ref()
+            .map(|repo| chrome::prunable_count(repo, &self.rows))
+            .unwrap_or(0);
+        self.refresh_visible_rows(cx);
+    }
+
+    /// Recompute `self.visible_rows` from `self.rows` and `self.filter_input`
+    /// in original row order — a filter narrows *which* rows show, it does not
+    /// re-rank them the way the palette's results do; the list's own "main
+    /// first" ordering is part of what makes it scannable. Uses the
+    /// zero-allocation `palette::fuzzy_is_match` pre-filter and reuses the
+    /// cached `Vec` capacity.
+    pub(super) fn refresh_visible_rows(&mut self, cx: &App) {
         let value = self.filter_input.read(cx).value();
         let query = value.trim();
+        self.visible_rows.clear();
         if query.is_empty() {
-            return (0..self.rows.len()).collect();
+            self.visible_rows.extend(0..self.rows.len());
+            return;
         }
-        self.rows
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| palette::fuzzy_match(query, row.display_name()).is_some())
-            .map(|(ix, _)| ix)
-            .collect()
+        self.visible_rows.extend(
+            self.rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| palette::fuzzy_is_match(query, row.display_name()))
+                .map(|(ix, _)| ix),
+        );
+    }
+
+    /// Snapshot of currently visible row indices for integration tests.
+    #[cfg(test)]
+    pub(super) fn visible_row_indices(&self, _cx: &App) -> Vec<usize> {
+        self.visible_rows.clone()
     }
 
     /// Re-establish "selection points at something visible" after the
@@ -43,8 +67,8 @@ impl WtmApp {
     /// what keeps ↑/↓ (see `on_select_next`/`on_select_prev`) from ever
     /// having to special-case a stale selection themselves.
     pub(super) fn clamp_selection_to_filter(&mut self, cx: &mut Context<Self>) {
-        let visible = self.visible_row_indices(cx);
-        let visible_set: BTreeSet<usize> = visible.iter().copied().collect();
+        self.refresh_visible_rows(cx);
+        let visible_set: BTreeSet<usize> = self.visible_rows.iter().copied().collect();
 
         self.multi_selected.retain(|ix| visible_set.contains(ix));
         if self.multi_selected.len() <= 1 {
@@ -56,7 +80,7 @@ impl WtmApp {
 
         let selected_visible = self.selected.is_some_and(|ix| visible_set.contains(&ix));
         if !selected_visible {
-            self.selected = visible.first().copied();
+            self.selected = self.visible_rows.first().copied();
         }
         // Type-to-filter is a keyboard interaction, same as ↑/↓ — the
         // newly (re)selected row must stay on screen as the filter
@@ -65,7 +89,7 @@ impl WtmApp {
         // never calls this.
         if let Some(display_ix) = self
             .selected
-            .and_then(|sel| visible.iter().position(|&r| r == sel))
+            .and_then(|sel| self.visible_rows.iter().position(|&r| r == sel))
         {
             self.scroll_selected_into_view(display_ix);
         }
@@ -158,16 +182,15 @@ impl WtmApp {
     /// can never silently select a row the user cannot even see.
     pub(super) fn extend_selection_range(&mut self, row_ix: usize, cx: &mut Context<Self>) {
         let anchor = self.selected.unwrap_or(row_ix);
-        let visible = self.visible_row_indices(cx);
         let (Some(a_pos), Some(b_pos)) = (
-            visible.iter().position(|&r| r == anchor),
-            visible.iter().position(|&r| r == row_ix),
+            self.visible_rows.iter().position(|&r| r == anchor),
+            self.visible_rows.iter().position(|&r| r == row_ix),
         ) else {
             self.select(row_ix, cx);
             return;
         };
         let (lo, hi) = (a_pos.min(b_pos), a_pos.max(b_pos));
-        let set: BTreeSet<usize> = visible[lo..=hi].iter().copied().collect();
+        let set: BTreeSet<usize> = self.visible_rows[lo..=hi].iter().copied().collect();
         // The anchor stays put across repeated shift-clicks — passing it
         // (not `row_ix`) as the new anchor is a no-op when it is already
         // `self.selected`, which is the point: only a plain click or a
@@ -220,16 +243,15 @@ impl WtmApp {
         if self.overlay_open() || self.rows.is_empty() {
             return;
         }
-        let visible = self.visible_row_indices(cx);
-        let Some(&first) = visible.first() else {
+        let Some(&first) = self.visible_rows.first() else {
             return;
         };
         let (next, display_ix) = match self
             .selected
-            .and_then(|ix| visible.iter().position(|&r| r == ix))
+            .and_then(|ix| self.visible_rows.iter().position(|&r| r == ix))
         {
-            Some(pos) if pos + 1 < visible.len() => (visible[pos + 1], pos + 1),
-            Some(pos) => (visible[pos], pos),
+            Some(pos) if pos + 1 < self.visible_rows.len() => (self.visible_rows[pos + 1], pos + 1),
+            Some(pos) => (self.visible_rows[pos], pos),
             None => (first, 0),
         };
         self.select(next, cx);
@@ -245,16 +267,15 @@ impl WtmApp {
         if self.overlay_open() || self.rows.is_empty() {
             return;
         }
-        let visible = self.visible_row_indices(cx);
-        let Some(&first) = visible.first() else {
+        let Some(&first) = self.visible_rows.first() else {
             return;
         };
         let (prev, display_ix) = match self
             .selected
-            .and_then(|ix| visible.iter().position(|&r| r == ix))
+            .and_then(|ix| self.visible_rows.iter().position(|&r| r == ix))
         {
-            Some(pos) if pos > 0 => (visible[pos - 1], pos - 1),
-            Some(pos) => (visible[pos], pos),
+            Some(pos) if pos > 0 => (self.visible_rows[pos - 1], pos - 1),
+            Some(pos) => (self.visible_rows[pos], pos),
             None => (first, 0),
         };
         self.select(prev, cx);
@@ -378,6 +399,7 @@ impl WtmApp {
     pub(super) fn resort_preserving_selection(&mut self, cx: &mut Context<Self>) {
         let (anchor_path, multi_paths) = self.selection_paths();
         worktree_list::sort_rows(&mut self.rows, self.sort_mode, &self.activity);
+        self.on_rows_changed(cx);
         self.restore_selection_by_path(anchor_path.as_deref(), &multi_paths);
         cx.notify();
     }

@@ -45,13 +45,17 @@ static ICONS: &[(&str, &[u8])] = &[
     icon!("x"),
 ];
 
-/// The embedded UI typefaces: Geist (four static weight cuts) plus Geist
-/// Mono. See `register_fonts` for why the static cuts ship alongside the
-/// variable-weight faces instead of just the one variable file.
+/// The embedded UI typefaces: variable-weight Geist plus Geist Mono, and on
+/// non-macOS platforms the three static weight cuts (`Geist-Medium.ttf`,
+/// `Geist-SemiBold.ttf`, `Geist-Bold.ttf`). See `register_fonts` for why
+/// Linux needs the static cuts while macOS CoreText does not.
 static FONTS: &[&[u8]] = &[
     include_bytes!("../assets/fonts/Geist.ttf"),
+    #[cfg(not(target_os = "macos"))]
     include_bytes!("../assets/fonts/Geist-Medium.ttf"),
+    #[cfg(not(target_os = "macos"))]
     include_bytes!("../assets/fonts/Geist-SemiBold.ttf"),
+    #[cfg(not(target_os = "macos"))]
     include_bytes!("../assets/fonts/Geist-Bold.ttf"),
     include_bytes!("../assets/fonts/GeistMono.ttf"),
 ];
@@ -59,13 +63,14 @@ static FONTS: &[&[u8]] = &[
 /// Register the embedded UI fonts with the gpui text system.
 /// Failure is non-fatal — the platform sans takes over.
 ///
-/// Ship the static weight cuts (`Geist-Medium.ttf`, `Geist-SemiBold.ttf`,
-/// `Geist-Bold.ttf`) alongside the variable `Geist.ttf` file rather than
-/// relying on the variable font's `wght` axis alone: gpui's cosmic-text text
-/// system on Linux rasterizes variable fonts at their default instance only
-/// and never applies `wght` coordinates, so requesting medium or semibold
-/// weight would silently paint at 400 with just the variable TTF registered.
-/// Bundling the static cuts sidesteps that gap on every platform.
+/// On non-macOS platforms, ship the static weight cuts (`Geist-Medium.ttf`,
+/// `Geist-SemiBold.ttf`, `Geist-Bold.ttf`) alongside the variable `Geist.ttf`
+/// file: gpui's cosmic-text text system on Linux rasterizes variable fonts at
+/// their default instance only and never applies `wght` coordinates, so
+/// requesting medium or semibold weight would silently paint at 400 with just
+/// the variable TTF registered. On macOS, CoreText handles the variable
+/// `wght` axis natively, so gating out the static cuts trims ~376 KB from
+/// the binary and avoids redundant font registration work at startup.
 pub fn register_fonts(cx: &gpui::App) {
     if let Err(err) = cx
         .text_system()
@@ -156,5 +161,22 @@ mod tests {
                 "icon {path} is referenced but not embedded"
             );
         }
+    }
+
+    #[test]
+    fn bundled_fonts_match_platform_expectations() {
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            FONTS.len(),
+            2,
+            "macOS bundles only variable Geist.ttf and GeistMono.ttf"
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(
+            FONTS.len(),
+            5,
+            "non-macOS bundles variable fonts plus static Geist weight cuts"
+        );
+        assert!(FONTS.iter().all(|bytes| !bytes.is_empty()));
     }
 }

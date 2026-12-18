@@ -24,7 +24,8 @@ mod selection;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 
 use gpui::prelude::*;
 use gpui::{
@@ -168,10 +169,29 @@ pub struct WtmApp {
     /// repo is opened, unlike `Registry::entries()`'s own
     /// most-recently-opened-first order, which is what the CLI still uses.
     repos: Vec<RepoEntry>,
+    /// Subset of `repos` whose folder was missing on disk at the last
+    /// background probe — read in `render_repo_row` so rendering never runs
+    /// `Path::is_dir()` (`stat()`) per sidebar row per frame.
+    missing_repos: HashSet<PathBuf>,
+    /// Generation guard for background `refresh_missing_repos` probes so a
+    /// slower probe never overwrites a newer one.
+    missing_repos_generation: u64,
     /// The repository currently shown, if any.
     active: Option<OpenRepo>,
     /// Worktrees of the active repository, in listing order (main first).
     rows: Vec<WorktreeInfo>,
+    /// Monotonic counter bumped whenever `rows` changes (loaded, cleared, or
+    /// re-sorted), used to invalidate cached palette results and list filters.
+    rows_version: u64,
+    /// Cached indices into `rows` matching `filter_input`, refreshed whenever
+    /// `rows` or the filter query changes — read in O(1) by `render_list`,
+    /// `uniform_list`, and arrow-key navigation instead of re-filtering twice
+    /// per frame.
+    visible_rows: Vec<usize>,
+    /// Cached default prunable count for the toolbar's `Prune… (N)` button,
+    /// recomputed only when `rows` or `active` changes instead of cloning
+    /// `WorktreeInfo`s into a `Vec<PruneCandidate>` on every frame.
+    cached_prunable_count: usize,
     /// Index into `rows`, kept in range whenever rows change.
     selected: Option<usize>,
     /// True until a listing carrying status fields has arrived, so the status
@@ -298,9 +318,16 @@ pub struct WtmApp {
     /// The settings sheet, mutually exclusive with `dialog` — see
     /// [`WtmApp::on_open_settings`].
     settings_open: bool,
+    /// Snapshot of global/repo config file existence probed once when opening
+    /// Settings so `settings::render` never stats the filesystem per frame.
+    settings_config_paths: settings::ConfigPathsStatus,
     /// Live GUI preferences, initialized from `prefs::load()` in `main.rs`
     /// and persisted by `save_prefs` on every meaningful change.
     prefs: Prefs,
+    /// Monotonic counter bumped on every `prefs` persistence request so an
+    /// older background `prefs::save` from startup/repo-switch never overwrites
+    /// a newer synchronous preference write.
+    prefs_save_gen: Arc<AtomicU64>,
     /// Terminal-app field in Settings. Empty means `$WTM_TERMINAL` / default.
     terminal_input: Entity<TextInput>,
     _terminal_sub: Subscription,
@@ -365,6 +392,11 @@ pub struct WtmApp {
     removing_hosts: HashSet<String>,
 }
 
+/// Serializes atomic JSON writes (`repos.json.tmp` / `gui.json.tmp`) across
+/// background persistence tasks and foreground mutations so rapid repo
+/// switches can never race on the shared `.json.tmp` sibling path.
+static PERSIST_LOCK: Mutex<()> = Mutex::new(());
+
 /// Sort registry entries into the order the sidebar displays them in:
 /// alphabetically by name (case-insensitive), path as tie-break.
 ///
@@ -399,7 +431,7 @@ impl WtmApp {
             recent.truncate(run_panel::MAX_RECENT_STORED);
         }
 
-        let filter_input = cx.new(|cx| TextInput::new("Filter", cx));
+        let filter_input = cx.new(|cx| TextInput::new("Filter", window, cx));
         // Only ever calls back through `WtmApp`'s own methods — same
         // discipline `dialogs::CreateState::new` and `palette::PaletteState::new`
         // follow; see the latter's comment for why.
@@ -411,8 +443,13 @@ impl WtmApp {
             }
         });
 
-        let terminal_input =
-            cx.new(|cx| TextInput::new(data::effective_terminal(prefs.terminal.as_deref()), cx));
+        let terminal_input = cx.new(|cx| {
+            TextInput::new(
+                data::effective_terminal(prefs.terminal.as_deref()),
+                window,
+                cx,
+            )
+        });
         if let Some(name) = prefs.terminal.as_deref() {
             terminal_input.update(cx, |input, cx| {
                 input.set_value(name.to_string(), window, cx);
@@ -430,8 +467,13 @@ impl WtmApp {
 
         let mut this = Self {
             repos: sidebar_sorted(registry::load().entries()),
+            missing_repos: HashSet::new(),
+            missing_repos_generation: 0,
             active: None,
             rows: Vec::new(),
+            rows_version: 0,
+            visible_rows: Vec::new(),
+            cached_prunable_count: 0,
             selected: None,
             awaiting_status: true,
             status: None,
@@ -467,7 +509,9 @@ impl WtmApp {
             context_menu: ContextMenu::new(),
             context_menu_target: None,
             settings_open: false,
+            settings_config_paths: settings::ConfigPathsStatus::default(),
             prefs,
+            prefs_save_gen: Arc::new(AtomicU64::new(0)),
             terminal_input,
             _terminal_sub: terminal_sub,
             filter_input,
@@ -497,6 +541,7 @@ impl WtmApp {
             this.begin_activate_repo(repo, cx);
             this.seed_initial_rows(repo_for_listing, cx);
         }
+        this.refresh_missing_repos(cx);
 
         this
     }
@@ -674,6 +719,7 @@ impl Render for WtmApp {
             Some(settings::render(
                 &self.prefs,
                 self.active.as_ref(),
+                &self.settings_config_paths,
                 self.terminal_input.clone(),
                 &self.settings_scroll,
                 &theme,

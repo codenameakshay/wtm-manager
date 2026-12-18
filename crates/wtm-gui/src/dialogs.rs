@@ -22,7 +22,7 @@ use std::path::PathBuf;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, Context, Div, Entity, Focusable, Hsla, ScrollHandle, SharedString, Stateful,
+    div, px, App, Context, Div, Entity, Focusable, Hsla, ScrollHandle, SharedString, Stateful,
     Subscription,
 };
 
@@ -106,6 +106,24 @@ pub struct CreateState {
     /// `list_refs` result from a previous create dialog cannot fill this
     /// one after a fast repo switch and reopen.
     pub load_id: u64,
+    /// Boxed filter caches so `Dialog::Create(CreateState)` stays compact
+    /// while avoiding per-frame re-filtering of `branches` and `base_refs`
+    /// on mouse hover, ↑/↓ navigation, or unrelated repaints.
+    filter_cache: Box<CreateFilterCache>,
+}
+
+#[derive(Default)]
+struct CreateFilterCache {
+    branches_version: u64,
+    cached_branch_version: u64,
+    cached_branch_query: SharedString,
+    cached_branch_indices: Vec<usize>,
+    branch_cache_valid: bool,
+    base_refs_version: u64,
+    cached_ref_version: u64,
+    cached_ref_query: SharedString,
+    cached_ref_indices: Vec<usize>,
+    ref_cache_valid: bool,
 }
 
 /// The create dialog has exactly two phases: filling out the form, and
@@ -208,8 +226,8 @@ impl CreateState {
             .default_base
             .clone()
             .unwrap_or_else(|| "HEAD".to_string());
-        let branch_input = cx.new(|cx| TextInput::new("branch name", cx));
-        let base_input = cx.new(|cx| TextInput::new(base_placeholder, cx));
+        let branch_input = cx.new(|cx| TextInput::new("branch name", window, cx));
+        let base_input = cx.new(|cx| TextInput::new(base_placeholder, window, cx));
 
         // `subscribe_in` rather than `subscribe`: closing the dialog or
         // submitting the form both need to hand focus back to the root
@@ -293,7 +311,64 @@ impl CreateState {
             setup_available,
             phase: CreatePhase::Form,
             load_id,
+            filter_cache: Box::default(),
         }
+    }
+
+    /// Replace the loaded branches and invalidate the filtered-branch cache.
+    pub fn set_branches(&mut self, branches: Vec<BranchInfo>) {
+        self.branches = branches;
+        self.filter_cache.branches_version = self.filter_cache.branches_version.wrapping_add(1);
+        self.filter_cache.branch_cache_valid = false;
+    }
+
+    /// Replace the loaded base refs and invalidate the filtered-ref cache.
+    pub fn set_base_refs(&mut self, refs: Vec<RefInfo>) {
+        self.base_refs = refs;
+        self.filter_cache.base_refs_version = self.filter_cache.base_refs_version.wrapping_add(1);
+        self.filter_cache.ref_cache_valid = false;
+    }
+
+    /// Recompute cached branch indices only when `branches` or the branch
+    /// field's text has changed.
+    pub fn ensure_branch_cache(&mut self, cx: &App) {
+        let query = self.branch_input.read(cx).value();
+        let cache = &mut *self.filter_cache;
+        if cache.branch_cache_valid
+            && cache.cached_branch_version == cache.branches_version
+            && cache.cached_branch_query.as_ref() == query
+        {
+            return;
+        }
+        filter_branch_indices_into(&self.branches, query, &mut cache.cached_branch_indices);
+        cache.cached_branch_version = cache.branches_version;
+        cache.cached_branch_query = SharedString::from(query.to_string());
+        cache.branch_cache_valid = true;
+    }
+
+    pub fn cached_branch_indices(&self) -> &[usize] {
+        &self.filter_cache.cached_branch_indices
+    }
+
+    /// Recompute cached base-ref indices only when `base_refs` or the base
+    /// field's text has changed.
+    pub fn ensure_ref_cache(&mut self, cx: &App) {
+        let query = self.base_input.read(cx).value();
+        let cache = &mut *self.filter_cache;
+        if cache.ref_cache_valid
+            && cache.cached_ref_version == cache.base_refs_version
+            && cache.cached_ref_query.as_ref() == query
+        {
+            return;
+        }
+        filter_ref_indices_into(&self.base_refs, query, &mut cache.cached_ref_indices);
+        cache.cached_ref_version = cache.base_refs_version;
+        cache.cached_ref_query = SharedString::from(query.to_string());
+        cache.ref_cache_valid = true;
+    }
+
+    pub fn cached_ref_indices(&self) -> &[usize] {
+        &self.filter_cache.cached_ref_indices
     }
 
     /// Enter the progress phase for `branch`. Called once, when the form is
@@ -333,10 +408,38 @@ pub(crate) fn substring_filter<'a, T>(
         .collect()
 }
 
+/// Populate `out` with indices of branches matching `query` as a
+/// case-insensitive ASCII substring of the branch name.
+fn filter_branch_indices_into(branches: &[BranchInfo], query: &str, out: &mut Vec<usize>) {
+    out.clear();
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        out.extend(0..branches.len());
+        return;
+    }
+    let needle = trimmed.as_bytes();
+    out.extend(
+        branches
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                b.name
+                    .as_bytes()
+                    .windows(needle.len())
+                    .any(|w| w.eq_ignore_ascii_case(needle))
+            })
+            .map(|(ix, _)| ix),
+    );
+}
+
 /// Branches matching `query` as a case-insensitive substring of the branch
-/// name — see [`substring_filter`].
+/// name — delegates to [`filter_branch_indices_into`] so unit tests exercise
+/// the exact production branch-picker filter.
+#[cfg(test)]
 pub fn filter_branches<'a>(branches: &'a [BranchInfo], query: &str) -> Vec<&'a BranchInfo> {
-    substring_filter(branches, query, |b| b.name.as_str())
+    let mut indices = Vec::new();
+    filter_branch_indices_into(branches, query, &mut indices);
+    indices.into_iter().map(|ix| &branches[ix]).collect()
 }
 
 /// Element id for a branch-picker row. Local rows are already unique by
@@ -496,24 +599,31 @@ pub fn render_toggle(
 // Base-ref picker (Base field, create dialog)
 // ---------------------------------------------------------------------
 
-/// Refs matching `query`, ranked by `crate::palette::fuzzy_match`'s score
-/// (best first) — the same fuzzy scorer the command palette uses, reused
-/// rather than reimplemented since `fuzzy_match` is a public function of
-/// this crate. Matching is against `name`, the same field the row renders.
-/// `sort_by_key` is stable, so an empty query — every ref scores `0` —
-/// leaves `refs`' own order untouched: `list_refs`' Current, Default,
-/// locals-then-remotes ordering is exactly what a picker should browse
-/// before the user has typed anything to rank by.
-pub fn filter_refs<'a>(refs: &'a [RefInfo], query: &str) -> Vec<&'a RefInfo> {
-    let mut scored: Vec<(i64, &RefInfo)> = refs
+/// Populate `out` with indices of refs matching `query`, ranked by
+/// `crate::palette::fuzzy_match`'s score (best first, stably sorted so an
+/// empty query preserves `refs`' own ordering).
+fn filter_ref_indices_into(refs: &[RefInfo], query: &str, out: &mut Vec<usize>) {
+    let mut scored: Vec<(i64, usize)> = refs
         .iter()
-        .filter_map(|r| {
+        .enumerate()
+        .filter_map(|(ix, r)| {
             let m = crate::palette::fuzzy_match(query, &r.name)?;
-            Some((m.score, r))
+            Some((m.score, ix))
         })
         .collect();
     scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-    scored.into_iter().map(|(_, r)| r).collect()
+    out.clear();
+    out.extend(scored.into_iter().map(|(_, ix)| ix));
+}
+
+/// Refs matching `query`, ranked by `crate::palette::fuzzy_match`'s score
+/// (best first) — delegates to [`filter_ref_indices_into`] so unit tests
+/// exercise the exact production base-ref filter.
+#[cfg(test)]
+pub fn filter_refs<'a>(refs: &'a [RefInfo], query: &str) -> Vec<&'a RefInfo> {
+    let mut indices = Vec::new();
+    filter_ref_indices_into(refs, query, &mut indices);
+    indices.into_iter().map(|ix| &refs[ix]).collect()
 }
 
 /// Resolve a stored highlight index against the *current* result count:

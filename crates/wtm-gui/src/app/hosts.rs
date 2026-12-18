@@ -79,7 +79,7 @@ fn host_field(
     window: &mut Window,
     cx: &mut Context<WtmApp>,
 ) -> (Entity<TextInput>, Subscription) {
-    let input = cx.new(|cx| TextInput::new(placeholder, cx));
+    let input = cx.new(|cx| TextInput::new(placeholder, window, cx));
     let sub = cx.subscribe_in(&input, window, {
         move |app: &mut WtmApp, _input, event, window, cx| match event {
             InputEvent::Submit => app.submit_add_host(window, cx),

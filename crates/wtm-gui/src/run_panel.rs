@@ -136,7 +136,8 @@ impl RunCommandState {
     /// that needs `Context<WtmApp>` for state construction, the same split
     /// `dialogs::CreateState::new` uses.
     pub fn new(target: WorktreeInfo, window: &mut Window, cx: &mut Context<WtmApp>) -> Self {
-        let command_input = cx.new(|cx| TextInput::new("command to run, e.g. npm test", cx));
+        let command_input =
+            cx.new(|cx| TextInput::new("command to run, e.g. npm test", window, cx));
         let sub = cx.subscribe_in(&command_input, window, {
             move |app: &mut WtmApp, _input, event, window, cx| match event {
                 InputEvent::Submit => app.submit_run_command(window, cx),

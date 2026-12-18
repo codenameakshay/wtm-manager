@@ -38,16 +38,67 @@ impl WtmApp {
         self.context_menu_target = None;
         self.host = None;
         self.host_dialog = None;
-        if let Err(e) = registry::remember(repo.path(), repo.name()) {
-            // A registry that cannot be written is a papercut, not a failure:
-            // the session still works, so say so and carry on.
-            self.set_error(format!("could not save the repo list: {e}"), cx);
+
+        // Update the sidebar list and `last_repo` synchronously in memory so
+        // frame 1 (and tests) see the new repository immediately without
+        // blocking the UI thread on two atomic JSON temp-write+renames and
+        // extra `repos.json` reloads; persist both files in the background.
+        let repo_path = repo.path().to_path_buf();
+        let repo_name = repo.name().to_string();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if let Some(existing) = self.repos.iter_mut().find(|r| r.path == repo_path) {
+            existing.name = repo_name.clone();
+            existing.last_opened = now;
+        } else {
+            self.repos.push(RepoEntry {
+                path: repo_path.clone(),
+                name: repo_name.clone(),
+                last_opened: now,
+            });
         }
-        self.repos = sidebar_sorted(registry::load().entries());
-        self.prefs.last_repo = Some(repo.path().to_path_buf());
-        self.save_prefs();
+        self.repos = sidebar_sorted(std::mem::take(&mut self.repos));
+        self.missing_repos.remove(&repo_path);
+        self.prefs.last_repo = Some(repo_path.clone());
+
+        let save_gen = self.prefs_save_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let prefs_save_gen = Arc::clone(&self.prefs_save_gen);
+        let prefs_snapshot = self.prefs.clone();
+        cx.spawn(async move |this, cx| {
+            let (reg_res, prefs_res) = cx
+                .background_spawn(async move {
+                    let _guard = PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                    let reg_res =
+                        registry::remember(&repo_path, &repo_name).map_err(|e| e.to_string());
+                    let prefs_res = if prefs_save_gen.load(Ordering::Acquire) == save_gen {
+                        prefs::save(&prefs_snapshot)
+                    } else {
+                        Ok(())
+                    };
+                    (reg_res, prefs_res)
+                })
+                .await;
+            if reg_res.is_err() || prefs_res.is_err() {
+                this.update(cx, |this, cx| {
+                    if let Err(e) = reg_res {
+                        // A registry that cannot be written is a papercut, not
+                        // a failure: the session still works, so say so and
+                        // carry on.
+                        this.set_error(format!("could not save the repo list: {e}"), cx);
+                    } else if let Err(e) = prefs_res {
+                        this.set_error(format!("could not save preferences: {e}"), cx);
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
+
         self.active = Some(repo);
         self.rows.clear();
+        self.on_rows_changed(cx);
         self.selected = None;
         // Worktree paths from the old repository are meaningless under the
         // new one (and could, in principle, collide with a path the new
@@ -70,6 +121,7 @@ impl WtmApp {
     pub(super) fn clear_active_repo(&mut self, cx: &mut Context<Self>) {
         self.active = None;
         self.rows.clear();
+        self.on_rows_changed(cx);
         self.selected = None;
         self.multi_selected.clear();
         self.file_trees.clear();
@@ -216,6 +268,7 @@ impl WtmApp {
                 // must run before the selection logic below, which resolves
                 // indices against the final row order.
                 worktree_list::sort_rows(&mut self.rows, self.sort_mode, &self.activity);
+                self.on_rows_changed(cx);
                 // A pending selection (set right after a create) wins over
                 // both the identity lookup and the index-clamp fallback —
                 // but only once: `take()` consumes it so a later manual
@@ -384,12 +437,48 @@ impl WtmApp {
         if !self.window_active {
             return;
         }
+        if !was_active {
+            self.refresh_missing_repos(cx);
+        }
         if self.loading || self.prune_in_flight {
             return;
         }
         if !was_active || self.repository_stale {
             self.reload(cx);
         }
+    }
+
+    /// Probe which sidebar repository paths are missing on disk asynchronously
+    /// so `render_repo_row` never executes `stat()` syscalls on the UI thread.
+    pub(super) fn refresh_missing_repos(&mut self, cx: &mut Context<Self>) {
+        self.missing_repos_generation = self.missing_repos_generation.wrapping_add(1);
+        let generation = self.missing_repos_generation;
+        let paths: Vec<PathBuf> = self.repos.iter().map(|entry| entry.path.clone()).collect();
+        if paths.is_empty() {
+            if !self.missing_repos.is_empty() {
+                self.missing_repos.clear();
+                cx.notify();
+            }
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let missing: HashSet<PathBuf> = cx
+                .background_spawn(async move {
+                    paths.into_iter().filter(|path| !path.is_dir()).collect()
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if generation != this.missing_repos_generation {
+                    return;
+                }
+                if this.missing_repos != missing {
+                    this.missing_repos = missing;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// (Re)target the watcher at the active repository's git directory and

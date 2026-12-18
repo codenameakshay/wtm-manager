@@ -98,6 +98,14 @@ jobs:
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
         run: echo "tag=$HEAD_BRANCH" >> "$GITHUB_OUTPUT"
 
+      # Best-effort install of Xcode's downloadable Metal compiler so
+      # scripts/bundle-mac.sh embeds precompiled `shaders.metallib` into the
+      # release binary instead of compiling shaders at cold app startup. If
+      # the download fails on a runner image, bundle-mac.sh detects the
+      # missing tool and falls back cleanly to runtime shaders.
+      - name: Install Metal toolchain (best-effort)
+        run: xcodebuild -downloadComponent MetalToolchain || true
+
       # No --sign identity: scripts/bundle-mac.sh ad-hoc signs by default
       # when one isn't given (its own comment on the codesign call explains
       # why — Apple Silicon needs *a* signature just to launch the binary at
