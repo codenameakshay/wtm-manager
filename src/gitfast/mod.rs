@@ -5,6 +5,7 @@
 //! repository extensions (`reftable`, `sha256`, `worktreeConfig`, config
 //! includes) or commits absent from the commit-graph.
 
+pub(crate) mod cache;
 pub(crate) mod commit_graph;
 pub(crate) mod config;
 pub(crate) mod gitignore;

@@ -5,7 +5,9 @@
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
+use super::cache::commit_graph_cache;
 use super::Oid20;
 
 const MAGIC: &[u8; 4] = b"CGPH";
@@ -43,16 +45,20 @@ fn commit_graph_compatible(git_dir: &Path) -> bool {
 }
 
 impl CommitGraph {
-    /// Load `<git_dir>/objects/info/commit-graph` if present and supported
-    /// (format v1, SHA-1, single-layer, no shallow/grafts/replace refs).
-    /// Returns `None` if absent or unsupported so callers fall back seamlessly
-    /// to `git2`.
-    pub(crate) fn load(git_dir: &Path) -> Option<Self> {
+    /// Load `<git_dir>/objects/info/commit-graph` via the stat-validated
+    /// in-process cache if present and supported (format v1, SHA-1, single-layer,
+    /// no shallow/grafts/replace refs). Returns `None` if absent or unsupported
+    /// so callers fall back seamlessly to `git2`.
+    pub(crate) fn load(git_dir: &Path) -> Option<Arc<Self>> {
         if !commit_graph_compatible(git_dir) {
             return None;
         }
-        let data = fs::read(git_dir.join("objects").join("info").join("commit-graph")).ok()?;
-        Self::parse(data)
+        let path = git_dir.join("objects").join("info").join("commit-graph");
+        commit_graph_cache().get_or_load(&path, |stamp| {
+            stamp?;
+            let data = fs::read(&path).ok()?;
+            Self::parse(data).map(Arc::new)
+        })
     }
 
     pub(crate) fn parse(data: Vec<u8>) -> Option<Self> {

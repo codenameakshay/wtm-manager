@@ -1,6 +1,7 @@
 //! Direct filesystem reader for `<git_dir>/worktrees/<name>/{gitdir,HEAD,locked}`
-//! with stack-buffered single-`read` I/O, parent-directory canonicalization
-//! caching, and parallel fan-out for large worktree counts.
+//! with stat-validated in-process caching, single-syscall `getattrlistbulk`
+//! directory probes on macOS, parent-directory canonicalization caching, and
+//! parallel fan-out for large worktree counts.
 
 use std::collections::HashMap;
 use std::ffi::{CString, OsStr};
@@ -11,6 +12,10 @@ use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
 
+use super::cache::{
+    get_admin_entry, get_loose_ref_with_stamp, put_admin_entry, put_loose_ref_with_stamp,
+    BulkStamp, CachedAdminEntry, CachedLooseRef, FileStamp,
+};
 use super::{parse_hex_oid, Oid20};
 use crate::repo::canonicalize_lossy;
 
@@ -33,6 +38,10 @@ pub(crate) struct RawLinkedEntry {
     /// Pre-resolved OID when `HEAD` was detached or pointed to a direct loose
     /// ref (avoids serial loose-ref I/O in `RefTable`).
     pub(crate) pre_resolved_oid: Option<Oid20>,
+    /// Pre-fetched stat stamp of `<git_dir>/worktrees/<name>/index` when
+    /// observed during the bulk admin probe (`Some(None)` = index known absent,
+    /// `Some(Some(stamp))` = index present with `stamp`, `None` = unknown).
+    pub(crate) index_stamp: Option<Option<BulkStamp>>,
 }
 
 /// Caches canonicalized parent directories across worktree entries so 64
@@ -67,6 +76,7 @@ struct PreCanonEntry {
     head_content: Option<String>,
     branch: Option<String>,
     pre_resolved_oid: Option<Oid20>,
+    index_stamp: Option<Option<BulkStamp>>,
 }
 
 /// Enumerate all linked worktrees directly from `<git_dir>/worktrees/*`,
@@ -75,33 +85,41 @@ struct PreCanonEntry {
 /// worktree handles.
 pub(crate) fn read_linked_entries(git_dir: &Path) -> Vec<RawLinkedEntry> {
     let worktrees_dir = git_dir.join("worktrees");
-    let Ok(entries) = fs::read_dir(&worktrees_dir) else {
+    let dir_entries = list_worktree_subdirs(&worktrees_dir);
+    if dir_entries.is_empty() {
         return Vec::new();
-    };
-
-    let mut dir_entries: Vec<(String, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        let entry_path = entry.path();
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if file_type.is_dir() || (file_type.is_symlink() && entry_path.is_dir()) {
-            dir_entries.push((name, entry_path));
-        }
     }
+
+    // On macOS, one `getattrlistbulk` on `<git_dir>/refs/heads` collects the
+    // exact stat stamps of all top-level loose branch files in ~15 µs total.
+    let loose_head_stamps = bulk_flat_ref_stamps(&git_dir.join("refs").join("heads"));
+    let refs_heads_dir = git_dir.join("refs").join("heads");
 
     let pre: Vec<PreCanonEntry> = if dir_entries.len() >= PARALLEL_REGISTRY_THRESHOLD {
         dir_entries
             .into_par_iter()
-            .filter_map(|(name, entry_path)| read_one_entry(git_dir, name, entry_path))
+            .filter_map(|(name, entry_path)| {
+                read_one_entry(
+                    git_dir,
+                    &refs_heads_dir,
+                    &loose_head_stamps,
+                    name,
+                    entry_path,
+                )
+            })
             .collect()
     } else {
         dir_entries
             .into_iter()
-            .filter_map(|(name, entry_path)| read_one_entry(git_dir, name, entry_path))
+            .filter_map(|(name, entry_path)| {
+                read_one_entry(
+                    git_dir,
+                    &refs_heads_dir,
+                    &loose_head_stamps,
+                    name,
+                    entry_path,
+                )
+            })
             .collect()
     };
 
@@ -123,41 +141,110 @@ pub(crate) fn read_linked_entries(git_dir: &Path) -> Vec<RawLinkedEntry> {
                 head_content: item.head_content,
                 branch: item.branch,
                 pre_resolved_oid: item.pre_resolved_oid,
+                index_stamp: item.index_stamp,
             }
         })
         .collect()
 }
 
-fn read_one_entry(git_dir: &Path, name: String, entry_path: PathBuf) -> Option<PreCanonEntry> {
-    // Match libgit2's `is_worktree_dir`: directory must contain `gitdir`,
-    // `commondir`, and `HEAD`. Stack-buffered reads avoid `fstat` and a second
-    // EOF `read` syscall on these tiny files.
-    let head_content = read_small_text(&entry_path.join("HEAD"))?;
-    let gitdir_raw = read_small_text(&entry_path.join("gitdir"))?;
-    if !entry_path.join("commondir").is_file() {
+fn list_worktree_subdirs(worktrees_dir: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = fs::read_dir(worktrees_dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let entry_path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() || (file_type.is_symlink() && entry_path.is_dir()) {
+            out.push((name, entry_path));
+        }
+    }
+    out
+}
+
+struct AdminDirProbe {
+    has_commondir: bool,
+    head_stamp: Option<BulkStamp>,
+    gitdir_stamp: Option<BulkStamp>,
+    locked_stamp: Option<BulkStamp>,
+    index_stamp: Option<Option<BulkStamp>>,
+}
+
+fn read_one_entry(
+    git_dir: &Path,
+    refs_heads_dir: &Path,
+    loose_head_stamps: &HashMap<String, BulkStamp>,
+    name: String,
+    entry_path: PathBuf,
+) -> Option<PreCanonEntry> {
+    let probe = probe_admin_dir(&entry_path)?;
+    if !probe.has_commondir {
         return None;
     }
+    let head_stamp = probe.head_stamp?;
+    let gitdir_stamp = probe.gitdir_stamp?;
 
-    let (branch, pre_resolved_oid) = pre_resolve_head(git_dir, &head_content);
-    let (is_locked, lock_reason) = read_lock_status(&entry_path.join("locked"));
-    let dotgit_path = parse_gitdir_target(&entry_path, &gitdir_raw);
+    let admin = if let Some(cached) =
+        get_admin_entry(&entry_path, head_stamp, gitdir_stamp, probe.locked_stamp)
+    {
+        cached
+    } else {
+        let head_content = read_small_text(&entry_path.join("HEAD"))?;
+        let gitdir_raw = read_small_text(&entry_path.join("gitdir"))?;
+        let (branch, head_refname, detached_oid) = parse_head_fields(&head_content);
+        let raw_wt_path = parse_gitdir_target(&entry_path, &gitdir_raw)
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
+        let (is_locked, lock_reason) = if probe.locked_stamp.is_some() {
+            read_lock_status(&entry_path.join("locked"))
+        } else {
+            (false, None)
+        };
+        let built = CachedAdminEntry {
+            head_stamp,
+            gitdir_stamp,
+            locked_stamp: probe.locked_stamp,
+            head_content,
+            branch,
+            detached_oid,
+            head_refname,
+            raw_wt_path,
+            is_locked,
+            lock_reason,
+        };
+        put_admin_entry(entry_path.clone(), built.clone());
+        built
+    };
 
-    let Some(raw_wt_path) = dotgit_path
-        .as_deref()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
-    else {
+    let pre_resolved_oid = if let Some(oid) = admin.detached_oid {
+        Some(oid)
+    } else if let Some(branch) = admin.branch.as_deref() {
+        resolve_loose_branch_cached(git_dir, refs_heads_dir, loose_head_stamps, branch)
+    } else if let Some(refname) = admin.head_refname.as_deref() {
+        resolve_loose_ref_cached(git_dir, refname, None)
+    } else {
+        None
+    };
+
+    let Some(raw_wt_path) = admin.raw_wt_path else {
         return Some(PreCanonEntry {
             name,
             raw_path: entry_path,
             needs_parent_canon: false,
             is_missing: true,
-            is_locked,
-            lock_reason,
-            is_prunable: !is_locked,
-            head_content: Some(head_content),
-            branch,
+            is_locked: admin.is_locked,
+            lock_reason: admin.lock_reason,
+            is_prunable: !admin.is_locked,
+            head_content: Some(admin.head_content),
+            branch: admin.branch,
             pre_resolved_oid,
+            index_stamp: probe.index_stamp,
         });
     };
 
@@ -182,35 +269,70 @@ fn read_one_entry(git_dir: &Path, name: String, entry_path: PathBuf) -> Option<P
     // Exact `wt.is_prunable(None)` parity with libgit2 (`git_worktree_validate`):
     // a locked worktree is never prunable without `GIT_WORKTREE_PRUNE_LOCKED`;
     // otherwise prunable whenever the working directory is absent or not a dir.
-    let is_prunable = !is_locked && !is_dir;
+    let is_prunable = !admin.is_locked && !is_dir;
 
     Some(PreCanonEntry {
         name,
         raw_path,
         needs_parent_canon,
         is_missing,
-        is_locked,
-        lock_reason,
+        is_locked: admin.is_locked,
+        lock_reason: admin.lock_reason,
         is_prunable,
-        head_content: Some(head_content),
-        branch,
+        head_content: Some(admin.head_content),
+        branch: admin.branch,
         pre_resolved_oid,
+        index_stamp: probe.index_stamp,
     })
 }
 
-fn pre_resolve_head(git_dir: &Path, head_content: &str) -> (Option<String>, Option<Oid20>) {
+fn parse_head_fields(head_content: &str) -> (Option<String>, Option<String>, Option<Oid20>) {
     let line = head_content.lines().next().unwrap_or("").trim();
     if let Some(rest) = line.strip_prefix("ref:") {
         let refname = rest.trim();
         let branch = refname.strip_prefix("refs/heads/").map(str::to_owned);
-        let oid = read_loose_oid_stack(git_dir, refname);
-        (branch, oid)
+        (branch, Some(refname.to_string()), None)
     } else {
-        (None, parse_hex_oid(line))
+        (None, None, parse_hex_oid(line))
     }
 }
 
-fn read_loose_oid_stack(git_dir: &Path, refname: &str) -> Option<Oid20> {
+fn resolve_loose_branch_cached(
+    git_dir: &Path,
+    refs_heads_dir: &Path,
+    loose_head_stamps: &HashMap<String, BulkStamp>,
+    branch: &str,
+) -> Option<Oid20> {
+    if !branch.contains('/') {
+        // Fast path: flat branch name already probed in bulk by
+        // `bulk_flat_ref_stamps`. On macOS, absence from the map means the
+        // loose file does not exist (caller falls back to `packed-refs` in
+        // `RefTable` without a single ENOENT syscall!).
+        if let Some(&stamp) = loose_head_stamps.get(branch) {
+            let ref_path = refs_heads_dir.join(branch);
+            if let Some(cached) = get_loose_ref_with_stamp(&ref_path, stamp) {
+                return match cached {
+                    CachedLooseRef::Oid(oid) => Some(oid),
+                    CachedLooseRef::SymRef(_) | CachedLooseRef::Invalid => None,
+                };
+            }
+            return read_and_cache_loose_oid(ref_path, stamp);
+        }
+        #[cfg(target_os = "macos")]
+        if !loose_head_stamps.is_empty() {
+            return None;
+        }
+    }
+
+    let full_ref = format!("refs/heads/{branch}");
+    resolve_loose_ref_cached(git_dir, &full_ref, None)
+}
+
+fn resolve_loose_ref_cached(
+    git_dir: &Path,
+    refname: &str,
+    pre_stamp: Option<BulkStamp>,
+) -> Option<Oid20> {
     if refname.is_empty()
         || refname.starts_with('/')
         || refname.contains('\0')
@@ -220,14 +342,39 @@ fn read_loose_oid_stack(git_dir: &Path, refname: &str) -> Option<Oid20> {
     {
         return None;
     }
-    let mut buf = [0u8; 64];
-    let n = read_stack_err(&git_dir.join(refname), &mut buf).ok()?;
+    let path = git_dir.join(refname);
+    let stamp = match pre_stamp {
+        Some(s) => s,
+        None => BulkStamp::from(FileStamp::of_path(&path)?),
+    };
+    if let Some(cached) = get_loose_ref_with_stamp(&path, stamp) {
+        return match cached {
+            CachedLooseRef::Oid(oid) => Some(oid),
+            CachedLooseRef::SymRef(_) | CachedLooseRef::Invalid => None,
+        };
+    }
+    read_and_cache_loose_oid(path, stamp)
+}
+
+fn read_and_cache_loose_oid(path: PathBuf, stamp: BulkStamp) -> Option<Oid20> {
+    let mut buf = [0u8; 128];
+    let n = read_stack_err(&path, &mut buf).ok()?;
     let s = std::str::from_utf8(&buf[..n]).ok()?;
     let line = s.lines().next().unwrap_or("").trim();
-    if line.starts_with("ref:") {
+    if let Some(rest) = line.strip_prefix("ref:") {
+        let target = rest.trim();
+        if !target.is_empty() {
+            put_loose_ref_with_stamp(path, stamp, CachedLooseRef::SymRef(target.to_string()));
+        }
         return None;
     }
-    parse_hex_oid(line)
+    if let Some(oid) = parse_hex_oid(line) {
+        put_loose_ref_with_stamp(path, stamp, CachedLooseRef::Oid(oid));
+        Some(oid)
+    } else {
+        put_loose_ref_with_stamp(path, stamp, CachedLooseRef::Invalid);
+        None
+    }
 }
 
 fn parse_gitdir_target(entry_dir: &Path, content: &str) -> Option<PathBuf> {
@@ -312,6 +459,298 @@ fn read_stack_err(path: &Path, buf: &mut [u8]) -> std::result::Result<usize, i32
 
 fn os_str_to_cstring(s: &OsStr) -> Option<CString> {
     CString::new(s.as_bytes()).ok()
+}
+
+// ---------------------------------------------------------------------------
+// Platform directory probes: macOS `getattrlistbulk` vs Linux `stat`
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "macos")]
+fn probe_admin_dir(entry_path: &Path) -> Option<AdminDirProbe> {
+    let mut probe = AdminDirProbe {
+        has_commondir: false,
+        head_stamp: None,
+        gitdir_stamp: None,
+        locked_stamp: None,
+        index_stamp: Some(None),
+    };
+
+    bulk_visit_regular_files(entry_path, |name, stamp, is_reg, is_symlink| match name {
+        b"commondir" => {
+            probe.has_commondir = is_reg || (is_symlink && entry_path.join("commondir").is_file());
+        }
+        b"HEAD" => {
+            probe.head_stamp = if is_reg {
+                Some(stamp)
+            } else if is_symlink {
+                FileStamp::of_path(&entry_path.join("HEAD")).map(BulkStamp::from)
+            } else {
+                None
+            };
+        }
+        b"gitdir" => {
+            probe.gitdir_stamp = if is_reg {
+                Some(stamp)
+            } else if is_symlink {
+                FileStamp::of_path(&entry_path.join("gitdir")).map(BulkStamp::from)
+            } else {
+                None
+            };
+        }
+        b"locked" => {
+            probe.locked_stamp = if is_reg {
+                Some(stamp)
+            } else if is_symlink {
+                FileStamp::of_path(&entry_path.join("locked")).map(BulkStamp::from)
+            } else {
+                None
+            };
+        }
+        b"index" => {
+            probe.index_stamp = if is_reg { Some(Some(stamp)) } else { None };
+        }
+        _ => {}
+    })?;
+
+    Some(probe)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn probe_admin_dir(entry_path: &Path) -> Option<AdminDirProbe> {
+    let head_stamp = FileStamp::of_path(&entry_path.join("HEAD")).map(BulkStamp::from);
+    let gitdir_stamp = FileStamp::of_path(&entry_path.join("gitdir")).map(BulkStamp::from);
+    let has_commondir = entry_path.join("commondir").is_file();
+    let locked_stamp = FileStamp::of_path(&entry_path.join("locked")).map(BulkStamp::from);
+    Some(AdminDirProbe {
+        has_commondir,
+        head_stamp,
+        gitdir_stamp,
+        locked_stamp,
+        index_stamp: None,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn bulk_flat_ref_stamps(refs_heads_dir: &Path) -> HashMap<String, BulkStamp> {
+    let mut map = HashMap::new();
+    let _ = bulk_visit_regular_files(refs_heads_dir, |name, stamp, is_reg, _is_symlink| {
+        if is_reg {
+            if let Ok(s) = std::str::from_utf8(name) {
+                map.insert(s.to_string(), stamp);
+            }
+        }
+    });
+    map
+}
+
+#[cfg(not(target_os = "macos"))]
+fn bulk_flat_ref_stamps(_refs_heads_dir: &Path) -> HashMap<String, BulkStamp> {
+    HashMap::new()
+}
+
+#[cfg(target_os = "macos")]
+fn bulk_visit_regular_files(
+    dir_path: &Path,
+    mut on_entry: impl FnMut(&[u8], BulkStamp, bool, bool),
+) -> Option<()> {
+    use std::cell::RefCell;
+
+    const ATTR_BIT_MAP_COUNT: u16 = 5;
+    const ATTR_CMN_NAME: u32 = 0x0000_0001;
+    const ATTR_CMN_OBJTYPE: u32 = 0x0000_0008;
+    const ATTR_CMN_MODTIME: u32 = 0x0000_0400;
+    const ATTR_CMN_CHGTIME: u32 = 0x0000_0800;
+    const ATTR_CMN_FILEID: u32 = 0x0200_0000;
+    const ATTR_CMN_RETURNED_ATTRS: u32 = 0x8000_0000;
+    const ATTR_FILE_DATALENGTH: u32 = 0x0000_0200;
+    const FSOPT_NOFOLLOW: u64 = 0x0000_0001;
+    const VREG: u32 = 1;
+    const VLNK: u32 = 5;
+
+    #[repr(C)]
+    struct AttrList {
+        bitmapcount: u16,
+        reserved: u16,
+        commonattr: u32,
+        volattr: u32,
+        dirattr: u32,
+        fileattr: u32,
+        forkattr: u32,
+    }
+
+    extern "C" {
+        fn getattrlistbulk(
+            dirfd: libc::c_int,
+            alist: *mut AttrList,
+            attribute_buffer: *mut libc::c_void,
+            buffer_size: libc::size_t,
+            options: u64,
+        ) -> libc::c_int;
+    }
+
+    thread_local! {
+        static PROBE_BUF: RefCell<Vec<u8>> = RefCell::new(vec![0u8; 16 * 1024]);
+    }
+
+    let cpath = os_str_to_cstring(dir_path.as_os_str())?;
+    // SAFETY: `cpath` is NUL-terminated.
+    let raw_fd = unsafe {
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        return None;
+    }
+    // SAFETY: `raw_fd` is owned exclusively here.
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+    let mut alist = AttrList {
+        bitmapcount: ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: ATTR_CMN_RETURNED_ATTRS
+            | ATTR_CMN_NAME
+            | ATTR_CMN_OBJTYPE
+            | ATTR_CMN_MODTIME
+            | ATTR_CMN_CHGTIME
+            | ATTR_CMN_FILEID,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: ATTR_FILE_DATALENGTH,
+        forkattr: 0,
+    };
+
+    PROBE_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        loop {
+            // SAFETY: `dir_fd`, `alist`, and `buf` are valid.
+            let count = unsafe {
+                getattrlistbulk(
+                    dir_fd.as_raw_fd(),
+                    &mut alist,
+                    buf.as_mut_ptr().cast::<libc::c_void>(),
+                    buf.len(),
+                    FSOPT_NOFOLLOW,
+                )
+            };
+            if count < 0 {
+                let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if err == libc::EINTR {
+                    continue;
+                }
+                return None;
+            }
+            if count == 0 {
+                break;
+            }
+
+            let mut offset = 0usize;
+            for _ in 0..count {
+                if offset + 4 > buf.len() {
+                    return None;
+                }
+                let rec_len =
+                    u32::from_ne_bytes(buf[offset..offset + 4].try_into().unwrap()) as usize;
+                if rec_len < 24 || offset + rec_len > buf.len() {
+                    return None;
+                }
+                let rec_end = offset + rec_len;
+                let mut cur = offset + 4;
+
+                let ret_common = u32::from_ne_bytes(buf[cur..cur + 4].try_into().unwrap());
+                let ret_file = u32::from_ne_bytes(buf[cur + 12..cur + 16].try_into().unwrap());
+                cur += 20;
+
+                let mut name: &[u8] = &[];
+                if (ret_common & ATTR_CMN_NAME) != 0 {
+                    if cur + 8 > rec_end {
+                        return None;
+                    }
+                    let data_off = i32::from_ne_bytes(buf[cur..cur + 4].try_into().unwrap());
+                    let name_len =
+                        u32::from_ne_bytes(buf[cur + 4..cur + 8].try_into().unwrap()) as usize;
+                    let name_start = (cur as isize + data_off as isize) as usize;
+                    let name_end = name_start.saturating_add(name_len);
+                    if name_start < offset || name_end > rec_end {
+                        return None;
+                    }
+                    let mut slice = &buf[name_start..name_end];
+                    while slice.last() == Some(&0) {
+                        slice = &slice[..slice.len() - 1];
+                    }
+                    name = slice;
+                    cur += 8;
+                }
+
+                let mut objtype = 0u32;
+                if (ret_common & ATTR_CMN_OBJTYPE) != 0 {
+                    if cur + 4 > rec_end {
+                        return None;
+                    }
+                    objtype = u32::from_ne_bytes(buf[cur..cur + 4].try_into().unwrap());
+                    cur += 4;
+                }
+
+                let mut mtime_sec = 0i64;
+                let mut mtime_nsec = 0i64;
+                if (ret_common & ATTR_CMN_MODTIME) != 0 {
+                    if cur + 16 > rec_end {
+                        return None;
+                    }
+                    mtime_sec = i64::from_ne_bytes(buf[cur..cur + 8].try_into().unwrap());
+                    mtime_nsec = i64::from_ne_bytes(buf[cur + 8..cur + 16].try_into().unwrap());
+                    cur += 16;
+                }
+
+                let mut ctime_sec = 0i64;
+                let mut ctime_nsec = 0i64;
+                if (ret_common & ATTR_CMN_CHGTIME) != 0 {
+                    if cur + 16 > rec_end {
+                        return None;
+                    }
+                    ctime_sec = i64::from_ne_bytes(buf[cur..cur + 8].try_into().unwrap());
+                    ctime_nsec = i64::from_ne_bytes(buf[cur + 8..cur + 16].try_into().unwrap());
+                    cur += 16;
+                }
+
+                let mut ino = 0u64;
+                if (ret_common & ATTR_CMN_FILEID) != 0 {
+                    if cur + 8 > rec_end {
+                        return None;
+                    }
+                    ino = u64::from_ne_bytes(buf[cur..cur + 8].try_into().unwrap());
+                    cur += 8;
+                }
+
+                let mut size = 0u64;
+                if (ret_file & ATTR_FILE_DATALENGTH) != 0 {
+                    if cur + 8 > rec_end {
+                        return None;
+                    }
+                    let raw_size = i64::from_ne_bytes(buf[cur..cur + 8].try_into().unwrap());
+                    if raw_size >= 0 {
+                        size = raw_size as u64;
+                    }
+                }
+
+                if !name.is_empty() {
+                    let stamp = BulkStamp {
+                        ino,
+                        size,
+                        mtime_sec,
+                        mtime_nsec,
+                        ctime_sec,
+                        ctime_nsec,
+                    };
+                    on_entry(name, stamp, objtype == VREG, objtype == VLNK);
+                }
+
+                offset = rec_end;
+            }
+        }
+        Some(())
+    })
 }
 
 #[cfg(test)]

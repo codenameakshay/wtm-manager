@@ -4,6 +4,9 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use super::cache::{get_or_load_ignore, CachedIgnore};
 
 /// Result of loading a `.gitignore` / exclude file.
 #[derive(Debug, Clone)]
@@ -127,10 +130,10 @@ impl IgnoreFile {
 }
 
 /// Shared base ignore layers loaded ONCE per `worktree::list` call (global
-/// excludes + `<git_dir>/info/exclude`).
+/// excludes + `<git_dir>/info/exclude`), backed by the stat-validated cache.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct BaseIgnores {
-    layers: Vec<IgnoreFile>,
+    layers: Vec<Arc<IgnoreFile>>,
     pub(crate) needs_fallback: bool,
 }
 
@@ -143,26 +146,26 @@ impl BaseIgnores {
         let mut layers = Vec::with_capacity(2);
         let mut needs_fallback = false;
         if let Some(global_path) = resolve_global_excludes_path(configured_excludes) {
-            match IgnoreFile::load(Vec::new(), &global_path) {
-                IgnoreLoad::Loaded(file) => {
+            match get_or_load_ignore(&global_path, &[]) {
+                CachedIgnore::Loaded(file) => {
                     if ignorecase && file.has_non_ascii() {
                         needs_fallback = true;
                     }
                     layers.push(file);
                 }
-                IgnoreLoad::Empty => {}
-                IgnoreLoad::Fallback => needs_fallback = true,
+                CachedIgnore::Empty => {}
+                CachedIgnore::Fallback => needs_fallback = true,
             }
         }
-        match IgnoreFile::load(Vec::new(), &git_dir.join("info").join("exclude")) {
-            IgnoreLoad::Loaded(file) => {
+        match get_or_load_ignore(&git_dir.join("info").join("exclude"), &[]) {
+            CachedIgnore::Loaded(file) => {
                 if ignorecase && file.has_non_ascii() {
                     needs_fallback = true;
                 }
                 layers.push(file);
             }
-            IgnoreLoad::Empty => {}
-            IgnoreLoad::Fallback => needs_fallback = true,
+            CachedIgnore::Empty => {}
+            CachedIgnore::Fallback => needs_fallback = true,
         }
         Self {
             layers,
@@ -190,7 +193,7 @@ fn resolve_global_excludes_path(configured: Option<&Path>) -> Option<PathBuf> {
 /// Scoped stack of active ignore files during a top-down directory walk.
 pub(crate) struct IgnoreStack<'a> {
     base: &'a BaseIgnores,
-    scoped: Vec<IgnoreFile>,
+    scoped: Vec<Arc<IgnoreFile>>,
     ignorecase: bool,
 }
 
@@ -203,7 +206,7 @@ impl<'a> IgnoreStack<'a> {
         }
     }
 
-    pub(crate) fn push(&mut self, file: IgnoreFile) {
+    pub(crate) fn push(&mut self, file: Arc<IgnoreFile>) {
         if !file.is_empty() {
             self.scoped.push(file);
         }
@@ -610,13 +613,13 @@ mod tests {
     fn gitignore_rules_negation_anchoring_and_globstar() {
         let base = BaseIgnores::default();
         let mut stack = IgnoreStack::new(&base, false);
-        stack.push(
+        stack.push(Arc::new(
             IgnoreFile::parse(
                 Vec::new(),
                 "*.log\n!important.log\n/root-only.txt\ndir-only/\na/**/b.txt\n[a-c].tmp\n",
             )
             .unwrap(),
-        );
+        ));
 
         assert!(stack.is_ignored(b"debug.log", false));
         assert!(stack.is_ignored(b"sub/debug.log", false));
@@ -637,7 +640,9 @@ mod tests {
         assert!(!stack.is_ignored(b"d.tmp", false));
 
         // Nested .gitignore overrides root .gitignore.
-        stack.push(IgnoreFile::parse(b"sub".to_vec(), "important.log\n!keep.log\n").unwrap());
+        stack.push(Arc::new(
+            IgnoreFile::parse(b"sub".to_vec(), "important.log\n!keep.log\n").unwrap(),
+        ));
         assert!(stack.is_ignored(b"sub/important.log", false));
         assert!(!stack.is_ignored(b"sub/keep.log", false));
     }
@@ -646,7 +651,9 @@ mod tests {
     fn gitignore_ignorecase_and_wildmatch_fallback_guards() {
         let base = BaseIgnores::default();
         let mut stack = IgnoreStack::new(&base, true);
-        stack.push(IgnoreFile::parse(Vec::new(), "*.LOG\n!Keep.log\nPre*\n[A-C]?.tmp\n").unwrap());
+        stack.push(Arc::new(
+            IgnoreFile::parse(Vec::new(), "*.LOG\n!Keep.log\nPre*\n[A-C]?.tmp\n").unwrap(),
+        ));
         assert!(stack.is_ignored(b"debug.log", false));
         assert!(!stack.is_ignored(b"keep.log", false));
         assert!(stack.is_ignored(b"prefix.txt", false));

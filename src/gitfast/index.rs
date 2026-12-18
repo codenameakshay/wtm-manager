@@ -3,10 +3,10 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 
+use super::cache::{BulkStamp, FileStamp};
 use super::Oid20;
 
 /// SHA-1 OID of the empty Git tree (`4b825dc642cb6eb9a060e54bf8d69288fbee4904`).
@@ -84,6 +84,7 @@ impl ParsedIndex {
     }
 
     /// Binary search for an exact tracked path.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn find_exact(&self, rel_path: &[u8]) -> Option<usize> {
         self.entries
@@ -93,6 +94,7 @@ impl ParsedIndex {
 
     /// Does the index contain at least one tracked entry strictly inside
     /// `dir_rel` (i.e. with prefix `dir_rel + "/"`), in O(log N)?
+    #[cfg(test)]
     pub(crate) fn has_tracked_under_dir(&self, dir_rel: &[u8]) -> bool {
         if self.entries.is_empty() {
             return false;
@@ -115,23 +117,66 @@ impl ParsedIndex {
         })
     }
 
-    /// Check if any tracked entry in `dir_rel` (direct child or subdirectory)
-    /// matches `name` ASCII case-insensitively. Used only on `core.ignorecase`
-    /// misses to guard against case-only renames on case-insensitive APFS.
-    pub(crate) fn has_case_insensitive_collision(&self, dir_rel: &[u8], name: &[u8]) -> bool {
-        // Only check direct children of `dir_rel` (or prefix `dir_rel/name/`).
-        let prefix_len = if dir_rel.is_empty() {
-            0
-        } else {
-            dir_rel.len() + 1
-        };
-        for entry in &self.entries {
-            if !dir_rel.is_empty()
-                && (!entry.path.starts_with(dir_rel)
-                    || entry.path.get(dir_rel.len()) != Some(&b'/'))
-            {
-                continue;
+    /// Narrow `[lo..hi]` to the sorted subrange of entries strictly under
+    /// `dir_rel` (i.e., starting with `dir_rel + "/"`).
+    pub(crate) fn subdir_range(&self, lo: usize, hi: usize, dir_rel: &[u8]) -> (usize, usize) {
+        if lo >= hi {
+            return (lo, lo);
+        }
+        let slice = &self.entries[lo..hi];
+        let start_rel = slice.partition_point(|e| {
+            let p = e.path.as_slice();
+            match p.get(..dir_rel.len()) {
+                Some(head) => match head.cmp(dir_rel) {
+                    std::cmp::Ordering::Less => true,
+                    std::cmp::Ordering::Greater => false,
+                    std::cmp::Ordering::Equal => p.get(dir_rel.len()).is_none_or(|&b| b < b'/'),
+                },
+                None => p < dir_rel,
             }
+        });
+        let start = lo + start_rel;
+        if start >= hi
+            || !self.entries[start].path.starts_with(dir_rel)
+            || self.entries[start].path.get(dir_rel.len()) != Some(&b'/')
+        {
+            return (start, start);
+        }
+        let tail = &self.entries[start..hi];
+        let len_rel = tail.partition_point(|e| {
+            e.path.starts_with(dir_rel) && e.path.get(dir_rel.len()) == Some(&b'/')
+        });
+        (start, start + len_rel)
+    }
+
+    /// Binary search for an exact tracked path within `[lo..hi]` where every
+    /// entry in `lo..hi` already shares `prefix_len` leading bytes with
+    /// `rel_path` (avoiding repeated prefix comparisons).
+    #[inline]
+    pub(crate) fn find_exact_in_range(
+        &self,
+        lo: usize,
+        hi: usize,
+        prefix_len: usize,
+        name: &[u8],
+    ) -> Option<usize> {
+        let slice = &self.entries[lo..hi];
+        slice
+            .binary_search_by(|e| e.path[prefix_len..].cmp(name))
+            .ok()
+            .map(|rel| lo + rel)
+    }
+
+    /// Check if any tracked entry in `[lo..hi]` (sharing `prefix_len`) has a
+    /// first path component matching `name` ASCII case-insensitively.
+    pub(crate) fn has_case_insensitive_collision_in_range(
+        &self,
+        lo: usize,
+        hi: usize,
+        prefix_len: usize,
+        name: &[u8],
+    ) -> bool {
+        for entry in &self.entries[lo..hi] {
             let rest = &entry.path[prefix_len..];
             let child = rest.split(|&b| b == b'/').next().unwrap_or(rest);
             if child.eq_ignore_ascii_case(name) {
@@ -154,19 +199,8 @@ pub(crate) enum IndexLoad {
     Fallback,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileStamp {
-    dev: u64,
-    ino: u64,
-    size: u64,
-    mtime_sec: i64,
-    mtime_nsec: i64,
-    ctime_sec: i64,
-    ctime_nsec: i64,
-}
-
 struct CachedIndex {
-    stamp: FileStamp,
+    stamp: BulkStamp,
     parsed: Option<Arc<ParsedIndex>>, // None => cached Fallback
 }
 
@@ -176,22 +210,27 @@ fn index_cache() -> &'static RwLock<HashMap<PathBuf, CachedIndex>> {
 }
 
 /// Load and parse `index_path`, hitting the global stat-keyed cache when the
-/// index file's `(dev, ino, size, mtime, ctime)` is unchanged.
+/// index file's `(ino, size, mtime, ctime)` is unchanged.
+#[cfg(test)]
 pub(crate) fn load_index(index_path: &Path) -> IndexLoad {
-    let meta = match fs::metadata(index_path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return IndexLoad::Missing,
-        Err(_) => return IndexLoad::Fallback,
-    };
+    load_index_with_hint(index_path, None)
+}
 
-    let stamp = FileStamp {
-        dev: meta.dev(),
-        ino: meta.ino(),
-        size: meta.size(),
-        mtime_sec: meta.mtime(),
-        mtime_nsec: meta.mtime_nsec(),
-        ctime_sec: meta.ctime(),
-        ctime_nsec: meta.ctime_nsec(),
+/// Like `load_index`, accepting an optional pre-fetched `BulkStamp` from a
+/// directory `getattrlistbulk` pass (`Some(None)` = index known absent,
+/// `Some(Some(stamp))` = index known present with `stamp`, `None` = stat now).
+pub(crate) fn load_index_with_hint(
+    index_path: &Path,
+    pre_stamp: Option<Option<BulkStamp>>,
+) -> IndexLoad {
+    let stamp = match pre_stamp {
+        Some(Some(s)) => s,
+        Some(None) => return IndexLoad::Missing,
+        None => match fs::metadata(index_path) {
+            Ok(m) => BulkStamp::from(FileStamp::from_metadata(&m)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return IndexLoad::Missing,
+            Err(_) => return IndexLoad::Fallback,
+        },
     };
 
     if let Ok(guard) = index_cache().read() {
