@@ -269,76 +269,28 @@ fn rm(
     global: &GlobalArgs,
 ) -> Result<()> {
     let host = remote::find_host(name)?;
-    let repos = remote::scan(&host, false)?;
-
-    let mut found: Option<(RemoteRepo, RemoteWorktree)> = None;
-    'search: for repo in &repos {
-        for w in &repo.worktrees {
-            if w.info.path == path {
-                found = Some((repo.clone(), w.clone()));
-                break 'search;
-            }
-        }
-    }
-    let Some((repo, worktree)) = found else {
-        return Err(Error::Other(format!(
-            "no worktree at {} on {}",
-            path.display(),
-            host.name
-        )));
-    };
-    if worktree.info.is_main {
-        return Err(Error::MainWorktree {
-            action: "remove".to_string(),
-        });
-    }
-
-    let branch = worktree.info.branch.clone();
-    if let Some(b) = branch.as_deref().filter(|_| with_branch) {
-        if repo.protected_branches.iter().any(|p| p == b) {
-            return Err(Error::ProtectedBranch(b.to_string()));
-        }
-    }
-    let display_name = worktree.info.display_name().to_string();
-    let delete_branch = with_branch && branch.is_some();
-    let candidate = PruneCandidate {
-        info: worktree.info.clone(),
-        reasons: Vec::new(),
-        delete_branch,
-    };
-    let outcome = remote::remove_worktrees(&host, &repo.path, &[candidate], force)?
-        .into_iter()
-        .next()
-        .expect("one target produces one outcome");
-
-    if !outcome.removed {
-        return Err(Error::Other(
-            outcome
-                .message
-                .unwrap_or_else(|| "remove failed".to_string()),
-        ));
-    }
-    let branch_deleted = delete_branch && outcome.message.is_none();
+    let removed = remote::remove_worktree_targeted(&host, path, force, with_branch)?;
 
     if json {
         output::print_json(&serde_json::json!({
             "ok": true,
             "action": "remove",
             "host": host.name,
-            "name": display_name,
-            "branch": branch,
-            "path": worktree.info.path,
-            "branch_deleted": branch_deleted,
+            "name": removed.display_name,
+            "branch": removed.branch,
+            "path": removed.path,
+            "branch_deleted": removed.branch_deleted,
         }));
     } else {
         if !global.quiet {
             eprintln!(
-                "removed {display_name} ({}) on {}",
-                worktree.info.path.display(),
+                "removed {} ({}) on {}",
+                removed.display_name,
+                removed.path.display(),
                 host.name
             );
         }
-        if let Some(message) = &outcome.message {
+        if let Some(message) = &removed.message {
             eprintln!("{message}");
         }
     }
@@ -358,23 +310,23 @@ fn prune(
     global: &GlobalArgs,
 ) -> Result<()> {
     let host = remote::find_host(name)?;
-    let repos_all = remote::scan(&host, dry_run)?;
-    let repos: Vec<&RemoteRepo> = if let Some(target) = in_repo {
-        let filtered: Vec<&RemoteRepo> = repos_all.iter().filter(|r| r.path == target).collect();
-        if filtered.is_empty() {
-            return Err(Error::Other(format!(
-                "no repository at {} on {}",
-                target.display(),
-                host.name
-            )));
+    let repos_all: Vec<RemoteRepo> = if let Some(target) = in_repo {
+        match remote::scan_repo(&host, target, dry_run)? {
+            Some(repo) => vec![repo],
+            None => {
+                return Err(Error::Other(format!(
+                    "no repository at {} on {}",
+                    target.display(),
+                    host.name
+                )));
+            }
         }
-        filtered
     } else {
-        repos_all.iter().collect()
+        remote::scan(&host, dry_run)?
     };
 
     let mut plan: Vec<(&RemoteRepo, Vec<PruneCandidate>, Vec<PruneCandidate>)> = Vec::new();
-    for repo in repos {
+    for repo in &repos_all {
         let candidates = remote::prune_candidates(repo, merged, gone, detached);
         let (kept, skipped) = if force {
             (candidates, Vec::new())
@@ -473,38 +425,44 @@ fn prune(
 
     let mut removed = 0usize;
     let mut failures: Vec<String> = Vec::new();
-    for (repo, kept, _skipped) in &plan {
-        if kept.is_empty() {
-            continue;
-        }
-        let outcomes = match remote::remove_worktrees(&host, &repo.path, kept, force) {
-            Ok(outcomes) => outcomes,
-            Err(e) => {
-                for c in kept {
-                    failures.push(format!("{}: {e}", c.info.display_name()));
+    let batches: Vec<(&Path, &[PruneCandidate])> = plan
+        .iter()
+        .filter(|(_, kept, _)| !kept.is_empty())
+        .map(|(repo, kept, _)| (repo.path.as_path(), kept.as_slice()))
+        .collect();
+    if !batches.is_empty() {
+        match remote::remove_worktrees_batch(&host, &batches, force) {
+            Ok(all_outcomes) => {
+                for ((_, kept), outcomes) in batches.iter().zip(all_outcomes) {
+                    for (c, outcome) in kept.iter().zip(outcomes) {
+                        if outcome.removed {
+                            removed += 1;
+                            if !json {
+                                println!(
+                                    "removed {} ({})",
+                                    c.info.display_name(),
+                                    c.info.path.display()
+                                );
+                            }
+                            if let Some(message) = outcome.message {
+                                failures.push(format!("{}: {message}", c.info.display_name()));
+                            }
+                        } else {
+                            failures.push(format!(
+                                "{}: {}",
+                                c.info.display_name(),
+                                outcome.message.unwrap_or_else(|| "failed".to_string())
+                            ));
+                        }
+                    }
                 }
-                continue;
             }
-        };
-        for (c, outcome) in kept.iter().zip(outcomes) {
-            if outcome.removed {
-                removed += 1;
-                if !json {
-                    println!(
-                        "removed {} ({})",
-                        c.info.display_name(),
-                        c.info.path.display()
-                    );
+            Err(e) => {
+                for (_, kept) in &batches {
+                    for c in *kept {
+                        failures.push(format!("{}: {e}", c.info.display_name()));
+                    }
                 }
-                if let Some(message) = outcome.message {
-                    failures.push(format!("{}: {message}", c.info.display_name()));
-                }
-            } else {
-                failures.push(format!(
-                    "{}: {}",
-                    c.info.display_name(),
-                    outcome.message.unwrap_or_else(|| "failed".to_string())
-                ));
             }
         }
     }

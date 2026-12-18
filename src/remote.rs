@@ -15,6 +15,7 @@
 //! Hosts are persisted in `hosts.json` next to the GUI's `repos.json`, so the
 //! CLI and the app share one list.
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -213,7 +214,39 @@ pub struct RemoteWorktree {
 /// there, rather than guess which branches it protects.
 pub fn scan(host: &Host, with_sizes: bool) -> Result<Vec<RemoteRepo>> {
     let output = run_script(host, &scan_script(&host.roots, with_sizes))?;
-    parse_scan(&output)
+    resolve_scanned_repos(parse_scan(&output))
+}
+
+/// Scan a single repository at `repo_path` on `host` directly, without
+/// searching `host.roots`. Returns `Ok(None)` when `repo_path` is not a
+/// non-bare main repository on the host. One ssh round trip.
+pub fn scan_repo(host: &Host, repo_path: &Path, with_sizes: bool) -> Result<Option<RemoteRepo>> {
+    let output = run_script(host, &scan_repo_script(repo_path, with_sizes))?;
+    let repos = resolve_scanned_repos(parse_scan(&output))?;
+    Ok(repos.into_iter().next())
+}
+
+/// Lightweight status-less, size-less scan of all repositories under
+/// `host.roots`. Used as the missing-directory fallback for `host rm` so it
+/// does not compute `git status`, `for-each-ref`, or `du` across the host.
+pub(crate) fn scan_light(host: &Host) -> Result<Vec<RemoteRepo>> {
+    let output = run_script(host, &scan_light_script(&host.roots))?;
+    resolve_scanned_repos(parse_scan(&output))
+}
+
+/// Compute disk usage (`du -sk`) in bytes for each existing directory in
+/// `paths` on `host`, in one ssh round trip using a bounded parallel job pool.
+/// Paths that do not exist on the host are omitted from the returned list.
+pub fn scan_sizes_only(host: &Host, paths: &[PathBuf]) -> Result<Vec<(PathBuf, u64)>> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let output = run_script(host, &sizes_only_script(paths))?;
+    Ok(parse_sizes_only(&output))
+}
+
+fn resolve_scanned_repos(parsed: Vec<(RemoteRepo, RepoConfigText)>) -> Result<Vec<RemoteRepo>> {
+    parsed
         .into_iter()
         .map(|(mut repo, files)| {
             repo.protected_branches = config::load_with_repo_files(
@@ -290,14 +323,51 @@ pub fn remove_worktrees(
     targets: &[PruneCandidate],
     force: bool,
 ) -> Result<Vec<RemoveOutcome>> {
-    let (main, linked): (Vec<&PruneCandidate>, Vec<&PruneCandidate>) =
-        targets.iter().partition(|t| t.info.is_main);
-    let mut outcomes = if linked.is_empty() {
+    Ok(
+        remove_worktrees_batch(host, &[(repo_path, targets)], force)?
+            .into_iter()
+            .next()
+            .unwrap_or_default(),
+    )
+}
+
+/// Remove worktrees across multiple repositories on `host` in ONE ssh round
+/// trip. Each entry in `batches` is `(repo_path, targets)`; returns one
+/// `Vec<RemoveOutcome>` per batch in the same order.
+///
+/// Within each repository, branches eligible for deletion are removed with a
+/// single batched `git branch -D` call (falling back to per-branch deletion
+/// only if the batch fails so each failure is attributed accurately), followed
+/// by one `git worktree prune`.
+pub fn remove_worktrees_batch(
+    host: &Host,
+    batches: &[(&Path, &[PruneCandidate])],
+    force: bool,
+) -> Result<Vec<Vec<RemoveOutcome>>> {
+    let mut partitioned: Vec<(&Path, Vec<&PruneCandidate>, Vec<&PruneCandidate>)> =
+        Vec::with_capacity(batches.len());
+    for (repo_path, targets) in batches {
+        let (main, linked): (Vec<&PruneCandidate>, Vec<&PruneCandidate>) =
+            targets.iter().partition(|t| t.info.is_main);
+        partitioned.push((*repo_path, main, linked));
+    }
+
+    let ssh_batches: Vec<(&Path, &[&PruneCandidate])> = partitioned
+        .iter()
+        .filter(|(_, _, linked)| !linked.is_empty())
+        .map(|(repo_path, _, linked)| (*repo_path, linked.as_slice()))
+        .collect();
+
+    let reported = if ssh_batches.is_empty() {
         Vec::new()
     } else {
-        let output = run_script(host, &remove_script(repo_path, &linked, force))?;
-        let reported = parse_remove(&output);
-        linked
+        let output = run_script(host, &remove_batch_script(&ssh_batches, force))?;
+        parse_remove(&output)
+    };
+
+    let mut all_outcomes = Vec::with_capacity(partitioned.len());
+    for (_, main, linked) in partitioned {
+        let mut outcomes: Vec<RemoveOutcome> = linked
             .iter()
             .map(|t| {
                 reported
@@ -310,21 +380,192 @@ pub fn remove_worktrees(
                         message: Some("the host did not report a result".to_string()),
                     })
             })
-            .collect()
+            .collect();
+        outcomes.extend(main.iter().map(|t| {
+            RemoveOutcome {
+                path: t.info.path.clone(),
+                removed: false,
+                message: Some(
+                    Error::MainWorktree {
+                        action: "remove".to_string(),
+                    }
+                    .to_string(),
+                ),
+            }
+        }));
+        all_outcomes.push(outcomes);
+    }
+    Ok(all_outcomes)
+}
+
+/// Result of a targeted single-path `wtm host rm`.
+#[derive(Debug, Clone)]
+pub(crate) struct TargetedRemove {
+    pub path: PathBuf,
+    pub display_name: String,
+    pub branch: Option<String>,
+    pub branch_deleted: bool,
+    pub message: Option<String>,
+}
+
+/// Remove a single worktree at `path` on `host` without running a full-VPS
+/// scan. Probes `path` directly via `git rev-parse --git-common-dir
+/// --show-toplevel`, enforces main-worktree and `protected_branches` rules
+/// identically to `scan` + `remove_worktrees`, and falls back to a status-less
+/// root scan ONLY when `path` does not exist on the host (missing directory).
+pub(crate) fn remove_worktree_targeted(
+    host: &Host,
+    path: &Path,
+    force: bool,
+    with_branch: bool,
+) -> Result<TargetedRemove> {
+    let global_protected = if with_branch {
+        config::load_with_repo_files(Path::new(""), None, None)?
+            .prune
+            .protected_branches
+    } else {
+        Vec::new()
     };
-    outcomes.extend(main.iter().map(|t| {
-        RemoveOutcome {
-            path: t.info.path.clone(),
-            removed: false,
-            message: Some(
-                Error::MainWorktree {
-                    action: "remove".to_string(),
-                }
-                .to_string(),
-            ),
+
+    let output = run_script(
+        host,
+        &targeted_rm_script(path, force, with_branch, &global_protected),
+    )?;
+    match parse_targeted_rm(&output) {
+        TargetedRmReply::Missing => remove_missing_via_light_scan(host, path, force, with_branch),
+        TargetedRmReply::NotFound => Err(Error::Other(format!(
+            "no worktree at {} on {}",
+            path.display(),
+            host.name
+        ))),
+        TargetedRmReply::Main => Err(Error::MainWorktree {
+            action: "remove".to_string(),
+        }),
+        TargetedRmReply::Protected(branch) => Err(Error::ProtectedBranch(branch)),
+        TargetedRmReply::NeedConfig => {
+            let repos = resolve_scanned_repos(parse_scan(&output))?;
+            let Some(repo) = repos.into_iter().next() else {
+                return Err(Error::Other(format!(
+                    "no worktree at {} on {}",
+                    path.display(),
+                    host.name
+                )));
+            };
+            let Some(worktree) = repo.worktrees.into_iter().next() else {
+                return Err(Error::Other(format!(
+                    "no worktree at {} on {}",
+                    path.display(),
+                    host.name
+                )));
+            };
+            remove_resolved_worktree(
+                host,
+                &repo.path,
+                &repo.protected_branches,
+                worktree,
+                force,
+                with_branch,
+            )
         }
-    }));
-    Ok(outcomes)
+        TargetedRmReply::Ok {
+            path: wt_path,
+            branch,
+            note,
+        } => {
+            let display_name = branch.clone().unwrap_or_else(|| {
+                wt_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| wt_path.display().to_string())
+            });
+            let delete_branch = with_branch && branch.is_some();
+            let branch_deleted = delete_branch && note.is_none();
+            Ok(TargetedRemove {
+                path: wt_path,
+                display_name,
+                branch,
+                branch_deleted,
+                message: note,
+            })
+        }
+        TargetedRmReply::Err { message } => Err(Error::Other(message)),
+    }
+}
+
+fn remove_missing_via_light_scan(
+    host: &Host,
+    path: &Path,
+    force: bool,
+    with_branch: bool,
+) -> Result<TargetedRemove> {
+    let repos = scan_light(host)?;
+    for repo in repos {
+        for w in repo.worktrees {
+            if w.info.path == path {
+                return remove_resolved_worktree(
+                    host,
+                    &repo.path,
+                    &repo.protected_branches,
+                    w,
+                    force,
+                    with_branch,
+                );
+            }
+        }
+    }
+    Err(Error::Other(format!(
+        "no worktree at {} on {}",
+        path.display(),
+        host.name
+    )))
+}
+
+fn remove_resolved_worktree(
+    host: &Host,
+    repo_path: &Path,
+    protected_branches: &[String],
+    worktree: RemoteWorktree,
+    force: bool,
+    with_branch: bool,
+) -> Result<TargetedRemove> {
+    if worktree.info.is_main {
+        return Err(Error::MainWorktree {
+            action: "remove".to_string(),
+        });
+    }
+    let branch = worktree.info.branch.clone();
+    if let Some(b) = branch.as_deref().filter(|_| with_branch) {
+        if protected_branches.iter().any(|p| p == b) {
+            return Err(Error::ProtectedBranch(b.to_string()));
+        }
+    }
+    let display_name = worktree.info.display_name().to_string();
+    let delete_branch = with_branch && branch.is_some();
+    let wt_path = worktree.info.path.clone();
+    let candidate = PruneCandidate {
+        info: worktree.info,
+        reasons: Vec::new(),
+        delete_branch,
+    };
+    let outcome = remove_worktrees(host, repo_path, &[candidate], force)?
+        .into_iter()
+        .next()
+        .expect("one target produces one outcome");
+    if !outcome.removed {
+        return Err(Error::Other(
+            outcome
+                .message
+                .unwrap_or_else(|| "remove failed".to_string()),
+        ));
+    }
+    let branch_deleted = delete_branch && outcome.message.is_none();
+    Ok(TargetedRemove {
+        path: wt_path,
+        display_name,
+        branch,
+        branch_deleted,
+        message: outcome.message,
+    })
 }
 
 /// Round `bytes` to a short human size such as `812 KB` or `4.2 GB`.
@@ -370,19 +611,75 @@ const SSH_OPTIONS: &[&str] = &[
 ];
 
 /// Reuse one connection for the app's scan, remove, rescan sequence. The
-/// socket lives in `~/.ssh` (private to the user) and only when it exists.
-/// ssh first binds `<ControlPath>.<16 random chars>`: the home directory plus
-/// `MUX_PATH_OVERHEAD` bytes must fit a Unix socket path (104 on macOS).
+/// socket lives in `~/.ssh` (private to the user) when `~/.ssh` exists and
+/// fits inside a Unix socket path (104 bytes on macOS), otherwise falls back
+/// to a private `0o700` directory `/tmp/wtm-ssh-<euid>/%C` verified to be
+/// owned by the current effective UID and not a symlink.
+/// ssh first binds `<ControlPath>.<16 random chars>`: `%C` is 40 hex chars
+/// plus 17 bytes for the `.` and 16 random chars.
 const MUX_PATH_OVERHEAD: usize = "/.ssh/wtm-".len() + 40 + 17;
+const MUX_FALLBACK_SUFFIX_OVERHEAD: usize = "/".len() + 40 + 17;
 const SOCKET_PATH_MAX: usize = 104;
-const SSH_MUX_OPTIONS: &[&str] = &[
-    "-o",
-    "ControlMaster=auto",
-    "-o",
-    "ControlPath=~/.ssh/wtm-%C",
-    "-o",
-    "ControlPersist=60",
-];
+
+fn ensure_private_mux_dir(dir: &Path, euid: u32) -> bool {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    match builder.create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return false,
+    }
+
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() || !ft.is_dir() || meta.uid() != euid {
+        return false;
+    }
+    if (meta.permissions().mode() & 0o077) != 0 {
+        if std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).is_err() {
+            return false;
+        }
+        let Ok(rechecked) = std::fs::symlink_metadata(dir) else {
+            return false;
+        };
+        if rechecked.file_type().is_symlink()
+            || !rechecked.file_type().is_dir()
+            || rechecked.uid() != euid
+            || (rechecked.permissions().mode() & 0o077) != 0
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn resolve_mux_control_path(
+    home_dir: Option<&Path>,
+    fallback_base: &Path,
+    euid: u32,
+) -> Option<String> {
+    if let Some(home) = home_dir {
+        if home.as_os_str().len() + MUX_PATH_OVERHEAD <= SOCKET_PATH_MAX
+            && home.join(".ssh").is_dir()
+        {
+            return Some("~/.ssh/wtm-%C".to_string());
+        }
+    }
+    let fallback_dir = fallback_base.join(format!("wtm-ssh-{euid}"));
+    let dir_str = fallback_dir.to_str()?;
+    if dir_str.len() + MUX_FALLBACK_SUFFIX_OVERHEAD > SOCKET_PATH_MAX {
+        return None;
+    }
+    if ensure_private_mux_dir(&fallback_dir, euid) {
+        Some(format!("{dir_str}/%C"))
+    } else {
+        None
+    }
+}
 
 fn ssh_program() -> OsString {
     std::env::var_os("WTM_SSH")
@@ -394,11 +691,18 @@ fn run_script(host: &Host, script: &str) -> Result<String> {
     let program = ssh_program();
     let mut cmd = Command::new(&program);
     cmd.args(SSH_OPTIONS);
-    if directories::BaseDirs::new().is_some_and(|d| {
-        d.home_dir().as_os_str().len() + MUX_PATH_OVERHEAD <= SOCKET_PATH_MAX
-            && d.home_dir().join(".ssh").is_dir()
-    }) {
-        cmd.args(SSH_MUX_OPTIONS);
+    let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());
+    // SAFETY: `geteuid()` is always safe to call and has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if let Some(control_path) = resolve_mux_control_path(home.as_deref(), Path::new("/tmp"), euid) {
+        cmd.args([
+            "-o",
+            "ControlMaster=auto",
+            "-o",
+            &format!("ControlPath={control_path}"),
+            "-o",
+            "ControlPersist=60",
+        ]);
     }
     cmd.arg("--")
         .arg(&host.destination)
@@ -477,45 +781,183 @@ GIT_OPTIONAL_LOCKS=0
 export LC_ALL GIT_OPTIONAL_LOCKS
 command -v git >/dev/null 2>&1 || { echo "git is not installed on this host" >&2; exit 1; }
 tab=$(printf '\t')
+nl='
+'
 oneline() { printf '%s' "$1" | tr '\t\n' '  '; }
 "#;
 
-/// Record per line: `R<TAB>path` starts a repository. `F<TAB>name` starts
-/// one of its config files, whose lines follow as `T<TAB>line`. Each
-/// `W<TAB>…` line is one of its worktrees, fields in [`parse_worktree`]
-/// order, path last so it may contain tabs.
-const SCAN_BODY: &str = r#"reset() { wt=; head=; branch=; locked=0; lockr=; prunable=0; }
-emit() {
+/// Shared POSIX `sh` helpers for full-host and single-repo scans:
+/// - `R<TAB>path` starts a repository.
+/// - `F<TAB>name` / `T<TAB>line` capture `.worktree.toml` and `.worktree.local.toml`.
+/// - `B<TAB>branch<TAB>short<TAB>ctime<TAB>upstream<TAB>track` comes from ONE
+///   `git for-each-ref` per repo (eliminating per-worktree `log`/`for-each-ref`/`rev-list`).
+/// - `K<TAB>base_name` records the resolved base ref name for merged exclusion.
+/// - `M<TAB>refname` comes from ONE `git for-each-ref --merged=$base` per repo.
+/// - `W<TAB>…` is one worktree in [`parse_worktree`] order, computed via a
+///   bounded parallel job pool (up to 8 concurrent jobs writing per-job files
+///   so lines never interleave and git's worktree order is preserved).
+const SCAN_HELPERS: &str = r#"tmp=$(mktemp -d "${TMPDIR:-/tmp}/wtm-scan.XXXXXX" 2>/dev/null) || { tmp="${TMPDIR:-/tmp}/wtm-scan-$$"; mkdir -m 700 "$tmp"; }
+trap 'rm -rf "$tmp"' EXIT INT TERM
+reset() { wt=; head=; branch=; locked=0; lockr=; prunable=0; }
+scan_wt_job() {
+  _out=$1; _main=$2; _wt=$3; _head=$4; _branch=$5; _locked=$6; _lockr=$7; _prunable=$8
+  _short=; _ctime=; _dirty=; _merged=0; _size=
+  if [ -z "$_branch" ] && [ -n "$_head" ]; then
+    _info=$(git -C "$repo" log -1 --format='%h %ct' "$_head" 2>/dev/null)
+    _short=${_info% *}; _ctime=${_info#* }
+  fi
+  if _st=$(git -C "$_wt" status --porcelain --ignore-submodules 2>/dev/null); then
+    if [ -z "$_st" ]; then
+      _dirty=0
+    else
+      _dirty=$(printf '%s\n' "$_st" | wc -l)
+      _dirty=$((_dirty))
+    fi
+  fi
+  if [ -z "$_branch" ] && [ "$_main" = 0 ] && [ -n "$base" ] && [ -n "$_head" ]; then
+    git -C "$repo" merge-base --is-ancestor "$_head" "$base" 2>/dev/null && _merged=1
+  fi
+  if [ "$sizes" = 1 ]; then
+    if _sz=$(du -sk "$_wt" 2>/dev/null); then
+      _sz=${_sz%%"$tab"*}
+      while case $_sz in ' '*) _sz=${_sz# } ;; *) false ;; esac; do :; done
+      _size=${_sz%% *}
+    fi
+  fi
+  if [ -n "$_lockr" ]; then _lockr=$(oneline "$_lockr"); fi
+  printf 'W\t%s\t0\t%s\t%s\t%s\t%s\t%s\t%s\t\t\t0\t%s\t%s\t%s\t%s\n' \
+    "$_main" "$_locked" "$_prunable" "$_branch" "$_short" "$_ctime" \
+    "$_dirty" "$_merged" "$_size" "$_lockr" "$_wt" > "$_out"
+}
+emit_wt() {
+  [ -n "$wt" ] || return 0
+  idx=$((idx + 1))
+  if [ -d "$wt" ]; then
+    scan_wt_job "$tmp/w.$idx" "$main" "$wt" "$head" "$branch" "$locked" "$lockr" "$prunable" &
+    pids="$pids $!"
+    njobs=$((njobs + 1))
+    if [ "$njobs" -ge 8 ]; then
+      pids=${pids# }
+      oldest=${pids%% *}
+      case $pids in
+        *' '*) pids=${pids#* } ;;
+        *) pids= ;;
+      esac
+      wait "$oldest" 2>/dev/null
+      njobs=$((njobs - 1))
+    fi
+  else
+    _short=; _ctime=
+    if [ -z "$branch" ] && [ -n "$head" ]; then
+      _info=$(git -C "$repo" log -1 --format='%h %ct' "$head" 2>/dev/null)
+      _short=${_info% *}; _ctime=${_info#* }
+    fi
+    if [ -n "$lockr" ]; then lockr=$(oneline "$lockr"); fi
+    printf 'W\t%s\t1\t%s\t%s\t%s\t%s\t%s\t\t\t\t0\t0\t\t%s\t%s\n' \
+      "$main" "$locked" "$prunable" "$branch" "$_short" "$_ctime" "$lockr" "$wt" > "$tmp/w.$idx"
+  fi
+  main=0
+}
+scan_one_repo() {
+  repo=$1
+  [ -d "$repo/.git" ] || return 0
+  rp=$(git -C "$repo" rev-parse --is-inside-work-tree --git-dir 2>/dev/null) || return 0
+  [ "$rp" = "true${nl}.git" ] || return 0
+  printf 'R\t%s\n' "$repo"
+  for f in .worktree.toml .worktree.local.toml; do
+    [ -f "$repo/$f" ] || continue
+    printf 'F\t%s\n' "$f"
+    while IFS= read -r line || [ -n "$line" ]; do printf 'T\t%s\n' "$line"; done < "$repo/$f"
+  done
+  ohead=; omain=; omaster=
+  git -C "$repo" for-each-ref \
+    --format='%(refname)%09%(objecttype)%09%(objectname)%09%(objectname:short)%09%(committerdate:unix)%09%(upstream)%09%(upstream:track,nobracket)' \
+    refs/heads/ refs/remotes/origin/HEAD refs/remotes/origin/main refs/remotes/origin/master 2>/dev/null > "$tmp/refs"
+  while IFS= read -r rline; do
+    ref=${rline%%"$tab"*}; rrest=${rline#*"$tab"}
+    otype=${rrest%%"$tab"*}; rrest=${rrest#*"$tab"}
+    oid=${rrest%%"$tab"*}; rrest=${rrest#*"$tab"}
+    case $ref in
+      refs/heads/*)
+        printf 'B\t%s\t%s\n' "${ref#refs/heads/}" "$rrest"
+        ;;
+      refs/remotes/origin/HEAD)
+        [ "$otype" = commit ] && ohead=$oid
+        ;;
+      refs/remotes/origin/main)
+        [ "$otype" = commit ] && omain=$oid
+        ;;
+      refs/remotes/origin/master)
+        [ "$otype" = commit ] && omaster=$oid
+        ;;
+    esac
+  done < "$tmp/refs"
+  { git -C "$repo" worktree list --porcelain 2>/dev/null; echo; } > "$tmp/wt"
+  base=; basename=
+  if [ -n "$ohead" ]; then base=$ohead; basename=origin/HEAD
+  elif [ -n "$omain" ]; then base=$omain; basename=origin/main
+  elif [ -n "$omaster" ]; then base=$omaster; basename=origin/master
+  else
+    mhead=; mbranch=
+    while IFS= read -r wline; do
+      case $wline in
+        'HEAD '*) mhead=${wline#HEAD } ;;
+        'branch refs/heads/'*) mbranch=${wline#branch refs/heads/} ;;
+        '') break ;;
+      esac
+    done < "$tmp/wt"
+    case $mhead in
+      ''|0000000000000000000000000000000000000000*) ;;
+      *) base=$mhead; basename=$mbranch ;;
+    esac
+  fi
+  if [ -n "$basename" ]; then printf 'K\t%s\n' "$basename"; fi
+  if [ -n "$base" ]; then
+    git -C "$repo" for-each-ref --merged="$base" --format='M%09%(refname)' refs/heads/ 2>/dev/null
+  fi
+  main=1; idx=100000; pids=; njobs=0; reset
+  while IFS= read -r line; do
+    case $line in
+      'worktree '*) wt=${line#worktree } ;;
+      'HEAD '*) head=${line#HEAD } ;;
+      'branch refs/heads/'*) branch=${line#branch refs/heads/} ;;
+      locked) locked=1 ;;
+      'locked '*) locked=1; lockr=${line#locked } ;;
+      prunable|'prunable '*) prunable=1 ;;
+      '') emit_wt; reset ;;
+    esac
+  done < "$tmp/wt"
+  wait
+  if [ "$idx" -gt 100000 ]; then
+    cat "$tmp"/w.* 2>/dev/null
+    rm -f "$tmp"/w.*
+  fi
+}
+"#;
+
+const SCAN_ROOTS_LOOP: &str = r#"for root in "$@"; do
+  [ -d "$root" ] || continue
+  find -H "$root" -maxdepth 5 \( -name node_modules -o -name .cache -o -name .npm \
+    -o -name .cargo -o -name .rustup -o -name .local -o -name .venv -o -name .pub-cache \) -prune \
+    -o -name .git -type d -print -prune 2>/dev/null
+done | sort -u > "$tmp/repos"
+while IFS= read -r gitdir; do
+  [ -n "$gitdir" ] || continue
+  scan_one_repo "${gitdir%/.git}"
+done < "$tmp/repos"
+"#;
+
+/// Lightweight status-less, size-less scan across host roots: reads only
+/// repo configs and `git worktree list --porcelain` (for missing-dir `host rm`).
+const SCAN_LIGHT_BODY: &str = r#"tmp=$(mktemp -d "${TMPDIR:-/tmp}/wtm-lscan.XXXXXX" 2>/dev/null) || { tmp="${TMPDIR:-/tmp}/wtm-lscan-$$"; mkdir -m 700 "$tmp"; }
+trap 'rm -rf "$tmp"' EXIT INT TERM
+reset() { wt=; head=; branch=; locked=0; lockr=; prunable=0; }
+emit_light() {
   [ -n "$wt" ] || return 0
   missing=0; [ -d "$wt" ] || missing=1
-  short=; ctime=
-  if [ -n "$head" ]; then
-    info=$(git -C "$repo" log -1 --format='%h %ct' "$head" 2>/dev/null)
-    short=${info% *}; ctime=${info#* }
-  fi
-  dirty=; ahead=; behind=; gone=0; merged=0; size=
-  if [ "$missing" = 0 ]; then
-    if st=$(git -C "$wt" status --porcelain --ignore-submodules 2>/dev/null); then
-      dirty=$(printf '%s\n' "$st" | grep -c .)
-    fi
-    if [ -n "$branch" ]; then
-      track=$(git -C "$repo" for-each-ref --format='%(upstream)%09%(upstream:track,nobracket)' "refs/heads/$branch" 2>/dev/null)
-      up=${track%%"$tab"*}; state=${track#*"$tab"}
-      if [ "$state" = gone ]; then
-        gone=1
-      elif [ -n "$up" ]; then
-        counts=$(git -C "$repo" rev-list --left-right --count "refs/heads/$branch...$up" 2>/dev/null)
-        ahead=${counts%%"$tab"*}; behind=${counts##*"$tab"}
-      fi
-    fi
-    if [ "$main" = 0 ] && [ -n "$base" ] && [ -n "$head" ] && [ "$branch" != "$basename" ]; then
-      git -C "$repo" merge-base --is-ancestor "$head" "$base" 2>/dev/null && merged=1
-    fi
-    if [ "$sizes" = 1 ]; then size=$(du -sk "$wt" 2>/dev/null | cut -f1); fi
-  fi
-  printf 'W\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-    "$main" "$missing" "$locked" "$prunable" "$branch" "$short" "$ctime" \
-    "$dirty" "$ahead" "$behind" "$gone" "$merged" "$size" "$(oneline "$lockr")" "$wt"
+  if [ -n "$lockr" ]; then lockr=$(oneline "$lockr"); fi
+  printf 'W\t%s\t%s\t%s\t%s\t%s\t%s\t\t\t\t\t0\t0\t\t%s\t%s\n' \
+    "$main" "$missing" "$locked" "$prunable" "$branch" "$head" "$lockr" "$wt"
   main=0
 }
 for root in "$@"; do
@@ -523,41 +965,69 @@ for root in "$@"; do
   find -H "$root" -maxdepth 5 \( -name node_modules -o -name .cache -o -name .npm \
     -o -name .cargo -o -name .rustup -o -name .local -o -name .venv -o -name .pub-cache \) -prune \
     -o -name .git -type d -print -prune 2>/dev/null
-done | sort -u | while IFS= read -r gitdir; do
+done | sort -u > "$tmp/repos"
+while IFS= read -r gitdir; do
+  [ -n "$gitdir" ] || continue
   repo=${gitdir%/.git}
-  [ "$(git -C "$repo" rev-parse --is-inside-work-tree 2>/dev/null)" = true ] || continue
-  [ "$(git -C "$repo" rev-parse --git-dir 2>/dev/null)" = .git ] || continue
-  base=; basename=
-  for spec in origin/HEAD origin/main origin/master; do
-    if b=$(git -C "$repo" rev-parse -q --verify "$spec^{commit}" 2>/dev/null); then
-      base=$b; basename=$spec; break
-    fi
-  done
-  if [ -z "$base" ]; then
-    base=$(git -C "$repo" rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null)
-    basename=$(git -C "$repo" symbolic-ref -q --short HEAD 2>/dev/null)
-  fi
+  rp=$(git -C "$repo" rev-parse --is-inside-work-tree --git-dir 2>/dev/null) || continue
+  [ "$rp" = "true${nl}.git" ] || continue
   printf 'R\t%s\n' "$repo"
   for f in .worktree.toml .worktree.local.toml; do
     [ -f "$repo/$f" ] || continue
     printf 'F\t%s\n' "$f"
     while IFS= read -r line || [ -n "$line" ]; do printf 'T\t%s\n' "$line"; done < "$repo/$f"
   done
-  { git -C "$repo" worktree list --porcelain 2>/dev/null; echo; } | {
-    main=1; reset
-    while IFS= read -r line; do
-      case $line in
-        'worktree '*) wt=${line#worktree } ;;
-        'HEAD '*) head=${line#HEAD } ;;
-        'branch refs/heads/'*) branch=${line#branch refs/heads/} ;;
-        locked) locked=1 ;;
-        'locked '*) locked=1; lockr=${line#locked } ;;
-        prunable|'prunable '*) prunable=1 ;;
-        '') emit; reset ;;
-      esac
-    done
-  }
+  { git -C "$repo" worktree list --porcelain 2>/dev/null; echo; } > "$tmp/wt"
+  main=1; reset
+  while IFS= read -r line; do
+    case $line in
+      'worktree '*) wt=${line#worktree } ;;
+      'HEAD '*) head=${line#HEAD } ;;
+      'branch refs/heads/'*) branch=${line#branch refs/heads/} ;;
+      locked) locked=1 ;;
+      'locked '*) locked=1; lockr=${line#locked } ;;
+      prunable|'prunable '*) prunable=1 ;;
+      '') emit_light; reset ;;
+    esac
+  done < "$tmp/wt"
+done < "$tmp/repos"
+"#;
+
+/// Bounded parallel `du -sk` over explicit directory paths. Emits
+/// `S<TAB>kb<TAB>path` in input order.
+const SIZES_ONLY_BODY: &str = r#"tmp=$(mktemp -d "${TMPDIR:-/tmp}/wtm-du.XXXXXX" 2>/dev/null) || { tmp="${TMPDIR:-/tmp}/wtm-du-$$"; mkdir -m 700 "$tmp"; }
+trap 'rm -rf "$tmp"' EXIT INT TERM
+du_job() {
+  _out=$1; _p=$2
+  [ -d "$_p" ] || return 0
+  if _sz=$(du -sk "$_p" 2>/dev/null); then
+    _sz=${_sz%%"$tab"*}
+    while case $_sz in ' '*) _sz=${_sz# } ;; *) false ;; esac; do :; done
+    _size=${_sz%% *}
+    [ -n "$_size" ] && printf 'S\t%s\t%s\n' "$_size" "$_p" > "$_out"
+  fi
+}
+idx=100000; pids=; njobs=0
+for p in "$@"; do
+  idx=$((idx + 1))
+  du_job "$tmp/s.$idx" "$p" &
+  pids="$pids $!"
+  njobs=$((njobs + 1))
+  if [ "$njobs" -ge 8 ]; then
+    pids=${pids# }
+    oldest=${pids%% *}
+    case $pids in
+      *' '*) pids=${pids#* } ;;
+      *) pids= ;;
+    esac
+    wait "$oldest" 2>/dev/null
+    njobs=$((njobs - 1))
+  fi
 done
+wait
+if [ "$idx" -gt 100000 ]; then
+  cat "$tmp"/s.* 2>/dev/null
+fi
 "#;
 
 fn scan_script(roots: &[String], with_sizes: bool) -> String {
@@ -567,10 +1037,53 @@ fn scan_script(roots: &[String], with_sizes: bool) -> String {
         roots.iter().map(|r| sh_root(r)).collect()
     };
     format!(
-        "{SCRIPT_PRELUDE}sizes={}\nset -- {}\n{SCAN_BODY}",
+        "{SCRIPT_PRELUDE}sizes={}\nset -- {}\n{SCAN_HELPERS}{SCAN_ROOTS_LOOP}",
         u8::from(with_sizes),
         args.join(" ")
     )
+}
+
+fn scan_repo_script(repo_path: &Path, with_sizes: bool) -> String {
+    format!(
+        "{SCRIPT_PRELUDE}sizes={}\n{SCAN_HELPERS}scan_one_repo {}\n",
+        u8::from(with_sizes),
+        sh_quote(&repo_path.to_string_lossy())
+    )
+}
+
+fn scan_light_script(roots: &[String]) -> String {
+    let args: Vec<String> = if roots.is_empty() {
+        vec![sh_root("~")]
+    } else {
+        roots.iter().map(|r| sh_root(r)).collect()
+    };
+    format!(
+        "{SCRIPT_PRELUDE}set -- {}\n{SCAN_LIGHT_BODY}",
+        args.join(" ")
+    )
+}
+
+fn sizes_only_script(paths: &[PathBuf]) -> String {
+    let args: Vec<String> = paths
+        .iter()
+        .map(|p| sh_quote(&p.to_string_lossy()))
+        .collect();
+    format!(
+        "{SCRIPT_PRELUDE}set -- {}\n{SIZES_ONLY_BODY}",
+        args.join(" ")
+    )
+}
+
+fn parse_sizes_only(output: &str) -> Vec<(PathBuf, u64)> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("S\t")?;
+            let (kb, path) = rest.split_once('\t')?;
+            let bytes = kb.parse::<u64>().ok()?.checked_mul(1024)?;
+            Some((PathBuf::from(path), bytes))
+        })
+        .collect()
 }
 
 /// A repository's config files as read on the host.
@@ -580,10 +1093,86 @@ struct RepoConfigText {
     local: Option<String>,
 }
 
-/// Parse [`SCAN_BODY`] output. Lines that are not records (for example
+/// Per-branch metadata parsed from `B<TAB>` records emitted by the batched
+/// `git for-each-ref` call.
+#[derive(Debug, Default)]
+struct BranchMeta {
+    short: Option<String>,
+    head_time: Option<i64>,
+    ahead: Option<usize>,
+    behind: Option<usize>,
+    upstream_gone: bool,
+}
+
+#[derive(Debug, Default)]
+struct RepoScanMeta {
+    branches: HashMap<String, BranchMeta>,
+    merged: HashSet<String>,
+    base_name: Option<String>,
+}
+
+/// Parse `%(upstream)` and `%(upstream:track,nobracket)` into
+/// `(ahead, behind, upstream_gone)`.
+fn parse_upstream_track(upstream: &str, track: &str) -> (Option<usize>, Option<usize>, bool) {
+    let track = track.trim();
+    if track == "gone" {
+        return (None, None, true);
+    }
+    if upstream.is_empty() {
+        return (None, None, false);
+    }
+    if track.is_empty() {
+        return (Some(0), Some(0), false);
+    }
+    let mut ahead: Option<usize> = None;
+    let mut behind: Option<usize> = None;
+    for part in track.split(',') {
+        let part = part.trim();
+        if let Some(n) = part.strip_prefix("ahead ") {
+            ahead = n.trim().parse().ok();
+        } else if let Some(n) = part.strip_prefix("behind ") {
+            behind = n.trim().parse().ok();
+        }
+    }
+    if ahead.is_some() || behind.is_some() {
+        (Some(ahead.unwrap_or(0)), Some(behind.unwrap_or(0)), false)
+    } else {
+        (None, None, false)
+    }
+}
+
+fn apply_repo_scan_meta(repo: &mut RemoteRepo, meta: &RepoScanMeta) {
+    for wt in &mut repo.worktrees {
+        let Some(branch) = wt.info.branch.as_deref() else {
+            continue;
+        };
+        if let Some(bmeta) = meta.branches.get(branch) {
+            if wt.info.head.is_none() {
+                wt.info.head = bmeta.short.clone();
+            }
+            if wt.info.head_time.is_none() {
+                wt.info.head_time = bmeta.head_time;
+            }
+            if let Some(status) = wt.info.status.as_mut() {
+                status.ahead = bmeta.ahead;
+                status.behind = bmeta.behind;
+                status.upstream_gone = bmeta.upstream_gone;
+            }
+        }
+        if !wt.info.is_main {
+            if let Some(status) = wt.info.status.as_mut() {
+                if meta.merged.contains(branch) && meta.base_name.as_deref() != Some(branch) {
+                    status.merged = true;
+                }
+            }
+        }
+    }
+}
+
+/// Parse scan script output. Lines that are not records (for example
 /// banner text from a login script) are ignored.
 fn parse_scan(output: &str) -> Vec<(RemoteRepo, RepoConfigText)> {
-    let mut repos: Vec<(RemoteRepo, RepoConfigText)> = Vec::new();
+    let mut repos: Vec<(RemoteRepo, RepoConfigText, RepoScanMeta)> = Vec::new();
     let mut open_file: Option<&str> = None;
     for line in output.lines() {
         if let Some(path) = line.strip_prefix("R\t") {
@@ -600,12 +1189,13 @@ fn parse_scan(output: &str) -> Vec<(RemoteRepo, RepoConfigText)> {
                     protected_branches: Vec::new(),
                 },
                 RepoConfigText::default(),
+                RepoScanMeta::default(),
             ));
             open_file = None;
         } else if let Some(name) = line.strip_prefix("F\t") {
             open_file = Some(name);
         } else if let Some(text) = line.strip_prefix("T\t") {
-            let Some((_, files)) = repos.last_mut() else {
+            let Some((_, files, _)) = repos.last_mut() else {
                 continue;
             };
             let target = match open_file {
@@ -616,22 +1206,59 @@ fn parse_scan(output: &str) -> Vec<(RemoteRepo, RepoConfigText)> {
             let contents = target.get_or_insert_with(String::new);
             contents.push_str(text);
             contents.push('\n');
+        } else if let Some(record) = line.strip_prefix("B\t") {
+            open_file = None;
+            let Some((_, _, meta)) = repos.last_mut() else {
+                continue;
+            };
+            let f: Vec<&str> = record.splitn(5, '\t').collect();
+            if let [branch, short, ctime, upstream, track] = f[..] {
+                let (ahead, behind, upstream_gone) = parse_upstream_track(upstream, track);
+                meta.branches.insert(
+                    branch.to_string(),
+                    BranchMeta {
+                        short: (!short.is_empty()).then(|| short.to_string()),
+                        head_time: ctime.parse().ok(),
+                        ahead,
+                        behind,
+                        upstream_gone,
+                    },
+                );
+            }
+        } else if let Some(base_name) = line.strip_prefix("K\t") {
+            open_file = None;
+            if let Some((_, _, meta)) = repos.last_mut() {
+                meta.base_name = (!base_name.is_empty()).then(|| base_name.to_string());
+            }
+        } else if let Some(merged_ref) = line.strip_prefix("M\t") {
+            open_file = None;
+            if let Some((_, _, meta)) = repos.last_mut() {
+                let branch = merged_ref.strip_prefix("refs/heads/").unwrap_or(merged_ref);
+                if !branch.is_empty() {
+                    meta.merged.insert(branch.to_string());
+                }
+            }
         } else if let Some(record) = line.strip_prefix("W\t") {
             open_file = None;
-            if let (Some((repo, _)), Some(worktree)) = (repos.last_mut(), parse_worktree(record)) {
+            if let (Some((repo, _, _)), Some(worktree)) = (repos.last_mut(), parse_worktree(record))
+            {
                 repo.worktrees.push(worktree);
             }
         }
     }
-    for (repo, _) in &mut repos {
-        // git reports symlink-resolved paths; use them so the repository
-        // and its worktrees agree (macOS `/tmp` is `/private/tmp`).
-        if let Some(main) = repo.worktrees.iter().find(|w| w.info.is_main) {
-            repo.path = main.info.path.clone();
-        }
-        subtract_nested_sizes(repo);
-    }
     repos
+        .into_iter()
+        .map(|(mut repo, files, meta)| {
+            apply_repo_scan_meta(&mut repo, &meta);
+            // git reports symlink-resolved paths; use them so the repository
+            // and its worktrees agree (macOS `/tmp` is `/private/tmp`).
+            if let Some(main) = repo.worktrees.iter().find(|w| w.info.is_main) {
+                repo.path = main.info.path.clone();
+            }
+            subtract_nested_sizes(&mut repo);
+            (repo, files)
+        })
+        .collect()
 }
 
 fn parse_worktree(record: &str) -> Option<RemoteWorktree> {
@@ -698,55 +1325,314 @@ fn subtract_nested_sizes(repo: &mut RemoteRepo) {
     }
 }
 
-/// Output per target: `OK<TAB>note<TAB>path` or `ERR<TAB>message<TAB>path`.
-/// A worktree the scan saw as missing is only forced when it is still gone,
-/// and a branch is only deleted while it still points at the scanned commit.
-const REMOVE_BODY: &str = r#"repo=$1; flag=$2; shift 2
-cd / || exit 1
-while [ $# -ge 4 ]; do
-  path=$1; branch=$2; missing=$3; head=$4; shift 4
-  f=$flag
-  if [ "$missing" = 1 ] && [ ! -e "$path" ]; then f=--force; fi
-  if out=$(git -C "$repo" worktree remove $f -- "$path" 2>&1); then
-    note=
-    if [ -n "$branch" ]; then
-      tip=$(git -C "$repo" rev-parse -q --verify "refs/heads/$branch" 2>/dev/null)
-      case $tip in
-        "$head"?*) same=$head ;;
-        *) same= ;;
-      esac
-      if [ -z "$same" ]; then
-        note="worktree removed, but branch $branch was kept: it changed since the scan"
-      elif ! out=$(git -C "$repo" branch -D -- "$branch" 2>&1); then
-        note="worktree removed, but branch $branch was kept: $out"
-      fi
-    fi
-    printf 'OK\t%s\t%s\n' "$(oneline "$note")" "$path"
+/// Batched multi-repo removal script. Arguments:
+/// `<force_flag> (<repo> <count> (<path> <branch> <missing> <head>)*count)*`
+///
+/// Output per target (in exact input order): `OK<TAB>note<TAB>path` or
+/// `ERR<TAB>message<TAB>path`. A worktree the scan saw as missing is only
+/// forced when it is still gone, and a branch is only deleted while it still
+/// points at the scanned commit. Eligible branches in each repo are deleted in
+/// one batched `git branch -D` call, falling back to per-branch deletion if
+/// the batch fails.
+const REMOVE_BATCH_BODY: &str = r#"flag=$1; shift
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/wtm-rmb.XXXXXX" 2>/dev/null) || { tmp="${TMPDIR:-/tmp}/wtm-rmb-$$"; mkdir -m 700 "$tmp"; }
+trap 'rm -rf "$tmp"' EXIT INT TERM
+delete_branches() {
+  _repo=$1; _del=$2; _td=$3
+  set --
+  while IFS= read -r _dl; do
+    _dr=${_dl#*"$tab"}
+    _db=${_dr%%"$tab"*}
+    set -- "$@" "$_db"
+  done < "$_del"
+  [ $# -gt 0 ] || return 0
+  if git -C "$_repo" branch -D -- "$@" >/dev/null 2>&1; then
+    while IFS= read -r _dl; do
+      _di=${_dl%%"$tab"*}; _dr=${_dl#*"$tab"}
+      _dp=${_dr#*"$tab"}
+      printf 'OK\t\t%s\n' "$_dp" > "$_td/r.$_di"
+    done < "$_del"
   else
-    printf 'ERR\t%s\t%s\n' "$(oneline "$out")" "$path"
+    while IFS= read -r _dl; do
+      _di=${_dl%%"$tab"*}; _dr=${_dl#*"$tab"}
+      _db=${_dr%%"$tab"*}; _dp=${_dr#*"$tab"}
+      if ! git -C "$_repo" show-ref --verify --quiet "refs/heads/$_db" 2>/dev/null; then
+        printf 'OK\t\t%s\n' "$_dp" > "$_td/r.$_di"
+      elif _bout=$(git -C "$_repo" branch -D -- "$_db" 2>&1); then
+        printf 'OK\t\t%s\n' "$_dp" > "$_td/r.$_di"
+      else
+        _note="worktree removed, but branch $_db was kept: $_bout"
+        printf 'OK\t%s\t%s\n' "$(oneline "$_note")" "$_dp" > "$_td/r.$_di"
+      fi
+    done < "$_del"
   fi
+}
+cd / || exit 1
+while [ $# -ge 2 ]; do
+  repo=$1; count=$2; shift 2
+  idx=100000
+  : > "$tmp/del"
+  i=0
+  while [ "$i" -lt "$count" ] && [ $# -ge 4 ]; do
+    path=$1; branch=$2; missing=$3; head=$4; shift 4
+    i=$((i + 1))
+    idx=$((idx + 1))
+    f=$flag
+    if [ "$missing" = 1 ] && [ ! -e "$path" ]; then f=--force; fi
+    if out=$(git -C "$repo" worktree remove $f -- "$path" 2>&1); then
+      if [ -n "$branch" ]; then
+        tip=$(git -C "$repo" rev-parse -q --verify "refs/heads/$branch" 2>/dev/null)
+        same=
+        if [ -n "$head" ]; then
+          case $tip in
+            "$head"*) same=$head ;;
+          esac
+        fi
+        if [ -z "$same" ]; then
+          note="worktree removed, but branch $branch was kept: it changed since the scan"
+          printf 'OK\t%s\t%s\n' "$(oneline "$note")" "$path" > "$tmp/r.$idx"
+        else
+          printf '%s\t%s\t%s\n' "$idx" "$branch" "$path" >> "$tmp/del"
+        fi
+      else
+        printf 'OK\t\t%s\n' "$path" > "$tmp/r.$idx"
+      fi
+    else
+      printf 'ERR\t%s\t%s\n' "$(oneline "$out")" "$path" > "$tmp/r.$idx"
+    fi
+  done
+  if [ -s "$tmp/del" ]; then
+    delete_branches "$repo" "$tmp/del" "$tmp"
+  fi
+  if [ "$idx" -gt 100000 ]; then
+    cat "$tmp"/r.* 2>/dev/null
+    rm -f "$tmp"/r.*
+  fi
+  git -C "$repo" worktree prune >/dev/null 2>&1
 done
-git -C "$repo" worktree prune >/dev/null 2>&1
 exit 0
 "#;
 
-fn remove_script(repo_path: &Path, targets: &[&PruneCandidate], force: bool) -> String {
-    let mut args = vec![
-        sh_quote(&repo_path.to_string_lossy()),
-        sh_quote(if force { "--force" } else { "" }),
-    ];
-    for t in targets {
-        let branch = if t.delete_branch {
-            t.info.branch.as_deref().unwrap_or("")
-        } else {
-            ""
-        };
-        args.push(sh_quote(&t.info.path.to_string_lossy()));
-        args.push(sh_quote(branch));
-        args.push(sh_quote(if t.info.is_missing { "1" } else { "0" }));
-        args.push(sh_quote(t.info.head.as_deref().unwrap_or("")));
+fn remove_batch_script(batches: &[(&Path, &[&PruneCandidate])], force: bool) -> String {
+    let mut args = vec![sh_quote(if force { "--force" } else { "" })];
+    for (repo_path, targets) in batches {
+        args.push(sh_quote(&repo_path.to_string_lossy()));
+        args.push(sh_quote(&targets.len().to_string()));
+        for t in *targets {
+            let branch = if t.delete_branch {
+                t.info.branch.as_deref().unwrap_or("")
+            } else {
+                ""
+            };
+            args.push(sh_quote(&t.info.path.to_string_lossy()));
+            args.push(sh_quote(branch));
+            args.push(sh_quote(if t.info.is_missing { "1" } else { "0" }));
+            args.push(sh_quote(t.info.head.as_deref().unwrap_or("")));
+        }
     }
-    format!("{SCRIPT_PRELUDE}set -- {}\n{REMOVE_BODY}", args.join(" "))
+    format!(
+        "{SCRIPT_PRELUDE}set -- {}\n{REMOVE_BATCH_BODY}",
+        args.join(" ")
+    )
+}
+
+#[cfg(test)]
+fn remove_script(repo_path: &Path, targets: &[&PruneCandidate], force: bool) -> String {
+    remove_batch_script(&[(repo_path, targets)], force)
+}
+
+/// Targeted single-path probe & remove script for `wtm host rm`.
+/// Arguments: `<target> <force_flag> <with_branch:0|1> [<global_protected>...]`
+///
+/// Outputs one of:
+/// - `MISSING` — directory does not exist on the host (caller falls back to
+///   lightweight root scan to find a missing/prunable worktree entry).
+/// - `NOTFOUND` — directory exists but is not a linked/main worktree root.
+/// - `MAIN` — target is the main worktree.
+/// - `PROTECTED<TAB>branch` — `--with-branch` requested on a globally protected
+///   branch in a repo without `.worktree*.toml`.
+/// - `NEED_CONFIG` followed by `R`/`F`/`T`/`W` records — `--with-branch`
+///   requested in a repo that has `.worktree.toml` or `.worktree.local.toml`.
+/// - `OK<TAB>note<TAB>branch<TAB>path` — removed in one round trip.
+/// - `ERR<TAB>message<TAB>branch<TAB>path` — `git worktree remove` failed.
+const TARGETED_RM_BODY: &str = r#"target=$1; flag=$2; with_branch=$3; shift 3
+if [ ! -d "$target" ]; then
+  printf 'MISSING\n'
+  exit 0
+fi
+real_target=$(cd "$target" 2>/dev/null && pwd -P) || { printf 'NOTFOUND\n'; exit 0; }
+rp=$(git -C "$target" rev-parse --git-common-dir --show-toplevel 2>/dev/null) || { printf 'NOTFOUND\n'; exit 0; }
+common=${rp%%"$nl"*}
+toplevel=${rp#*"$nl"}
+case $common in
+  /*) ;;
+  *) common=$(cd "$target/$common" 2>/dev/null && pwd -P) || { printf 'NOTFOUND\n'; exit 0; } ;;
+esac
+[ "$real_target" = "$toplevel" ] || { printf 'NOTFOUND\n'; exit 0; }
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/wtm-trm.XXXXXX" 2>/dev/null) || { tmp="${TMPDIR:-/tmp}/wtm-trm-$$"; mkdir -m 700 "$tmp"; }
+trap 'rm -rf "$tmp"' EXIT INT TERM
+{ git -C "$common" worktree list --porcelain 2>/dev/null; echo; } > "$tmp/wt"
+repo=; wt=; head=; branch=; locked=0; lockr=; prunable=0
+found=0; f_main=0; f_wt=; f_head=; f_branch=; f_locked=0; f_lockr=; f_prunable=0
+idx=0
+while IFS= read -r line; do
+  case $line in
+    'worktree '*) wt=${line#worktree } ;;
+    'HEAD '*) head=${line#HEAD } ;;
+    'branch refs/heads/'*) branch=${line#branch refs/heads/} ;;
+    locked) locked=1 ;;
+    'locked '*) locked=1; lockr=${line#locked } ;;
+    prunable|'prunable '*) prunable=1 ;;
+    '')
+      if [ -n "$wt" ]; then
+        if [ "$idx" = 0 ]; then repo=$wt; fi
+        if [ "$wt" = "$toplevel" ]; then
+          found=1
+          if [ "$idx" = 0 ]; then f_main=1; fi
+          f_wt=$wt; f_head=$head; f_branch=$branch
+          f_locked=$locked; f_lockr=$lockr; f_prunable=$prunable
+        fi
+        idx=$((idx + 1))
+      fi
+      wt=; head=; branch=; locked=0; lockr=; prunable=0
+      ;;
+  esac
+done < "$tmp/wt"
+if [ "$found" = 0 ] || [ -z "$repo" ] || [ ! -d "$repo/.git" ]; then
+  printf 'NOTFOUND\n'
+  exit 0
+fi
+if [ "$f_main" = 1 ]; then
+  printf 'MAIN\n'
+  exit 0
+fi
+if [ "$with_branch" = 1 ] && [ -n "$f_branch" ]; then
+  if [ -f "$repo/.worktree.toml" ] || [ -f "$repo/.worktree.local.toml" ]; then
+    printf 'NEED_CONFIG\n'
+    printf 'R\t%s\n' "$repo"
+    for f in .worktree.toml .worktree.local.toml; do
+      [ -f "$repo/$f" ] || continue
+      printf 'F\t%s\n' "$f"
+      while IFS= read -r cline || [ -n "$cline" ]; do printf 'T\t%s\n' "$cline"; done < "$repo/$f"
+    done
+    if [ -n "$f_lockr" ]; then f_lockr=$(oneline "$f_lockr"); fi
+    printf 'W\t0\t0\t%s\t%s\t%s\t%s\t\t\t\t\t0\t0\t\t%s\t%s\n' \
+      "$f_locked" "$f_prunable" "$f_branch" "$f_head" "$f_lockr" "$f_wt"
+    exit 0
+  fi
+  for p in "$@"; do
+    if [ "$f_branch" = "$p" ]; then
+      printf 'PROTECTED\t%s\n' "$f_branch"
+      exit 0
+    fi
+  done
+fi
+cd / || exit 1
+if out=$(git -C "$repo" worktree remove $flag -- "$f_wt" 2>&1); then
+  note=
+  if [ "$with_branch" = 1 ] && [ -n "$f_branch" ]; then
+    tip=$(git -C "$repo" rev-parse -q --verify "refs/heads/$f_branch" 2>/dev/null)
+    same=
+    if [ -n "$f_head" ]; then
+      case $tip in
+        "$f_head"*) same=$f_head ;;
+      esac
+    fi
+    if [ -z "$same" ]; then
+      note="worktree removed, but branch $f_branch was kept: it changed since the scan"
+    elif ! out=$(git -C "$repo" branch -D -- "$f_branch" 2>&1); then
+      note="worktree removed, but branch $f_branch was kept: $out"
+    fi
+  fi
+  git -C "$repo" worktree prune >/dev/null 2>&1
+  printf 'OK\t%s\t%s\t%s\n' "$(oneline "$note")" "$f_branch" "$f_wt"
+else
+  printf 'ERR\t%s\t%s\t%s\n' "$(oneline "$out")" "$f_branch" "$f_wt"
+fi
+exit 0
+"#;
+
+fn targeted_rm_script(
+    path: &Path,
+    force: bool,
+    with_branch: bool,
+    global_protected: &[String],
+) -> String {
+    let mut args = vec![
+        sh_quote(&path.to_string_lossy()),
+        sh_quote(if force { "--force" } else { "" }),
+        sh_quote(if with_branch { "1" } else { "0" }),
+    ];
+    for p in global_protected {
+        args.push(sh_quote(p));
+    }
+    format!(
+        "{SCRIPT_PRELUDE}set -- {}\n{TARGETED_RM_BODY}",
+        args.join(" ")
+    )
+}
+
+enum TargetedRmReply {
+    Missing,
+    NotFound,
+    Main,
+    Protected(String),
+    NeedConfig,
+    Ok {
+        path: PathBuf,
+        branch: Option<String>,
+        note: Option<String>,
+    },
+    Err {
+        message: String,
+    },
+}
+
+fn parse_targeted_rm(output: &str) -> TargetedRmReply {
+    for line in output.lines() {
+        if line == "MISSING" {
+            return TargetedRmReply::Missing;
+        }
+        if line == "NOTFOUND" {
+            return TargetedRmReply::NotFound;
+        }
+        if line == "MAIN" {
+            return TargetedRmReply::Main;
+        }
+        if line == "NEED_CONFIG" {
+            return TargetedRmReply::NeedConfig;
+        }
+        if let Some(branch) = line.strip_prefix("PROTECTED\t") {
+            return TargetedRmReply::Protected(branch.to_string());
+        }
+        if let Some(rest) = line.strip_prefix("OK\t") {
+            let f: Vec<&str> = rest.splitn(3, '\t').collect();
+            if let [note, branch, path] = f[..] {
+                let note = note.trim();
+                return TargetedRmReply::Ok {
+                    path: PathBuf::from(path),
+                    branch: (!branch.is_empty()).then(|| branch.to_string()),
+                    note: (!note.is_empty()).then(|| note.to_string()),
+                };
+            }
+        }
+        if let Some(rest) = line.strip_prefix("ERR\t") {
+            let f: Vec<&str> = rest.splitn(3, '\t').collect();
+            if let [msg, _, _] = f[..] {
+                let msg = msg.trim();
+                return TargetedRmReply::Err {
+                    message: if msg.is_empty() {
+                        "remove failed".to_string()
+                    } else {
+                        msg.to_string()
+                    },
+                };
+            }
+        }
+    }
+    TargetedRmReply::Err {
+        message: "the host did not report a result".to_string(),
+    }
 }
 
 fn parse_remove(output: &str) -> Vec<RemoveOutcome> {
@@ -1148,5 +2034,337 @@ mod tests {
         assert_eq!(format_size(1536), "1.5 KB");
         assert_eq!(format_size(300 * 1024 * 1024), "300 MB");
         assert_eq!(format_size(5 * 1024 * 1024 * 1024), "5.0 GB");
+    }
+
+    #[test]
+    fn parse_upstream_track_covers_all_states() {
+        assert_eq!(parse_upstream_track("", ""), (None, None, false));
+        assert_eq!(
+            parse_upstream_track("refs/remotes/origin/main", ""),
+            (Some(0), Some(0), false)
+        );
+        assert_eq!(
+            parse_upstream_track("refs/remotes/origin/feat", "ahead 3"),
+            (Some(3), Some(0), false)
+        );
+        assert_eq!(
+            parse_upstream_track("refs/remotes/origin/feat", "behind 2"),
+            (Some(0), Some(2), false)
+        );
+        assert_eq!(
+            parse_upstream_track("refs/remotes/origin/feat", "ahead 1, behind 4"),
+            (Some(1), Some(4), false)
+        );
+        assert_eq!(
+            parse_upstream_track("refs/remotes/origin/old", "gone"),
+            (None, None, true)
+        );
+    }
+
+    #[test]
+    fn scan_reports_diverged_behind_detached_unmerged_and_preserves_order_in_parallel() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let upstream = base.join("upstream");
+        init_repo(&upstream);
+        git(&upstream, &["branch", "behind-br"]);
+        git(&upstream, &["branch", "diverged-br"]);
+        git(&upstream, &["branch", "even-br"]);
+
+        let clone = base.join("work").join("clone");
+        git(
+            &base,
+            &[
+                "clone",
+                "-q",
+                upstream.to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+        );
+        git(&clone, &["worktree", "add", "../behind-br", "behind-br"]);
+        git(
+            &clone,
+            &["worktree", "add", "../diverged-br", "diverged-br"],
+        );
+        git(&clone, &["worktree", "add", "../even-br", "even-br"]);
+        commit_file(&base.join("work/diverged-br"), "local.txt");
+
+        // Advance upstream on behind-br and diverged-br
+        git(&upstream, &["checkout", "-q", "behind-br"]);
+        commit_file(&upstream, "up1.txt");
+        git(&upstream, &["checkout", "-q", "diverged-br"]);
+        commit_file(&upstream, "up2.txt");
+        commit_file(&upstream, "up3.txt");
+        git(&upstream, &["checkout", "-q", "main"]);
+        git(&clone, &["fetch", "-q", "--prune"]);
+
+        // Detached unmerged worktree + 10 extra worktrees (>8 pool size) to
+        // exercise bounded parallelism and verify deterministic ordering.
+        git(&clone, &["worktree", "add", "--detach", "../det-unmerged"]);
+        commit_file(&base.join("work/det-unmerged"), "det.txt");
+        for i in 0..10 {
+            let b = format!("extra-{i:02}");
+            let p = format!("../{b}");
+            git(&clone, &["worktree", "add", "-b", &b, &p]);
+        }
+
+        let repos = scan_local(&base.join("work"));
+        assert_eq!(repos.len(), 1);
+        let repo = &repos[0];
+        // main + 3 tracked + 1 detached + 10 extra = 15
+        assert_eq!(repo.worktrees.len(), 15);
+        assert!(repo.worktrees[0].info.is_main);
+
+        let behind = worktree(repo, "behind-br").info.status.clone().unwrap();
+        assert_eq!((behind.ahead, behind.behind), (Some(0), Some(1)));
+        assert!(!behind.upstream_gone);
+
+        let diverged = worktree(repo, "diverged-br").info.status.clone().unwrap();
+        assert_eq!((diverged.ahead, diverged.behind), (Some(1), Some(2)));
+        assert!(!diverged.merged);
+
+        let even = worktree(repo, "even-br").info.status.clone().unwrap();
+        assert_eq!((even.ahead, even.behind), (Some(0), Some(0)));
+        assert!(even.merged);
+
+        let det = worktree(repo, "det-unmerged");
+        assert_eq!(det.info.branch, None);
+        assert!(det.info.head.is_some() && det.info.head_time.is_some());
+        assert!(!det.info.status.as_ref().unwrap().merged);
+
+        // Verify all 10 extra worktrees parsed cleanly with no interleaving.
+        for i in 0..10 {
+            let b = format!("extra-{i:02}");
+            let w = worktree(repo, &b);
+            assert!(w.info.status.as_ref().unwrap().merged, "{b}");
+            assert!(w.size_bytes.is_some(), "{b}");
+        }
+    }
+
+    #[test]
+    fn scan_repo_targets_single_repo_and_skips_linked_worktrees() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let app = base.join("app");
+        let linked = base.join("app-feat");
+        init_repo(&app);
+        git(&app, &["worktree", "add", "-b", "feat", "../app-feat"]);
+
+        let parsed = parse_scan(&run_local(&scan_repo_script(&app, false)));
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].0.path, app);
+        assert_eq!(parsed[0].0.worktrees.len(), 2);
+
+        // Linked worktree has a `.git` file, not a main repo `.git` dir.
+        let linked_parsed = parse_scan(&run_local(&scan_repo_script(&linked, false)));
+        assert!(linked_parsed.is_empty());
+
+        let non_repo = parse_scan(&run_local(&scan_repo_script(&base.join("missing"), false)));
+        assert!(non_repo.is_empty());
+    }
+
+    #[test]
+    fn scan_sizes_only_returns_sizes_in_order_and_skips_missing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let mut paths = Vec::new();
+        for i in 0..10 {
+            let d = base.join(format!("dir-{i:02}"));
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("data"), vec![1u8; 4096 * (i + 1)]).unwrap();
+            paths.push(d);
+        }
+        let missing = base.join("does-not-exist");
+        paths.push(missing.clone());
+
+        let sizes = parse_sizes_only(&run_local(&sizes_only_script(&paths)));
+        assert_eq!(sizes.len(), 10);
+        for (i, (p, bytes)) in sizes.iter().enumerate() {
+            assert_eq!(*p, base.join(format!("dir-{i:02}")));
+            assert!(*bytes > 0);
+        }
+        assert!(!sizes.iter().any(|(p, _)| *p == missing));
+    }
+
+    #[test]
+    fn remove_batch_script_removes_across_multiple_repos_and_batches_branches() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let repo_a = base.join("repo-a");
+        let repo_b = base.join("repo-b");
+        init_repo(&repo_a);
+        init_repo(&repo_b);
+        git(&repo_a, &["worktree", "add", "-b", "a1", "../a1"]);
+        git(&repo_a, &["worktree", "add", "-b", "a2", "../a2"]);
+        git(&repo_a, &["worktree", "add", "-b", "a-dirty", "../a-dirty"]);
+        fs::write(base.join("a-dirty/untracked"), "x").unwrap();
+        git(&repo_b, &["worktree", "add", "-b", "b1", "../b1"]);
+        git(&repo_b, &["worktree", "add", "-b", "b2", "../b2"]);
+
+        let scanned = scan_local(&base);
+        let sa = scanned.iter().find(|r| r.path == repo_a).unwrap();
+        let sb = scanned.iter().find(|r| r.path == repo_b).unwrap();
+
+        let ta = [
+            candidate(worktree(sa, "a1"), true),
+            candidate(worktree(sa, "a-dirty"), true),
+            candidate(worktree(sa, "a2"), true),
+        ];
+        let tb = [
+            candidate(worktree(sb, "b1"), true),
+            candidate(worktree(sb, "b2"), true),
+        ];
+        let ta_refs: Vec<&PruneCandidate> = ta.iter().collect();
+        let tb_refs: Vec<&PruneCandidate> = tb.iter().collect();
+
+        let script = remove_batch_script(&[(&repo_a, &ta_refs), (&repo_b, &tb_refs)], false);
+        let outcomes = parse_remove(&run_local(&script));
+
+        assert_eq!(outcomes.len(), 5);
+        assert!(outcomes[0].removed && outcomes[0].path == base.join("a1"));
+        assert!(!outcomes[1].removed && outcomes[1].path == base.join("a-dirty"));
+        assert!(outcomes[2].removed && outcomes[2].path == base.join("a2"));
+        assert!(outcomes[3].removed && outcomes[3].path == base.join("b1"));
+        assert!(outcomes[4].removed && outcomes[4].path == base.join("b2"));
+
+        assert!(git(&repo_a, &["branch", "--list", "a1"]).is_empty());
+        assert!(git(&repo_a, &["branch", "--list", "a2"]).is_empty());
+        assert!(git(&repo_a, &["branch", "--list", "a-dirty"]).contains("a-dirty"));
+        assert!(git(&repo_b, &["branch", "--list", "b1"]).is_empty());
+        assert!(git(&repo_b, &["branch", "--list", "b2"]).is_empty());
+    }
+
+    #[test]
+    fn targeted_rm_script_handles_ok_main_notfound_missing_protected_and_config() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let main = base.join("repo");
+        init_repo(&main);
+        git(&main, &["worktree", "add", "-b", "feat", "../feat"]);
+        git(&main, &["worktree", "add", "-b", "develop", "../dev"]);
+        git(&main, &["worktree", "add", "-b", "keep", "../keep"]);
+        let subdir = base.join("feat/nested");
+        fs::create_dir_all(&subdir).unwrap();
+
+        // Missing directory -> MISSING
+        let out = run_local(&targeted_rm_script(
+            &base.join("no-such-dir"),
+            false,
+            false,
+            &[],
+        ));
+        assert!(matches!(parse_targeted_rm(&out), TargetedRmReply::Missing));
+
+        // Subdirectory inside a worktree -> NOTFOUND
+        let out = run_local(&targeted_rm_script(&subdir, false, false, &[]));
+        assert!(matches!(parse_targeted_rm(&out), TargetedRmReply::NotFound));
+
+        // Main worktree -> MAIN
+        let out = run_local(&targeted_rm_script(&main, false, false, &[]));
+        assert!(matches!(parse_targeted_rm(&out), TargetedRmReply::Main));
+
+        // Globally protected branch without repo config -> PROTECTED
+        let out = run_local(&targeted_rm_script(
+            &base.join("dev"),
+            false,
+            true,
+            &["main".to_string(), "develop".to_string()],
+        ));
+        assert!(matches!(
+            parse_targeted_rm(&out),
+            TargetedRmReply::Protected(ref b) if b == "develop"
+        ));
+        assert!(base.join("dev").exists());
+
+        // Repo with .worktree.toml + with_branch -> NEED_CONFIG
+        fs::write(
+            main.join(".worktree.toml"),
+            "[prune]\nprotected_branches = [\"main\", \"keep\"]\n",
+        )
+        .unwrap();
+        let out = run_local(&targeted_rm_script(
+            &base.join("keep"),
+            false,
+            true,
+            &["main".to_string()],
+        ));
+        assert!(matches!(
+            parse_targeted_rm(&out),
+            TargetedRmReply::NeedConfig
+        ));
+        let parsed = parse_scan(&out);
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed[0].1.repo.is_some());
+        assert_eq!(parsed[0].0.worktrees.len(), 1);
+
+        // Without --with-branch, removes in 1 RTT even when .worktree.toml exists
+        fs::remove_dir_all(&subdir).unwrap();
+        let out = run_local(&targeted_rm_script(&base.join("feat"), false, false, &[]));
+        assert!(matches!(
+            parse_targeted_rm(&out),
+            TargetedRmReply::Ok {
+                branch: Some(ref b),
+                note: None,
+                ..
+            } if b == "feat"
+        ));
+        assert!(!base.join("feat").exists());
+    }
+
+    #[test]
+    fn mux_control_path_falls_back_to_private_dir_and_rejects_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        // SAFETY: `geteuid()` is always safe to call.
+        let euid = unsafe { libc::geteuid() };
+
+        // Short fake home WITH `.ssh` -> uses `~/.ssh/wtm-%C`
+        let short_home = PathBuf::from("/tmp");
+        if short_home.join(".ssh").is_dir() {
+            assert_eq!(
+                resolve_mux_control_path(Some(&short_home), &base, euid).as_deref(),
+                Some("~/.ssh/wtm-%C")
+            );
+        }
+
+        // Long home (> 104 bytes with overhead) -> falls back to `<fallback>/wtm-ssh-<euid>/%C`
+        let long_home = base.join("very-long-home-directory-name-exceeding-socket-path-limit");
+        fs::create_dir_all(long_home.join(".ssh")).unwrap();
+        // Use a short fallback base under /tmp so fallback path itself fits <= 104
+        let short_fallback = PathBuf::from(format!("/tmp/wtm-test-mux-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&short_fallback);
+        fs::create_dir_all(&short_fallback).unwrap();
+
+        let path = resolve_mux_control_path(Some(&long_home), &short_fallback, euid)
+            .expect("should fall back to private dir");
+        let expected_dir = short_fallback.join(format!("wtm-ssh-{euid}"));
+        assert_eq!(path, format!("{}/%C", expected_dir.display()));
+        let mode = fs::symlink_metadata(&expected_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "fallback dir must be 0o700");
+
+        // Loose permissions on existing dir get tightened to 0o700
+        fs::set_permissions(&expected_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(resolve_mux_control_path(None, &short_fallback, euid).is_some());
+        let tightened = fs::symlink_metadata(&expected_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(tightened, 0o700);
+
+        // Symlink at fallback dir is rejected
+        fs::remove_dir_all(&expected_dir).unwrap();
+        let decoy = short_fallback.join("decoy");
+        fs::create_dir_all(&decoy).unwrap();
+        std::os::unix::fs::symlink(&decoy, &expected_dir).unwrap();
+        assert_eq!(resolve_mux_control_path(None, &short_fallback, euid), None);
+
+        let _ = fs::remove_dir_all(&short_fallback);
     }
 }
