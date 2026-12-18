@@ -10,7 +10,7 @@ Conventions:
   `main.rs` formats an error as `error: {err}` (via `owo_colors`, not `anyhow`
   — the crate has no `anyhow` dependency).
 - No panics on user error. `unwrap()` only where infallibility is locally provable.
-- All reads via native in-process Git readers (`src/gitfast/`) and `git2` fallback; process spawn of `git` ONLY in `src/gitcmd.rs`.
+- All reads via native in-process Git readers (`src/gitfast/`) and `git2` fallback; native worktree creation fast path in `src/gitfast/create.rs` with `gitcmd` fallback; process spawn of `git` ONLY in `src/gitcmd.rs`.
 - Edition 2021, MSRV 1.88, `cargo fmt` default style, `clippy -D warnings`,
   rustdoc warnings, the performance gate, and dependency audit must pass.
 
@@ -314,6 +314,11 @@ reported through `sink` as `SetupEvent::{CopyStarted, CopyFinished,
 CommandStarted, CommandOutput, CommandFinished}` instead of being printed or
 inherited.
 
+Regular-file copies in `setup.copy` attempt zero-copy filesystem cloning first
+(`fclonefileat` on macOS APFS, `ioctl(FICLONE)` on Linux reflink filesystems)
+after `O_NOFOLLOW` + regular-file verification, falling back cleanly to
+`io::copy` and `fchmod` on unsupported or cross-device filesystems.
+
 ## src/output.rs — rendering
 
 ```rust
@@ -408,18 +413,29 @@ consistent across all commands: resolve ctx+config in a shared
 Key behaviors:
 - add: `--unique` generates `stem/<8 hex>` (stem defaults to `wtm`) and
   retries on `BranchInUse` / destination collision — never auto-suffix
-  without the flag. `--detach` calls `worktree_add_detach` (no branch).
-  Otherwise: branch exists (local) ⇒ error BranchInUse if some worktree already has
-  it checked out, else `worktree_add`. Branch doesn't exist ⇒ base = --from >
-  config.default_base > HEAD. Any explicitly selected base must resolve and
-  peel to a commit; otherwise fail before mutation. Then call
-  `worktree_add_new_branch`. Destination = --path >
-  template::render; refuse if destination exists (DestinationExists). Then
-  setup (unless --no-setup); on Error::Setup print it but exit non-zero.
-  --open: preflight and launch the editor on the new path. Print success only
-  outside quiet mode. `--cd` writes the target only after setup and all other
-  requested post-create actions succeed. `--json` prints one object
-  `{ok,action,name,branch,path,detached}` on stdout and silences git/setup
+  without the flag. Checks `local_branch_exists` via `gitfast::refs::RefTable`,
+  branch-in-use via `.git/HEAD` + `.git/worktrees/*/HEAD`, and resolves the
+  base once (`--from` > `config.default_base` > `origin/HEAD` / `origin/main` /
+  `origin/master` > `HEAD`; any explicitly selected base must resolve and peel
+  to a commit). Destination = `--path` > `template::render`; refuse if
+  destination exists (`DestinationExists`). Creation first attempts the native
+  in-process fast path (`src/gitfast/create.rs`), which checks a strict safety
+  gate (no executable `post-checkout`/`reference-transaction` hooks, no
+  `filter.*`, sparse-checkout, `worktreeConfig`, `reftable`, `sha256`,
+  `worktree.useRelativePaths`, `core.symlinks = false`, `core.autocrlf`/
+  `core.eol`, checkout-transforming `.gitattributes`, or `.gitmodules`/
+  gitlinks), creates the branch/admin files, materializes `pure_tracked`
+  subtrees via macOS APFS directory `clonefile(2)` (strictly excluding
+  untracked/ignored/dirty files) and remaining blobs directly from the ODB,
+  writes a stat-clean binary v2 index with `TREE` cache-tree + SHA-1 checksum,
+  and rolls back atomically on error. Any safety-gate miss falls back cleanly
+  to `gitcmd::worktree_add` / `worktree_add_new_branch` /
+  `worktree_add_detach`. Then setup (unless `--no-setup`); on `Error::Setup`
+  print it but exit non-zero. `--open`: preflight and launch the editor on the
+  new path. Print success only outside quiet mode. `--cd` writes the target
+  only after setup and all other requested post-create actions succeed.
+  `--json` prints `{ok,action,name,branch,path,detached}` directly from the
+  creation outcome (skipping post-add registry lookups) and silences git/setup
   chatter so stdout stays parseable.
 - list: with_status = !no_status; merged base = `listing_base` (configured
   `default_base`, else origin/HEAD, origin/main, origin/master, else HEAD).
@@ -517,7 +533,10 @@ allows it) and exit code 1 (clap handles usage errors with exit 2 itself).
 Interactive picker cancellation is a silent success. No other logic.
 
 ## Performance rules
-- Never spawn `git` on a read path.
+- Never spawn `git` on a read path; standard worktree creation also runs
+  in-process via `src/gitfast/create.rs` (with APFS subtree CoW on macOS) and
+  falls back to `src/gitcmd.rs` only when hooks, filters, attributes,
+  submodules, or uncommon extensions require the `git` CLI.
 - `list --no-status` reads registry metadata, refs, and commit metadata directly
   with OID memoization and no per-worktree repository opens.
 - Graph/upstream/merged status is computed once from shared config, ref table,

@@ -1184,16 +1184,6 @@ fn read_dir_entries_fd(dir_fd: RawFd, scratch: &mut WalkScratch) -> std::result:
         forkattr: u32,
     }
 
-    extern "C" {
-        fn getattrlistbulk(
-            dirfd: libc::c_int,
-            alist: *mut AttrList,
-            attribute_buffer: *mut libc::c_void,
-            buffer_size: libc::size_t,
-            options: u64,
-        ) -> libc::c_int;
-    }
-
     let mut alist = AttrList {
         bitmapcount: ATTR_BIT_MAP_COUNT,
         reserved: 0,
@@ -1217,9 +1207,9 @@ fn read_dir_entries_fd(dir_fd: RawFd, scratch: &mut WalkScratch) -> std::result:
     loop {
         // SAFETY: `dir_fd` is valid, `alist` is properly initialized, `buf` is writable.
         let count = unsafe {
-            getattrlistbulk(
+            crate::gitfast::getattrlistbulk(
                 dir_fd,
-                &mut alist,
+                (&raw mut alist).cast::<libc::c_void>(),
                 buf.as_mut_ptr().cast::<libc::c_void>(),
                 buf.len(),
                 FSOPT_NOFOLLOW,
