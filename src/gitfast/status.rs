@@ -35,7 +35,16 @@ impl SharedStatusContext {
     pub(crate) fn load(git_dir: &Path, repo_cfg: &RepoConfig) -> Self {
         let status_cfg = repo_cfg.resolve_status_config(git_dir);
         let base_ignores = BaseIgnores::load(git_dir, status_cfg.excludes_file.as_deref());
-        let repo_has_attributes = git_dir.join("info").join("attributes").is_file();
+        let mut repo_has_attributes =
+            attributes_file_has_rules(&git_dir.join("info").join("attributes"));
+        if !repo_has_attributes {
+            if let Some(global_attrs) = status_cfg.attributes_file.as_deref() {
+                repo_has_attributes = attributes_file_has_rules(global_attrs);
+            }
+        }
+        if !repo_has_attributes && std::env::var_os("GIT_ATTR_NOSYSTEM").is_none() {
+            repo_has_attributes = attributes_file_has_rules(Path::new("/etc/gitattributes"));
+        }
         let force_git2 = !status_cfg.symlinks
             || status_cfg.sparse_checkout
             || repo_cfg.worktree_config
@@ -47,6 +56,19 @@ impl SharedStatusContext {
             repo_has_attributes,
             force_git2,
         }
+    }
+}
+
+/// Returns true if an attributes file exists and contains any non-comment rule
+/// (or cannot be read for a reason other than `NotFound`).
+fn attributes_file_has_rules(path: &Path) -> bool {
+    match fs::read_to_string(path) {
+        Ok(content) => content.lines().any(|line| {
+            let trimmed = line.trim();
+            !trimmed.is_empty() && !trimmed.starts_with('#')
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
     }
 }
 
@@ -543,9 +565,10 @@ impl WalkState<'_> {
             return EntryCheck::Clean;
         }
 
-        // Stat-dirty or racily-clean: if text conversion, filters, or
-        // `.gitattributes` are active, fall back to git2 for exact semantics.
-        if self.cfg.has_text_conv || self.cfg.has_filters || self.has_gitattributes {
+        // Stat-dirty or racily-clean: if text conversion or gitattributes
+        // (which govern filters/LFS/eol/ident) are active, fall back to git2
+        // for exact semantics.
+        if self.cfg.has_text_conv || self.has_gitattributes {
             return EntryCheck::Fallback;
         }
 
@@ -1284,10 +1307,25 @@ mod tests {
         fs::write(main.join("conflict.txt"), "from main\n").unwrap();
         git(&main, &["add", "conflict.txt"]);
         git(&main, &["commit", "-m", "main"]);
-        let _ = std::process::Command::new("git")
+        let merge_out = std::process::Command::new("git")
+            .args(["-c", "commit.gpgsign=false", "merge", "--no-ff", "branch-a"])
             .current_dir(&main)
-            .args(["merge", "branch-a"])
-            .output();
+            .env("GIT_AUTHOR_NAME", "wtm test")
+            .env("GIT_AUTHOR_EMAIL", "wtm@example.invalid")
+            .env("GIT_COMMITTER_NAME", "wtm test")
+            .env("GIT_COMMITTER_EMAIL", "wtm@example.invalid")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("failed to run git merge");
+        assert!(
+            !merge_out.status.success() && main.join(".git/MERGE_HEAD").exists(),
+            "expected deterministic merge conflict, got status={:?} stdout={} stderr={}",
+            merge_out.status,
+            String::from_utf8_lossy(&merge_out.stdout),
+            String::from_utf8_lossy(&merge_out.stderr),
+        );
         assert_matches_git2(&main, "merge-conflict");
         git(&main, &["merge", "--abort"]);
 
@@ -1377,6 +1415,118 @@ mod tests {
         git(&main, &["add", "src/lib.rs"]);
         assert!(matches!(
             scan_worktree_native(&main, &wt_git.join("index"), Some(tree2), &shared, false),
+            NativeScan::Fallback
+        ));
+    }
+
+    #[test]
+    fn global_lfs_filter_without_attributes_uses_native_fast_path() {
+        struct EnvGuard {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.prev {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let global_cfg = tmp.path().join("global.gitconfig");
+        fs::write(
+            &global_cfg,
+            r#"[filter "lfs"]
+    clean = git-lfs clean -- %f
+    smudge = git-lfs smudge -- %f
+    process = git-lfs filter-process
+    required = true
+[safe]
+    directory = *
+[init]
+    defaultBranch = main
+[core]
+    autocrlf = false
+    eol = lf
+"#,
+        )
+        .unwrap();
+
+        let _guard = EnvGuard {
+            key: "GIT_CONFIG_GLOBAL",
+            prev: std::env::var_os("GIT_CONFIG_GLOBAL"),
+        };
+        std::env::set_var("GIT_CONFIG_GLOBAL", &global_cfg);
+
+        let main = tmp.path().join("main");
+        init_repo(&main);
+        commit_file(&main, "app.rs");
+
+        let (wt_git, common_git) = resolve_worktree_git_dirs(&main).unwrap();
+        let HeadTree::CommitTree(tree) = resolve_head_tree_oid(&wt_git, &common_git) else {
+            panic!("expected commit tree");
+        };
+
+        // Modify tracked file so check_tracked_entry takes the stat-dirty / SHA-1 path.
+        fs::write(main.join("app.rs"), "modified\n").unwrap();
+
+        // Global `[filter "lfs"]` with NO attributes files must stay on the native fast path.
+        let repo_cfg = RepoConfig::load(&common_git);
+        let shared = SharedStatusContext::load(&common_git, &repo_cfg);
+        assert!(
+            matches!(
+                scan_worktree_native(&main, &wt_git.join("index"), Some(tree), &shared, false),
+                NativeScan::Count(1)
+            ),
+            "inert global [filter \"lfs\"] without attributes must not force fallback"
+        );
+
+        // Adding a `.gitattributes` rule must force fallback to git2.
+        fs::write(main.join(".gitattributes"), "* filter=lfs\n").unwrap();
+        assert!(
+            matches!(
+                scan_worktree_native(&main, &wt_git.join("index"), Some(tree), &shared, false),
+                NativeScan::Fallback
+            ),
+            "worktree .gitattributes with filter=lfs must fall back to git2"
+        );
+        fs::remove_file(main.join(".gitattributes")).unwrap();
+
+        // A comment-only `core.attributesFile` stays on the native fast path;
+        // an active rule in `core.attributesFile` falls back to git2.
+        let custom_attrs = tmp.path().join("custom.gitattributes");
+        fs::write(&custom_attrs, "# comment only\n\n").unwrap();
+        git(
+            &main,
+            &[
+                "config",
+                "core.attributesFile",
+                custom_attrs.to_str().unwrap(),
+            ],
+        );
+        let repo_cfg = RepoConfig::load(&common_git);
+        let shared = SharedStatusContext::load(&common_git, &repo_cfg);
+        assert!(matches!(
+            scan_worktree_native(&main, &wt_git.join("index"), Some(tree), &shared, false),
+            NativeScan::Count(1)
+        ));
+
+        fs::write(&custom_attrs, "*.rs filter=lfs\n").unwrap();
+        let shared = SharedStatusContext::load(&common_git, &repo_cfg);
+        assert!(matches!(
+            scan_worktree_native(&main, &wt_git.join("index"), Some(tree), &shared, false),
+            NativeScan::Fallback
+        ));
+
+        // Removing `core.attributesFile` and adding `.git/info/attributes` falls back.
+        git(&main, &["config", "--unset", "core.attributesFile"]);
+        fs::write(common_git.join("info/attributes"), "*.rs filter=lfs\n").unwrap();
+        let repo_cfg = RepoConfig::load(&common_git);
+        let shared = SharedStatusContext::load(&common_git, &repo_cfg);
+        assert!(matches!(
+            scan_worktree_native(&main, &wt_git.join("index"), Some(tree), &shared, false),
             NativeScan::Fallback
         ));
     }

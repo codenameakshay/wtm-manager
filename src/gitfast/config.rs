@@ -34,8 +34,8 @@ pub(crate) struct StatusConfig {
     pub(crate) precomposeunicode: bool,
     pub(crate) sparse_checkout: bool,
     pub(crate) has_text_conv: bool,
-    pub(crate) has_filters: bool,
     pub(crate) excludes_file: Option<PathBuf>,
+    pub(crate) attributes_file: Option<PathBuf>,
 }
 
 impl Default for StatusConfig {
@@ -47,8 +47,8 @@ impl Default for StatusConfig {
             precomposeunicode: cfg!(target_os = "macos"),
             sparse_checkout: false,
             has_text_conv: false,
-            has_filters: false,
             excludes_file: None,
+            attributes_file: None,
         }
     }
 }
@@ -73,9 +73,8 @@ struct RawStatusSettings {
     precomposeunicode: Option<bool>,
     sparse_checkout: Option<bool>,
     autocrlf: Option<String>,
-    eol: Option<String>,
-    has_filters: bool,
     excludes_file: Option<String>,
+    attributes_file: Option<String>,
 }
 
 impl RawStatusSettings {
@@ -98,14 +97,11 @@ impl RawStatusSettings {
         if let Some(v) = &higher.autocrlf {
             self.autocrlf = Some(v.clone());
         }
-        if let Some(v) = &higher.eol {
-            self.eol = Some(v.clone());
-        }
-        if higher.has_filters {
-            self.has_filters = true;
-        }
         if let Some(v) = &higher.excludes_file {
             self.excludes_file = Some(v.clone());
+        }
+        if let Some(v) = &higher.attributes_file {
+            self.attributes_file = Some(v.clone());
         }
     }
 
@@ -131,13 +127,11 @@ impl RawStatusSettings {
                 cfg.has_text_conv = true;
             }
         }
-        if let Some(v) = self.eol {
-            if !v.is_empty() {
-                cfg.has_text_conv = true;
-            }
-        }
-        cfg.has_filters = self.has_filters;
         cfg.excludes_file = self.excludes_file.and_then(|s| expand_git_path(&s));
+        cfg.attributes_file = match self.attributes_file {
+            Some(s) => expand_git_path(&s),
+            None => default_global_attributes_path(),
+        };
         cfg
     }
 }
@@ -275,15 +269,10 @@ impl RepoConfig {
                 }
                 "sparsecheckout" => self.raw_status.sparse_checkout = Some(is_git_true(&value)),
                 "autocrlf" => self.raw_status.autocrlf = Some(value),
-                "eol" => self.raw_status.eol = Some(value),
                 "excludesfile" => self.raw_status.excludes_file = Some(value),
+                "attributesfile" => self.raw_status.attributes_file = Some(value),
                 _ => {}
             },
-            "filter" if subsection.is_some() => {
-                if matches!(key, "clean" | "smudge" | "process") && !value.is_empty() {
-                    self.raw_status.has_filters = true;
-                }
-            }
             "remote" => {
                 if let Some(remote) = subsection {
                     if key == "fetch" {
@@ -382,31 +371,31 @@ fn status_config_via_git2(git_dir: &Path) -> Option<StatusConfig> {
             out.has_text_conv = true;
         }
     }
-    if let Ok(v) = cfg.get_string("core.eol") {
-        if !v.is_empty() {
-            out.has_text_conv = true;
-        }
-    }
     if let Ok(v) = cfg.get_path("core.excludesfile") {
         if !v.as_os_str().is_empty() {
             out.excludes_file = Some(v);
         }
     }
-    if let Ok(mut entries) = cfg.entries(Some("filter.*")) {
-        while let Some(Ok(entry)) = entries.next() {
-            if let Ok(name) = entry.name() {
-                if (name.ends_with(".clean")
-                    || name.ends_with(".smudge")
-                    || name.ends_with(".process"))
-                    && entry.value().is_ok_and(|v| !v.is_empty())
-                {
-                    out.has_filters = true;
-                    break;
-                }
-            }
-        }
+    match cfg.get_string("core.attributesfile") {
+        Ok(v) => out.attributes_file = expand_git_path(&v),
+        Err(_) => out.attributes_file = default_global_attributes_path(),
     }
     Some(out)
+}
+
+fn default_global_attributes_path() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg).join("git").join("attributes"));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return Some(
+            PathBuf::from(home)
+                .join(".config")
+                .join("git")
+                .join("attributes"),
+        );
+    }
+    None
 }
 
 pub(crate) fn expand_git_path(raw: &str) -> Option<PathBuf> {
