@@ -21,12 +21,18 @@
 //!   an unset base uses the main worktree's HEAD. The main worktree and a
 //!   worktree whose branch IS the base are never flagged merged.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
 
 use crate::error::{Error, Result};
+use crate::gitfast::commit_graph::{BaseAncestors, CommitGraph};
+use crate::gitfast::config::{RepoConfig, UpstreamConfig};
+use crate::gitfast::refs::RefTable;
+use crate::gitfast::registry::read_linked_entries;
+use crate::gitfast::{from_git2_oid, to_git2_oid, Oid20};
 use crate::model::{WorktreeInfo, WorktreeStatus};
 use crate::repo::RepoContext;
 
@@ -46,9 +52,229 @@ pub struct ListOptions {
 /// then every linked worktree (wherever it lives on disk), including entries
 /// created by raw `git worktree add`. Registry entries whose directory has
 /// been moved/deleted are returned with `is_missing = true` (never an error).
-/// Status computation uses rayon par_iter, opening a git2 Repository per
-/// worktree; missing worktrees get `status: None`.
+///
+/// Metadata (paths, locks, prunability, refs, commit times, upstream/merged
+/// graph status) is resolved through `src/gitfast/` with OID and graph
+/// memoization; per-worktree dirty checks run in parallel via rayon, and
+/// missing worktrees get `status: None`.
 pub fn list(ctx: &RepoContext, opts: &ListOptions) -> Result<Vec<WorktreeInfo>> {
+    let repo_cfg = RepoConfig::load(&ctx.git_dir);
+    if repo_cfg.needs_git2_ref_fallback() {
+        return list_via_git2(ctx, opts);
+    }
+
+    let mut refs = RefTable::load(&ctx.git_dir);
+    let commit_graph = CommitGraph::load(&ctx.git_dir);
+    let mut oid_cache = OidMetaCache::new(&ctx.git_dir, commit_graph.as_ref());
+
+    let main_head_content = fs::read_to_string(ctx.git_dir.join("HEAD")).ok();
+    let (raw_main_branch, main_oid) = main_head_content
+        .as_deref()
+        .map_or((None, None), |c| refs.resolve_head_content(c));
+    let main_branch = if main_oid.is_some() {
+        raw_main_branch
+    } else {
+        None
+    };
+    let (main_head, main_time) = main_oid.map_or((None, None), |oid| oid_cache.resolve(oid));
+
+    let linked_entries = read_linked_entries(&ctx.git_dir);
+    let mut infos = Vec::with_capacity(1 + linked_entries.len());
+    let mut tip_oids: Vec<Option<Oid20>> = Vec::with_capacity(1 + linked_entries.len());
+
+    infos.push(WorktreeInfo {
+        name: "main".to_string(),
+        path: ctx.main_root.clone(),
+        branch: main_branch.clone(),
+        head: main_head,
+        is_main: true,
+        is_missing: !ctx.main_root.exists(),
+        is_locked: false,
+        lock_reason: None,
+        head_time: main_time,
+        is_prunable: false,
+        status: None,
+    });
+    tip_oids.push(main_oid);
+
+    for entry in linked_entries {
+        let (branch, oid) = if let Some(oid) = entry.pre_resolved_oid {
+            (entry.branch, Some(oid))
+        } else {
+            entry
+                .head_content
+                .as_deref()
+                .map_or((None, None), |c| refs.resolve_head_content(c))
+        };
+        let (head, head_time) = oid.map_or((None, None), |o| oid_cache.resolve(o));
+        infos.push(WorktreeInfo {
+            name: entry.name,
+            path: entry.path,
+            branch,
+            head,
+            is_main: false,
+            is_missing: entry.is_missing,
+            is_locked: entry.is_locked,
+            lock_reason: entry.lock_reason,
+            head_time,
+            is_prunable: entry.is_prunable,
+            status: None,
+        });
+        tip_oids.push(oid);
+    }
+
+    if !opts.with_status {
+        return Ok(infos);
+    }
+
+    // Resolve the merged base once. When `opts.base` is unset, main's tip OID
+    // and branch are already resolved above with zero extra repository opens.
+    let base = if let Some(spec) = opts.base.as_deref() {
+        let bare = oid_cache.bare_repo()?;
+        resolve_base(bare, Some(spec))?
+    } else {
+        main_oid.map(|oid20| ResolvedBase {
+            oid: to_git2_oid(oid20),
+            oid20: Some(oid20),
+            names: main_branch.into_iter().collect(),
+        })
+    };
+
+    let mut base_ancestors = base.as_ref().and_then(|b| {
+        let cg = commit_graph.as_ref()?;
+        let base_idx = cg.lookup(&b.oid20?)?;
+        BaseAncestors::new(cg, base_idx)
+    });
+
+    let mut ab_cache: HashMap<(Oid20, Oid20), Option<(usize, usize)>> = HashMap::new();
+    let mut merged_cache: HashMap<Oid20, bool> = HashMap::new();
+    let mut graph_statuses: Vec<GraphStatus> = Vec::with_capacity(infos.len());
+
+    for (info, &tip_oid) in infos.iter().zip(&tip_oids) {
+        if info.is_missing {
+            graph_statuses.push(GraphStatus::default());
+            continue;
+        }
+
+        let mut ahead = None;
+        let mut behind = None;
+        let mut gone = false;
+
+        if let Some(branch_name) = info.branch.as_deref() {
+            if !repo_cfg.needs_git2_config_fallback() {
+                match repo_cfg.resolve_upstream_ref(branch_name) {
+                    UpstreamConfig::None => {}
+                    UpstreamConfig::Unmapped => {
+                        gone = true;
+                    }
+                    UpstreamConfig::Ref(up_ref) => match refs.resolve(&up_ref) {
+                        None => {
+                            gone = true;
+                        }
+                        Some(up_oid) => {
+                            if let Some(local_oid) = tip_oid {
+                                if let Some((a, b)) = compute_ahead_behind(
+                                    local_oid,
+                                    up_oid,
+                                    commit_graph.as_ref(),
+                                    &mut ab_cache,
+                                    &mut oid_cache,
+                                ) {
+                                    ahead = Some(a);
+                                    behind = Some(b);
+                                }
+                            }
+                        }
+                    },
+                }
+            } else if let Ok(bare) = oid_cache.bare_repo() {
+                if let Ok(local) = bare.find_branch(branch_name, git2::BranchType::Local) {
+                    let local_oid = local.get().target();
+                    if let Ok(upstream) = local.upstream() {
+                        if let (Some(lo), Some(uo)) = (local_oid, upstream.get().target()) {
+                            if lo == uo {
+                                ahead = Some(0);
+                                behind = Some(0);
+                            } else if let Ok((a, b)) = bare.graph_ahead_behind(lo, uo) {
+                                ahead = Some(a);
+                                behind = Some(b);
+                            }
+                        }
+                    }
+                    gone = upstream_gone(bare, &local);
+                }
+            }
+        }
+
+        let merged = match (tip_oid, base.as_ref()) {
+            (Some(_), Some(_)) if info.is_main => false,
+            (Some(tip), Some(base_ref)) => {
+                let is_base_itself = info
+                    .branch
+                    .as_deref()
+                    .is_some_and(|name| base_ref.names.iter().any(|n| n == name));
+                if is_base_itself {
+                    false
+                } else if base_ref.oid20 == Some(tip) {
+                    true
+                } else if let Some(&cached) = merged_cache.get(&tip) {
+                    cached
+                } else {
+                    let from_cg = commit_graph.as_ref().and_then(|cg| {
+                        let tip_idx = cg.lookup(&tip)?;
+                        base_ancestors.as_mut()?.is_ancestor(tip_idx)
+                    });
+                    let is_merged = match from_cg {
+                        Some(m) => m,
+                        None => oid_cache
+                            .bare_repo()
+                            .ok()
+                            .and_then(|r| {
+                                r.graph_descendant_of(base_ref.oid, to_git2_oid(tip)).ok()
+                            })
+                            .unwrap_or(false),
+                    };
+                    merged_cache.insert(tip, is_merged);
+                    is_merged
+                }
+            }
+            _ => false,
+        };
+
+        graph_statuses.push(GraphStatus {
+            ahead,
+            behind,
+            upstream_gone: gone,
+            merged,
+        });
+    }
+
+    drop(oid_cache);
+
+    infos
+        .par_iter_mut()
+        .zip(graph_statuses.into_par_iter())
+        .for_each(|(info, gs)| {
+            if !info.is_missing {
+                if let Some((dirty, dirty_count)) = compute_dirty(&info.path) {
+                    info.status = Some(WorktreeStatus {
+                        dirty,
+                        dirty_count,
+                        ahead: gs.ahead,
+                        behind: gs.behind,
+                        upstream_gone: gs.upstream_gone,
+                        merged: gs.merged,
+                    });
+                }
+            }
+        });
+
+    Ok(infos)
+}
+
+/// Full `git2` fallback path used only for repositories with unsupported
+/// format extensions (`extensions.refStorage = reftable` or `sha256`).
+fn list_via_git2(ctx: &RepoContext, opts: &ListOptions) -> Result<Vec<WorktreeInfo>> {
     let main_repo = ctx.open_main()?;
 
     let mut infos = vec![main_info(ctx, &main_repo)];
@@ -73,6 +299,119 @@ pub fn list(ctx: &RepoContext, opts: &ListOptions) -> Result<Vec<WorktreeInfo>> 
     }
 
     Ok(infos)
+}
+
+#[derive(Debug, Default)]
+struct GraphStatus {
+    ahead: Option<usize>,
+    behind: Option<usize>,
+    upstream_gone: bool,
+    merged: bool,
+}
+
+/// Memoizes `(short_id, head_time)` per unique commit OID and lazily opens at
+/// most one bare `git2::Repository` handle for the common `.git` directory.
+struct OidMetaCache<'a> {
+    git_dir: &'a Path,
+    commit_graph: Option<&'a CommitGraph>,
+    bare_repo: Option<git2::Repository>,
+    cache: HashMap<Oid20, (Option<String>, Option<i64>)>,
+}
+
+impl<'a> OidMetaCache<'a> {
+    fn new(git_dir: &'a Path, commit_graph: Option<&'a CommitGraph>) -> Self {
+        Self {
+            git_dir,
+            commit_graph,
+            bare_repo: None,
+            cache: HashMap::new(),
+        }
+    }
+
+    fn bare_repo(&mut self) -> Result<&git2::Repository> {
+        if self.bare_repo.is_none() {
+            self.bare_repo = Some(git2::Repository::open_bare(self.git_dir)?);
+        }
+        Ok(self.bare_repo.as_ref().expect("just initialized"))
+    }
+
+    fn resolve(&mut self, oid: Oid20) -> (Option<String>, Option<i64>) {
+        if let Some(cached) = self.cache.get(&oid) {
+            return cached.clone();
+        }
+
+        let cg_time = self
+            .commit_graph
+            .and_then(|cg| cg.lookup(&oid).map(|idx| cg.commit_time(idx)));
+
+        let result = match self.bare_repo() {
+            Ok(repo) => {
+                let g_oid = to_git2_oid(oid);
+                if let Some(ts) = cg_time {
+                    (short_id(repo, g_oid), Some(ts))
+                } else if let Ok(commit) = repo.find_commit(g_oid) {
+                    let short = commit
+                        .as_object()
+                        .short_id()
+                        .ok()
+                        .and_then(|b| b.as_str().ok().map(str::to_owned));
+                    (short, Some(commit.time().seconds()))
+                } else {
+                    let obj = repo.find_object(g_oid, None).ok();
+                    let short = obj
+                        .as_ref()
+                        .and_then(|o| o.short_id().ok())
+                        .and_then(|b| b.as_str().ok().map(str::to_owned));
+                    let time = obj
+                        .as_ref()
+                        .and_then(|o| o.peel_to_commit().ok())
+                        .map(|c| c.time().seconds());
+                    (short, time)
+                }
+            }
+            Err(_) => (None, cg_time),
+        };
+
+        self.cache.insert(oid, result.clone());
+        result
+    }
+}
+
+fn compute_ahead_behind(
+    local_oid: Oid20,
+    up_oid: Oid20,
+    commit_graph: Option<&CommitGraph>,
+    cache: &mut HashMap<(Oid20, Oid20), Option<(usize, usize)>>,
+    oid_cache: &mut OidMetaCache<'_>,
+) -> Option<(usize, usize)> {
+    if local_oid == up_oid {
+        return Some((0, 0));
+    }
+    if let Some(&cached) = cache.get(&(local_oid, up_oid)) {
+        return cached;
+    }
+
+    let from_cg = commit_graph.and_then(|cg| {
+        let li = cg.lookup(&local_oid)?;
+        let ui = cg.lookup(&up_oid)?;
+        cg.ahead_behind(li, ui)
+    });
+    let res = match from_cg {
+        Some(pair) => Some(pair),
+        None => oid_cache.bare_repo().ok().and_then(|r| {
+            r.graph_ahead_behind(to_git2_oid(local_oid), to_git2_oid(up_oid))
+                .ok()
+        }),
+    };
+
+    cache.insert((local_oid, up_oid), res);
+    res
+}
+
+fn compute_dirty(path: &Path) -> Option<(bool, usize)> {
+    let repo = git2::Repository::open(path).ok()?;
+    let dirty_count = repo.statuses(Some(&mut dirty_status_options())).ok()?.len();
+    Some((dirty_count > 0, dirty_count))
 }
 
 /// Minimal worktree identity resolved directly from `.git` metadata without
@@ -664,6 +1003,7 @@ pub fn details(path: &Path) -> Option<WorktreeDetails> {
 /// rayon status tasks (only an `Oid` and owned strings, both `Sync`).
 struct ResolvedBase {
     oid: git2::Oid,
+    oid20: Option<Oid20>,
     /// Names identifying the base itself (the raw spec and the resolved
     /// reference shorthand): a worktree whose branch matches one of these is
     /// never flagged merged.
@@ -685,10 +1025,30 @@ pub fn effective_default_base(repo: &git2::Repository, configured: Option<&str>)
     None
 }
 
-/// [`effective_default_base`] after opening the main repository.
+/// [`effective_default_base`] resolved directly from `<git_dir>` refs when
+/// possible (zero `git2` opens when `configured` is set or when no remote
+/// default exists).
 pub fn listing_base(ctx: &RepoContext, configured: Option<&str>) -> Result<Option<String>> {
+    if let Some(spec) = configured {
+        return Ok(Some(spec.to_string()));
+    }
+    let repo_cfg = RepoConfig::load(&ctx.git_dir);
+    if !repo_cfg.needs_git2_ref_fallback() {
+        let mut refs = RefTable::load(&ctx.git_dir);
+        let Some((spec, oid)) = refs.probe_default_base() else {
+            return Ok(None);
+        };
+        if CommitGraph::load(&ctx.git_dir).is_some_and(|cg| cg.lookup(&oid).is_some()) {
+            return Ok(Some(spec.to_string()));
+        }
+        let repo = git2::Repository::open_bare(&ctx.git_dir)?;
+        if resolve_base_commit(&repo, spec).is_ok() {
+            return Ok(Some(spec.to_string()));
+        }
+        return Ok(effective_default_base(&repo, None));
+    }
     let repo = ctx.open_main()?;
-    Ok(effective_default_base(&repo, configured))
+    Ok(effective_default_base(&repo, None))
 }
 
 /// Resolve `spec` to a commit oid in `repo`, along with the reference it
@@ -722,7 +1082,11 @@ fn resolve_base(repo: &git2::Repository, base: Option<&str>) -> Result<Option<Re
                 names.push(short.to_string());
             }
         }
-        return Ok(Some(ResolvedBase { oid, names }));
+        return Ok(Some(ResolvedBase {
+            oid,
+            oid20: from_git2_oid(oid),
+            names,
+        }));
     }
 
     let Some(head) = repo.head().ok() else {
@@ -737,7 +1101,11 @@ fn resolve_base(repo: &git2::Repository, base: Option<&str>) -> Result<Option<Re
             names.push(short.to_string());
         }
     }
-    Ok(Some(ResolvedBase { oid, names }))
+    Ok(Some(ResolvedBase {
+        oid,
+        oid20: from_git2_oid(oid),
+        names,
+    }))
 }
 
 /// Compute expensive status for one worktree by opening a fresh repository at
@@ -1611,5 +1979,137 @@ mod tests {
             find_light(&ctx, "bogus-branch").unwrap_err(),
             Error::WorktreeNotFound(_)
         ));
+    }
+
+    #[test]
+    fn fast_list_matches_git2_across_packed_refs_commit_graph_and_status() {
+        let (tmp, ctx) = fixture();
+
+        // Set up a bare remote so we have real remote tracking + origin/main.
+        let bare = tmp.path().join("origin.git");
+        fs::create_dir(&bare).unwrap();
+        git(&bare, &["init", "--bare"]);
+        git(
+            &ctx.main_root,
+            &["remote", "add", "origin", bare.to_str().unwrap()],
+        );
+        git(&ctx.main_root, &["push", "-u", "origin", "main"]);
+
+        // 1. Merged branch tracking origin/main (0 ahead, 0 behind, merged).
+        let w_merged = tmp.path().join("wts").join("merged");
+        add_worktree(&ctx, &w_merged, "merged-br");
+        git(
+            &w_merged,
+            &["branch", "--set-upstream-to=origin/main", "merged-br"],
+        );
+
+        // 2. Diverged branch tracking local main (ahead 2, behind 1, not merged).
+        let w_div = tmp.path().join("wts").join("diverged");
+        add_worktree(&ctx, &w_div, "div-br");
+        git(&w_div, &["branch", "--set-upstream-to=main", "div-br"]);
+        commit_file(&w_div, "d1.txt");
+        commit_file(&w_div, "d2.txt");
+
+        // 3. Gone upstream branch.
+        git(&ctx.main_root, &["branch", "ephemeral-up"]);
+        let w_gone = tmp.path().join("wts").join("gone-up");
+        add_worktree(&ctx, &w_gone, "gone-up");
+        git(
+            &w_gone,
+            &["branch", "--set-upstream-to=ephemeral-up", "gone-up"],
+        );
+        git(&ctx.main_root, &["branch", "-D", "ephemeral-up"]);
+
+        // 4. Detached HEAD + locked with reason.
+        let w_det = tmp.path().join("wts").join("det-locked");
+        git(
+            &ctx.main_root,
+            &["worktree", "add", "--detach", w_det.to_str().unwrap()],
+        );
+        git(
+            &ctx.main_root,
+            &[
+                "worktree",
+                "lock",
+                w_det.to_str().unwrap(),
+                "--reason",
+                "busy",
+            ],
+        );
+
+        // 5. Missing directory.
+        let w_missing = tmp.path().join("wts").join("missing");
+        add_worktree(&ctx, &w_missing, "missing-br");
+        fs::remove_dir_all(&w_missing).unwrap();
+
+        // Advance main by 1 commit and dirty div-br.
+        commit_file(&ctx.main_root, "m2.txt");
+        fs::write(w_div.join("dirty.txt"), "x").unwrap();
+
+        // Test both BEFORE and AFTER pack-refs + commit-graph write!
+        for pack_and_graph in [false, true] {
+            if pack_and_graph {
+                git(&ctx.main_root, &["pack-refs", "--all"]);
+                git(&ctx.main_root, &["commit-graph", "write", "--reachable"]);
+            }
+
+            // Verify listing_base parity.
+            let lb = listing_base(&ctx, None).unwrap();
+            let repo = ctx.open_main().unwrap();
+            assert_eq!(lb, effective_default_base(&repo, None));
+
+            for opts in [
+                ListOptions {
+                    with_status: false,
+                    base: None,
+                },
+                ListOptions {
+                    with_status: true,
+                    base: None,
+                },
+                ListOptions {
+                    with_status: true,
+                    base: Some("origin/main".to_string()),
+                },
+            ] {
+                let mut fast = list(&ctx, &opts).unwrap();
+                let mut slow = list_via_git2(&ctx, &opts).unwrap();
+                fast.sort_by(|a, b| a.name.cmp(&b.name));
+                slow.sort_by(|a, b| a.name.cmp(&b.name));
+                assert_eq!(fast.len(), slow.len());
+                for (f, s) in fast.iter().zip(slow.iter()) {
+                    assert_eq!(f.name, s.name);
+                    assert_eq!(f.path, s.path);
+                    assert_eq!(f.branch, s.branch);
+                    assert_eq!(f.head, s.head);
+                    assert_eq!(f.is_main, s.is_main);
+                    assert_eq!(f.is_missing, s.is_missing);
+                    assert_eq!(f.is_locked, s.is_locked);
+                    assert_eq!(f.lock_reason, s.lock_reason);
+                    assert_eq!(f.head_time, s.head_time);
+                    assert_eq!(f.is_prunable, s.is_prunable);
+                    match (&f.status, &s.status) {
+                        (Some(fs), Some(ss)) => {
+                            assert_eq!(fs.dirty, ss.dirty, "dirty mismatch for {}", f.name);
+                            assert_eq!(
+                                fs.dirty_count, ss.dirty_count,
+                                "dirty_count mismatch for {}",
+                                f.name
+                            );
+                            assert_eq!(fs.ahead, ss.ahead, "ahead mismatch for {}", f.name);
+                            assert_eq!(fs.behind, ss.behind, "behind mismatch for {}", f.name);
+                            assert_eq!(
+                                fs.upstream_gone, ss.upstream_gone,
+                                "upstream_gone mismatch for {}",
+                                f.name
+                            );
+                            assert_eq!(fs.merged, ss.merged, "merged mismatch for {}", f.name);
+                        }
+                        (None, None) => {}
+                        other => panic!("status presence mismatch for {}: {other:?}", f.name),
+                    }
+                }
+            }
+        }
     }
 }

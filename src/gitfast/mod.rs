@@ -1,0 +1,53 @@
+//! Native, zero-subprocess Git metadata readers for high-throughput listing
+//! and graph queries.
+//!
+//! Every reader degrades cleanly to `git2` when encountering uncommon
+//! repository extensions (`reftable`, `sha256`, `worktreeConfig`, config
+//! includes) or commits absent from the commit-graph.
+
+pub(crate) mod commit_graph;
+pub(crate) mod config;
+pub(crate) mod refs;
+pub(crate) mod registry;
+
+/// Raw 20-byte SHA-1 object identifier.
+pub(crate) type Oid20 = [u8; 20];
+
+/// Parse a 40-character hexadecimal SHA-1 object ID. Returns `None` for
+/// non-SHA-1 strings (including 64-char SHA-256 OIDs, which fall back to
+/// `git2`).
+pub(crate) fn parse_hex_oid(hex: &str) -> Option<Oid20> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 40 {
+        return None;
+    }
+    let mut out = [0u8; 20];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = hex_nibble(bytes[i * 2])?;
+        let lo = hex_nibble(bytes[i * 2 + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Convert a 20-byte SHA-1 OID into a `git2::Oid`.
+#[inline]
+pub(crate) fn to_git2_oid(oid: Oid20) -> git2::Oid {
+    git2::Oid::from_bytes(&oid).expect("20-byte SHA-1 oid is always valid")
+}
+
+/// Convert a `git2::Oid` into a 20-byte SHA-1 OID (`None` for non-20-byte OIDs).
+#[inline]
+pub(crate) fn from_git2_oid(oid: git2::Oid) -> Option<Oid20> {
+    oid.as_bytes().try_into().ok()
+}

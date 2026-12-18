@@ -1,0 +1,428 @@
+//! Single-pass parser for `<git_dir>/config` covering branch upstream
+//! tracking, remote fetch refspecs, and repository format extensions.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+
+/// Upstream tracking configuration for a single local branch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct BranchTracking {
+    pub(crate) remote: Option<String>,
+    pub(crate) merge: Option<String>,
+}
+
+/// Outcome of mapping a branch's tracking config to its upstream refname.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UpstreamConfig {
+    /// No `branch.<name>.merge` configured.
+    None,
+    /// Configured upstream refname (e.g. `refs/remotes/origin/main` or
+    /// `refs/heads/main` for local tracking).
+    Ref(String),
+    /// `branch.<name>.merge` is configured, but no remote/fetch refspec maps
+    /// it to a local ref (upstream is gone).
+    Unmapped,
+}
+
+/// Subset of `<git_dir>/config` needed for fast worktree listing and status.
+#[derive(Debug, Default)]
+pub(crate) struct RepoConfig {
+    pub(crate) has_includes: bool,
+    pub(crate) worktree_config: bool,
+    pub(crate) is_reftable: bool,
+    pub(crate) is_sha256: bool,
+    pub(crate) branches: HashMap<String, BranchTracking>,
+    pub(crate) remote_fetches: HashMap<String, Vec<String>>,
+}
+
+impl RepoConfig {
+    /// Parse `<git_dir>/config` in a single pass. Missing or unreadable config
+    /// files return an empty config.
+    pub(crate) fn load(git_dir: &Path) -> Self {
+        let Ok(content) = fs::read_to_string(git_dir.join("config")) else {
+            return Self::default();
+        };
+        Self::parse(&content)
+    }
+
+    /// Whether the ref backend or object format requires falling back to `git2`.
+    pub(crate) fn needs_git2_ref_fallback(&self) -> bool {
+        self.is_reftable || self.is_sha256
+    }
+
+    /// Whether config evaluation requires falling back to `git2::Config`
+    /// (conditional includes, worktree-local config, or non-standard format).
+    pub(crate) fn needs_git2_config_fallback(&self) -> bool {
+        self.has_includes || self.worktree_config || self.is_reftable || self.is_sha256
+    }
+
+    /// Resolve a local branch's upstream refname from parsed `branch.*` and
+    /// `remote.*.fetch` settings.
+    pub(crate) fn resolve_upstream_ref(&self, branch: &str) -> UpstreamConfig {
+        let Some(tracking) = self.branches.get(branch) else {
+            return UpstreamConfig::None;
+        };
+        let Some(merge) = tracking.merge.as_deref() else {
+            return UpstreamConfig::None;
+        };
+        let Some(remote) = tracking.remote.as_deref() else {
+            return UpstreamConfig::Unmapped;
+        };
+
+        let merge_ref = if merge.starts_with("refs/") {
+            merge.to_string()
+        } else {
+            format!("refs/heads/{merge}")
+        };
+
+        if remote == "." {
+            return UpstreamConfig::Ref(merge_ref);
+        }
+
+        if let Some(specs) = self.remote_fetches.get(remote) {
+            for spec in specs {
+                if let Some(mapped) = map_fetch_refspec(spec, &merge_ref) {
+                    return UpstreamConfig::Ref(mapped);
+                }
+            }
+        }
+
+        UpstreamConfig::Unmapped
+    }
+
+    pub(crate) fn parse(content: &str) -> Self {
+        let mut cfg = Self::default();
+        let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+
+        let mut section = String::new();
+        let mut subsection: Option<String> = None;
+
+        let mut lines = content.lines();
+        while let Some(raw_line) = lines.next() {
+            let trimmed = raw_line.trim_start();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+                continue;
+            }
+
+            if trimmed.starts_with('[') {
+                if let Some((sec, sub, rest)) = parse_section_header(trimmed) {
+                    section = sec;
+                    subsection = sub;
+                    // Git allows a key=value on the same line after `]`.
+                    let rest = rest.trim_start();
+                    if !rest.is_empty() && !rest.starts_with('#') && !rest.starts_with(';') {
+                        if let Some((key, val)) = parse_key_value(rest, &mut lines) {
+                            cfg.apply(&section, subsection.as_deref(), &key, val);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if !section.is_empty() {
+                if let Some((key, val)) = parse_key_value(trimmed, &mut lines) {
+                    cfg.apply(&section, subsection.as_deref(), &key, val);
+                }
+            }
+        }
+
+        cfg
+    }
+
+    fn apply(&mut self, section: &str, subsection: Option<&str>, key: &str, value: String) {
+        match section {
+            "include" | "includeif" => {
+                if key == "path" {
+                    self.has_includes = true;
+                }
+            }
+            "extensions" if subsection.is_none() => match key {
+                "worktreeconfig" => self.worktree_config = is_git_true(&value),
+                "refstorage" => self.is_reftable = value.eq_ignore_ascii_case("reftable"),
+                "objectformat" => self.is_sha256 = value.eq_ignore_ascii_case("sha256"),
+                _ => {}
+            },
+            "branch" => {
+                if let Some(branch) = subsection {
+                    match key {
+                        "remote" => {
+                            self.branches.entry(branch.to_string()).or_default().remote =
+                                Some(value);
+                        }
+                        "merge" => {
+                            self.branches.entry(branch.to_string()).or_default().merge =
+                                Some(value);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "remote" => {
+                if let Some(remote) = subsection {
+                    if key == "fetch" {
+                        let entry = self.remote_fetches.entry(remote.to_string()).or_default();
+                        if value.is_empty() {
+                            entry.clear();
+                        } else {
+                            entry.push(value);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_git_true(v: &str) -> bool {
+    v.eq_ignore_ascii_case("true")
+        || v.eq_ignore_ascii_case("yes")
+        || v.eq_ignore_ascii_case("on")
+        || v == "1"
+}
+
+/// Map a remote `merge_ref` (e.g. `refs/heads/main`) through a Git fetch
+/// refspec (e.g. `+refs/heads/*:refs/remotes/origin/*`).
+fn map_fetch_refspec(spec: &str, merge_ref: &str) -> Option<String> {
+    if spec.starts_with('^') {
+        return None;
+    }
+    let spec = spec.strip_prefix('+').unwrap_or(spec);
+    let (src, dst) = spec.split_once(':')?;
+    if dst.is_empty() {
+        return None;
+    }
+
+    if let (Some((src_pre, src_suf)), Some((dst_pre, dst_suf))) =
+        (src.split_once('*'), dst.split_once('*'))
+    {
+        if merge_ref.starts_with(src_pre)
+            && merge_ref.ends_with(src_suf)
+            && merge_ref.len() >= src_pre.len() + src_suf.len()
+        {
+            let matched = &merge_ref[src_pre.len()..merge_ref.len() - src_suf.len()];
+            return Some(format!("{dst_pre}{matched}{dst_suf}"));
+        }
+        None
+    } else if src == merge_ref {
+        Some(dst.to_string())
+    } else {
+        None
+    }
+}
+
+/// Parse `[section]`, `[section "subsection"]`, or legacy `[section.subsection]`.
+/// Returns `(lowercased_section, optional_subsection, remainder_after_bracket)`.
+fn parse_section_header(line: &str) -> Option<(String, Option<String>, &str)> {
+    let bytes = line.as_bytes();
+    if bytes.first() != Some(&b'[') {
+        return None;
+    }
+    let mut i = 1;
+    let mut section = String::new();
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if ch == ']' {
+            return Some((section.to_ascii_lowercase(), None, &line[i + 1..]));
+        }
+        if ch.is_ascii_whitespace() {
+            break;
+        }
+        if ch == '.' {
+            // Legacy `[section.subsection]` syntax: subsection is lowercased.
+            let rest = &line[i + 1..];
+            let close = rest.find(']')?;
+            let sub = rest[..close].to_ascii_lowercase();
+            return Some((section.to_ascii_lowercase(), Some(sub), &rest[close + 1..]));
+        }
+        section.push(ch);
+        i += 1;
+    }
+
+    // Skip whitespace before quoted subsection.
+    while i < bytes.len() && (bytes[i] as char).is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= bytes.len() || bytes[i] != b'"' {
+        return None;
+    }
+    i += 1; // skip opening quote
+
+    let mut sub = String::new();
+    let mut chars = line[i..].char_indices();
+    while let Some((off, ch)) = chars.next() {
+        match ch {
+            '\\' => {
+                let (_, escaped) = chars.next()?;
+                sub.push(escaped);
+            }
+            '"' => {
+                let after_quote = &line[i + off + 1..];
+                let after_ws = after_quote.trim_start();
+                let rest = after_ws.strip_prefix(']')?;
+                return Some((section.to_ascii_lowercase(), Some(sub), rest));
+            }
+            _ => sub.push(ch),
+        }
+    }
+    None
+}
+
+/// Parse `key = value` (or bare `key`, treated as `"true"`), honoring Git's
+/// quoting, escapes, inline comments, and trailing-backslash continuations.
+fn parse_key_value<'a>(
+    first_line: &'a str,
+    lines: &mut std::str::Lines<'a>,
+) -> Option<(String, String)> {
+    let mut eq_idx = None;
+    for (idx, ch) in first_line.char_indices() {
+        if ch == '=' {
+            eq_idx = Some(idx);
+            break;
+        }
+        if ch == '#' || ch == ';' {
+            break;
+        }
+    }
+
+    let Some(eq) = eq_idx else {
+        let key_part = first_line.split(['#', ';']).next().unwrap_or("").trim();
+        if key_part.is_empty() {
+            return None;
+        }
+        return Some((key_part.to_ascii_lowercase(), "true".to_string()));
+    };
+
+    let key = first_line[..eq].trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return None;
+    }
+
+    let mut raw_val = first_line[eq + 1..].to_string();
+    while ends_with_unescaped_backslash(&raw_val) {
+        raw_val.pop();
+        if let Some(next_line) = lines.next() {
+            raw_val.push_str(next_line);
+        } else {
+            break;
+        }
+    }
+
+    let val = unescape_config_value(&raw_val);
+    Some((key, val))
+}
+
+fn ends_with_unescaped_backslash(s: &str) -> bool {
+    let trimmed = s.trim_end_matches('\r');
+    let backslashes = trimmed.bytes().rev().take_while(|&b| b == b'\\').count();
+    backslashes % 2 == 1
+}
+
+fn unescape_config_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_quotes = false;
+    let mut trailing_ws_start: Option<usize> = None;
+    let mut chars = raw.trim_start().chars();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                trailing_ws_start = None;
+            }
+            '\\' => {
+                trailing_ws_start = None;
+                if let Some(esc) = chars.next() {
+                    match esc {
+                        'n' => out.push('\n'),
+                        't' => out.push('\t'),
+                        'b' => out.push('\u{0008}'),
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        other => out.push(other),
+                    }
+                }
+            }
+            '#' | ';' if !in_quotes => break,
+            c if c.is_ascii_whitespace() && !in_quotes => {
+                if trailing_ws_start.is_none() {
+                    trailing_ws_start = Some(out.len());
+                }
+                out.push(c);
+            }
+            other => {
+                trailing_ws_start = None;
+                out.push(other);
+            }
+        }
+    }
+
+    if let Some(pos) = trailing_ws_start {
+        out.truncate(pos);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_branch_tracking_remote_fetch_and_extensions() {
+        let raw = r#"
+[core]
+    repositoryformatversion = 1
+[extensions]
+    refStorage = files
+    objectFormat = sha1
+[remote "origin"]
+    url = git@github.com:org/repo.git
+    fetch = +refs/heads/*:refs/remotes/origin/*
+[branch "main"]
+    remote = origin
+    merge = refs/heads/main
+[branch "feat/Sub\"Case"]
+    remote = .
+    merge = refs/heads/main # inline comment
+[branch "orphan"]
+    remote = removed
+    merge = refs/heads/orphan
+"#;
+        let cfg = RepoConfig::parse(raw);
+        assert!(!cfg.needs_git2_config_fallback());
+        assert_eq!(
+            cfg.resolve_upstream_ref("main"),
+            UpstreamConfig::Ref("refs/remotes/origin/main".to_string())
+        );
+        assert_eq!(
+            cfg.resolve_upstream_ref("feat/Sub\"Case"),
+            UpstreamConfig::Ref("refs/heads/main".to_string())
+        );
+        assert_eq!(cfg.resolve_upstream_ref("orphan"), UpstreamConfig::Unmapped);
+        assert_eq!(cfg.resolve_upstream_ref("untracked"), UpstreamConfig::None);
+    }
+
+    #[test]
+    fn detects_includes_reftable_sha256_and_worktree_config() {
+        let inc = RepoConfig::parse("[include]\n\tpath = ~/.gitconfig.extra\n");
+        assert!(inc.has_includes);
+        assert!(inc.needs_git2_config_fallback());
+
+        let inc_if = RepoConfig::parse("[includeIf \"gitdir:~/work/\"]\n\tpath = work.cfg\n");
+        assert!(inc_if.has_includes);
+        assert!(inc_if.needs_git2_config_fallback());
+
+        let rt = RepoConfig::parse("[extensions]\n\trefStorage = reftable\n");
+        assert!(rt.is_reftable);
+        assert!(rt.needs_git2_ref_fallback());
+
+        let sha = RepoConfig::parse("[extensions]\n\tobjectFormat = sha256\n");
+        assert!(sha.is_sha256);
+        assert!(sha.needs_git2_ref_fallback());
+
+        let wtc = RepoConfig::parse("[extensions]\n\tworktreeConfig = true\n");
+        assert!(wtc.worktree_config);
+        assert!(wtc.needs_git2_config_fallback());
+    }
+}

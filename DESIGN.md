@@ -10,7 +10,7 @@ Conventions:
   `main.rs` formats an error as `error: {err}` (via `owo_colors`, not `anyhow`
   — the crate has no `anyhow` dependency).
 - No panics on user error. `unwrap()` only where infallibility is locally provable.
-- All reads via `git2`; process spawn of `git` ONLY in `src/gitcmd.rs`.
+- All reads via native in-process Git readers (`src/gitfast/`) and `git2` fallback; process spawn of `git` ONLY in `src/gitcmd.rs`.
 - Edition 2021, MSRV 1.88, `cargo fmt` default style, `clippy -D warnings`,
   rustdoc warnings, the performance gate, and dependency audit must pass.
 
@@ -518,9 +518,10 @@ Interactive picker cancellation is a silent success. No other logic.
 
 ## Performance rules
 - Never spawn `git` on a read path.
-- `list --no-status` must do no per-worktree repository opens beyond reading
-  registry metadata (plus the cheap HEAD/branch reads).
-- Status via rayon par_iter, one git2 Repository open per worktree.
+- `list --no-status` reads registry metadata, refs, and commit metadata directly
+  with OID memoization and no per-worktree repository opens.
+- Graph/upstream/merged status is computed once from shared config, ref table,
+  and commit-graph; per-worktree dirty checks run in parallel via rayon.
 - Keep startup lazy: config/template loading only for commands that need it.
 - The ignored release-mode gate builds 64 linked worktrees (65 including
   main), measures first-load latency against 1 second, and measures the median
