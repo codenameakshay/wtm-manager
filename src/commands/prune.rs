@@ -5,9 +5,11 @@
 //! execution (`execute`) are shared with the TUI and GUI, which show the same
 //! would-prune list in a confirm modal before acting.
 
+use std::collections::HashSet;
+
 use crate::cli::{GlobalArgs, PruneArgs};
 use crate::error::{Error, Result};
-use crate::gitcmd;
+use crate::gitfast::remove::{self as fast_remove, RemoveTarget};
 use crate::model::WorktreeInfo;
 use crate::repo::RepoContext;
 use crate::worktree::{self, ListOptions};
@@ -86,9 +88,9 @@ pub fn run(args: &PruneArgs, global: &GlobalArgs) -> Result<()> {
         if !global.quiet {
             eprintln!("nothing to prune");
         }
-        // Still let git tidy its registry.
+        // Still tidy the worktree registry.
         if !args.dry_run {
-            gitcmd::worktree_prune(&ctx.main_root)?;
+            fast_remove::worktree_prune_native(&ctx.git_dir, &ctx.main_root)?;
         }
         return Ok(());
     }
@@ -145,7 +147,7 @@ fn run_json(
     }
 
     if candidates.is_empty() {
-        gitcmd::worktree_prune(&ctx.main_root)?;
+        fast_remove::worktree_prune_native(&ctx.git_dir, &ctx.main_root)?;
         crate::output::print_json(&serde_json::json!({
             "ok": true,
             "action": "prune",
@@ -157,7 +159,7 @@ fn run_json(
         return Ok(());
     }
 
-    let report = execute(ctx, candidates, args.force, true, &|_| {});
+    let report = execute(ctx, candidates, args.force, false, &|_| {});
     let ok = report.failures.is_empty();
     crate::output::print_json(&serde_json::json!({
         "ok": ok,
@@ -276,23 +278,17 @@ pub fn exclude_cwd(candidates: Vec<PruneCandidate>) -> (Vec<PruneCandidate>, Vec
         .partition(|c| !super::remove::contains_cwd(&c.info.path))
 }
 
-/// How many worktrees are removed concurrently. Removal is I/O bound (git's
-/// own dirty scan plus deleting the tree); four workers cut a 150-worktree
-/// prune from 20s to 8s on an SSD, and eight bought nothing more.
-const REMOVE_PARALLELISM: usize = 4;
-
 /// Remove every candidate (skipping dirty ones unless `force`, exactly like
-/// `remove`), delete branches where flagged, and finish with
-/// `git worktree prune`. `announce` prints the CLI's per-item stdout lines
-/// and skip warnings; the TUI and GUI pass false and report via the returned
-/// [`PruneReport`]. `progress` is called after each candidate is dealt with,
-/// with the running count, so a UI can show "n of N".
+/// `remove`), delete branches where flagged, and finish by pruning the
+/// worktree registry. `announce` prints the CLI's per-item stdout lines
+/// and skip warnings; the TUI, GUI, and `--json` mode pass false and report
+/// via the returned [`PruneReport`]. `progress` is called after each candidate
+/// is dealt with, with the running count, so a UI can show "n of N".
 ///
-/// Removals run `REMOVE_PARALLELISM` at a time; a removal that fails is
-/// retried once sequentially, since concurrent `git worktree remove` calls
-/// have been seen to trip over each other transiently. Branch deletion is one
-/// `git branch -D` for every removed candidate, falling back to one call per
-/// branch only to attribute a failure.
+/// Removals run in parallel across rayon's thread pool; any removal that fails
+/// is retried once sequentially. Branch deletion runs through a single bare
+/// repository handle with per-branch error attribution (falling back to
+/// `git branch -D` when hooks or reftable require it).
 pub fn execute(
     ctx: &RepoContext,
     candidates: &[PruneCandidate],
@@ -306,13 +302,7 @@ pub fn execute(
         progress(done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1);
         outcome
     };
-    let mut outcomes: Vec<Outcome> = match rayon::ThreadPoolBuilder::new()
-        .num_threads(REMOVE_PARALLELISM)
-        .build()
-    {
-        Ok(pool) => pool.install(|| candidates.par_iter().map(step).collect()),
-        Err(_) => candidates.iter().map(step).collect(),
-    };
+    let mut outcomes: Vec<Outcome> = candidates.par_iter().map(step).collect();
 
     for (candidate, outcome) in candidates.iter().zip(outcomes.iter_mut()) {
         if matches!(outcome, Outcome::Failed(_)) {
@@ -342,26 +332,26 @@ pub fn execute(
         }
     }
 
-    if !branches.is_empty() && gitcmd::branch_delete(&ctx.main_root, &branches).is_err() {
-        for branch in &branches {
-            if let Err(error) = gitcmd::branch_delete(&ctx.main_root, &[branch]) {
-                let failure = format!("delete branch '{branch}': {error}");
-                if announce {
-                    eprintln!("warning: {failure}");
-                }
-                failures.push(failure);
+    let mut failed_branches: HashSet<String> = HashSet::new();
+    if !branches.is_empty() {
+        for f in fast_remove::delete_branches_native(&ctx.git_dir, &ctx.main_root, &branches) {
+            let failure = format!("delete branch '{}': {}", f.branch, f.error);
+            if announce {
+                eprintln!("warning: {failure}");
             }
+            failed_branches.insert(f.branch);
+            failures.push(failure);
         }
     }
     if announce {
         for branch in &branches {
-            if !failures.iter().any(|f| f.contains(&format!("'{branch}'"))) {
+            if !failed_branches.contains(*branch) {
                 println!("Deleted branch '{branch}'");
             }
         }
     }
 
-    if let Err(error) = gitcmd::worktree_prune(&ctx.main_root) {
+    if let Err(error) = fast_remove::worktree_prune_native(&ctx.git_dir, &ctx.main_root) {
         let failure = format!("final git worktree prune: {error}");
         if announce {
             eprintln!("warning: {failure}");
@@ -383,9 +373,11 @@ enum Outcome {
 
 /// Re-check the filesystem immediately before removal (the listing shown to
 /// the user may be stale by the time they confirm; an unavailable scan fails
-/// closed rather than counting as clean), then `git worktree remove`.
+/// closed rather than counting as clean), then remove natively (with `gitcmd`
+/// fallback when needed).
 fn remove_one(ctx: &RepoContext, c: &PruneCandidate, force: bool, announce: bool) -> Outcome {
-    if !force && !c.info.is_missing {
+    let dirty_checked = !force && !c.info.is_missing;
+    if dirty_checked {
         match super::remove::is_dirty(&c.info.path) {
             Ok(true) => {
                 if announce {
@@ -406,9 +398,15 @@ fn remove_one(ctx: &RepoContext, c: &PruneCandidate, force: bool, announce: bool
         }
     }
 
-    // Missing dirs need --force: it is the only way git drops the entry.
-    let entry_force = force || c.info.is_missing;
-    if let Err(error) = gitcmd::worktree_remove(&ctx.main_root, &c.info.path, entry_force) {
+    let target = RemoveTarget {
+        registry_name: &c.info.name,
+        display_name: c.info.display_name(),
+        path: &c.info.path,
+        is_missing: c.info.is_missing,
+    };
+    if let Err(error) =
+        fast_remove::remove_worktree_native_checked(ctx, &target, force, dirty_checked)
+    {
         return Outcome::Failed(format!("{}: {error}", c.info.display_name()));
     }
     if announce {

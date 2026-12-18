@@ -246,3 +246,44 @@ fn prune_json_dry_run_lists_candidates_without_removing() {
         "dry-run must leave the registry entry"
     );
 }
+
+#[test]
+fn prune_json_non_dry_run_emits_only_valid_json_and_prunes_merged() {
+    let repo = TestRepo::new();
+    repo.wtm().args(["add", "merged-a"]).assert().success();
+    repo.wtm().args(["add", "merged-b"]).assert().success();
+    let wt_a = repo.default_worktree_path("merged-a");
+    let wt_b = repo.default_worktree_path("merged-b");
+
+    repo.commit_file_in(&wt_a, "a.txt", "a\n");
+    repo.git(
+        repo.root(),
+        &["merge", "--no-ff", "-m", "merge a", "merged-a"],
+    );
+
+    let assert = repo
+        .wtm()
+        .args(["prune", "--merged", "--json"])
+        .assert()
+        .success();
+    // Must parse as a single clean JSON object with zero human preamble on stdout.
+    let v = mutation_json(&assert);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["action"], "prune");
+    assert_eq!(v["removed"], 2);
+    assert!(v["skipped"].as_array().unwrap().is_empty());
+    assert!(v["failures"].as_array().unwrap().is_empty());
+    let mut candidates: Vec<&str> = v["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap())
+        .collect();
+    candidates.sort_unstable();
+    assert_eq!(candidates, vec!["merged-a", "merged-b"]);
+
+    assert!(!wt_a.exists());
+    assert!(!wt_b.exists());
+    assert!(!repo.branch_exists("merged-a"));
+    assert!(!repo.branch_exists("merged-b"));
+}

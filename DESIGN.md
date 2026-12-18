@@ -10,7 +10,9 @@ Conventions:
   `main.rs` formats an error as `error: {err}` (via `owo_colors`, not `anyhow`
   — the crate has no `anyhow` dependency).
 - No panics on user error. `unwrap()` only where infallibility is locally provable.
-- All reads via native in-process Git readers (`src/gitfast/`) and `git2` fallback; native worktree creation fast path in `src/gitfast/create.rs` with `gitcmd` fallback; process spawn of `git` ONLY in `src/gitcmd.rs`.
+- All reads and safe worktree creation/removal/prune/branch-delete paths run
+  natively in-process (`src/gitfast/`) with automatic `git2`/`gitcmd` fallback;
+  process spawn of `git` ONLY in `src/gitcmd.rs`.
 - Edition 2021, MSRV 1.88, `cargo fmt` default style, `clippy -D warnings`,
   rustdoc warnings, the performance gate, and dependency audit must pass.
 
@@ -544,6 +546,17 @@ Interactive picker cancellation is a silent success. No other logic.
   and commit-graph; per-worktree dirty checks run in parallel via rayon using
   the native binary-index + `getattrlistbulk`/`fstatat` engine (with sound
   `git2` fallback).
+- Worktree removal (`commands/remove.rs`, `commands/prune.rs`) uses native
+  in-process removal (`src/gitfast/remove.rs`): verified bijective admin
+  ownership, lock refusal even with `--force`, single dirty check, parallel
+  `unlinkat`/`rmdir` across subdirectories and across worktrees on rayon's
+  full pool, single-handle batch branch deletion with `branch.<name>.*` config
+  cleanup, and native worktree registry pruning — falling back to `gitcmd`
+  for unverified ownership, submodules (`!force`), `reference-transaction`
+  hooks, `reftable`/`sha256` repos, or custom `gc.worktreePruneExpire`.
+  Long-lived callers (`wtm-gui`) may opt into
+  `commands::remove::remove_worktree_async_reap` for atomic same-device
+  staging rename + detached background unlink.
 - Keep startup lazy: config/template loading only for commands that need it.
 - The ignored release-mode gate builds 64 linked worktrees (65 including
   main), measures first-load latency against 1 second, and measures the median

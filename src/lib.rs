@@ -1,8 +1,9 @@
 //! wtm — a fast, ergonomic Git worktree manager.
 //!
 //! All logic lives in this library; `src/main.rs` is a thin entrypoint.
-//! Reads go through `git2` (never a spawned `git` process); mutations shell
-//! out to the user's `git` binary so hooks and behavior match exactly.
+//! Reads and safe worktree creation/removal/prune/branch-delete paths run
+//! natively in `src/gitfast/` with automatic `git2`/`gitcmd` fallback; any
+//! spawned `git` process remains strictly confined to `src/gitcmd.rs`.
 
 #[cfg(not(unix))]
 compile_error!("wtm supports macOS and Linux only");

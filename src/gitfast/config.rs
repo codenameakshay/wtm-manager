@@ -63,6 +63,8 @@ pub(crate) struct RepoConfig {
     pub(crate) worktree_config: bool,
     pub(crate) is_reftable: bool,
     pub(crate) is_sha256: bool,
+    pub(crate) hooks_path: Option<String>,
+    pub(crate) worktree_prune_expire: Option<String>,
     pub(crate) branches: HashMap<String, BranchTracking>,
     pub(crate) remote_fetches: HashMap<String, Vec<String>>,
     raw_status: RawStatusSettings,
@@ -241,6 +243,11 @@ impl RepoConfig {
 
     fn apply(&mut self, section: &str, subsection: Option<&str>, key: &str, value: String) {
         match section {
+            "gc" if subsection.is_none() => {
+                if key == "worktreepruneexpire" {
+                    self.worktree_prune_expire = Some(value);
+                }
+            }
             "include" | "includeif" => {
                 if key == "path" {
                     self.has_includes = true;
@@ -270,6 +277,7 @@ impl RepoConfig {
                 }
             }
             "core" if subsection.is_none() => match key {
+                "hookspath" => self.hooks_path = Some(value),
                 "filemode" => self.raw_status.filemode = Some(is_git_true(&value)),
                 "symlinks" => self.raw_status.symlinks = Some(is_git_true(&value)),
                 "ignorecase" => self.raw_status.ignorecase = Some(is_git_true(&value)),
@@ -488,7 +496,7 @@ fn map_fetch_refspec(spec: &str, merge_ref: &str) -> Option<String> {
 
 /// Parse `[section]`, `[section "subsection"]`, or legacy `[section.subsection]`.
 /// Returns `(lowercased_section, optional_subsection, remainder_after_bracket)`.
-fn parse_section_header(line: &str) -> Option<(String, Option<String>, &str)> {
+pub(crate) fn parse_section_header(line: &str) -> Option<(String, Option<String>, &str)> {
     let bytes = line.as_bytes();
     if bytes.first() != Some(&b'[') {
         return None;
@@ -587,7 +595,7 @@ fn parse_key_value<'a>(
     Some((key, val))
 }
 
-fn ends_with_unescaped_backslash(s: &str) -> bool {
+pub(crate) fn ends_with_unescaped_backslash(s: &str) -> bool {
     let trimmed = s.trim_end_matches('\r');
     let backslashes = trimmed.bytes().rev().take_while(|&b| b == b'\\').count();
     backslashes % 2 == 1

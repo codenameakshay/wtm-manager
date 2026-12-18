@@ -345,3 +345,76 @@ fn prune_merged_uses_origin_main_when_default_base_unset() {
         "feature is merged into origin/main even though local main is behind, got {candidates:?}"
     );
 }
+
+#[test]
+fn remove_refuses_locked_worktree_even_with_force() {
+    let repo = TestRepo::new();
+    repo.wtm().args(["add", "locked-wt"]).assert().success();
+    let wt = canon(&repo.default_worktree_path("locked-wt"));
+    repo.git(
+        repo.root(),
+        &[
+            "worktree",
+            "lock",
+            wt.to_str().unwrap(),
+            "--reason",
+            "do-not-delete",
+        ],
+    );
+
+    repo.wtm()
+        .args(["remove", "locked-wt", "--force"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("locked").and(predicate::str::contains("do-not-delete")));
+    assert!(
+        wt.is_dir(),
+        "locked worktree must survive single --force removal"
+    );
+}
+
+#[test]
+fn remove_with_branch_cleans_branch_config_section() {
+    let repo = TestRepo::new();
+    repo.wtm().args(["add", "cfg-branch"]).assert().success();
+    repo.git(
+        repo.root(),
+        &["config", "branch.cfg-branch.description", "temp branch"],
+    );
+
+    repo.wtm()
+        .args(["remove", "cfg-branch", "--with-branch"])
+        .assert()
+        .success();
+    assert!(!repo.branch_exists("cfg-branch"));
+    let cfg = std::fs::read_to_string(repo.root().join(".git/config")).unwrap();
+    assert!(
+        !cfg.contains("[branch \"cfg-branch\"]") && !cfg.contains("temp branch"),
+        "branch config section must be removed on --with-branch:\n{cfg}"
+    );
+}
+
+#[test]
+fn remove_handles_readonly_files_and_dirs_with_force() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = TestRepo::new();
+    repo.wtm().args(["add", "ro-wt"]).assert().success();
+    let wt = canon(&repo.default_worktree_path("ro-wt"));
+    let nested = wt.join("ro_dir").join("sub");
+    std::fs::create_dir_all(&nested).unwrap();
+    let file = nested.join("readonly.txt");
+    std::fs::write(&file, "locked content\n").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+    std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o555)).unwrap();
+    std::fs::set_permissions(wt.join("ro_dir"), std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    repo.wtm()
+        .args(["remove", "ro-wt", "--force"])
+        .assert()
+        .success();
+    assert!(
+        !wt.exists(),
+        "worktree with read-only files must be removed"
+    );
+}

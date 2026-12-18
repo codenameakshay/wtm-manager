@@ -66,10 +66,9 @@ fn list_with_status_stays_under_budget() {
     );
 }
 
-/// Non-flaky CI performance gate for `wtm prune`'s bounded-parallelism
-/// removal (see `commands::prune::REMOVE_PARALLELISM`). A generous budget:
-/// this catches a regression back to fully-sequential removal, not runner
-/// noise.
+/// Non-flaky CI performance gate for `wtm prune`'s native parallel removal
+/// across rayon's thread pool. A generous budget: this catches a regression
+/// back to slow subprocess/sequential removal, not runner noise.
 const PRUNE_BUDGET: Duration = Duration::from_secs(20);
 
 #[test]
