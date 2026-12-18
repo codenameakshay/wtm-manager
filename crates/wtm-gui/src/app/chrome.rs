@@ -1149,6 +1149,7 @@ impl WtmApp {
 
     fn set_detail_tab(&mut self, tab: DetailTab, cx: &mut Context<Self>) {
         self.detail_tab = tab;
+        self.ensure_visible_panel_loaded(cx);
         cx.notify();
     }
 
@@ -1787,6 +1788,8 @@ mod tests {
                 prune: wtm::config::PruneConfig { protected_branches },
                 ..Config::default()
             },
+            default_base: None,
+            remote_urls: data::RemoteUrlCache::default(),
         }
     }
 

@@ -35,6 +35,9 @@ impl WtmApp {
         self.detail_panel_narrow_override = self.detail_panel_visible
             && f32::from(window.viewport_size().width) < layout::DETAIL_PANEL_BREAKPOINT;
         self.save_prefs();
+        if self.detail_panel_visible {
+            self.ensure_visible_panel_loaded(cx);
+        }
         cx.notify();
     }
 
@@ -173,11 +176,30 @@ impl WtmApp {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let outcome = cx
-                .background_spawn(async move { data::fetch(&repo, None) })
+            let repo_path = repo.path().to_path_buf();
+            let (outcome, refreshed_meta) = cx
+                .background_spawn(async move {
+                    let outcome = data::fetch(&repo, None);
+                    let meta = if outcome.is_ok() {
+                        Some(data::refresh_repo_metadata(&repo))
+                    } else {
+                        None
+                    };
+                    (outcome, meta)
+                })
                 .await;
-            this.update(cx, |this, cx| this.apply_fetch_result(outcome, cx))
-                .ok();
+            this.update(cx, |this, cx| {
+                if let (Some((default_base, remote_urls)), Some(active)) =
+                    (refreshed_meta, this.active.as_mut())
+                {
+                    if active.path() == repo_path {
+                        active.default_base = default_base;
+                        active.remote_urls = remote_urls;
+                    }
+                }
+                this.apply_fetch_result(outcome, cx)
+            })
+            .ok();
         })
         .detach();
     }
@@ -715,19 +737,40 @@ impl WtmApp {
         self.sidebar_visible = !self.sidebar_visible;
         self.prefs.sidebar_visible = self.sidebar_visible;
         self.save_prefs();
+        if self.detail_panel_visible {
+            self.ensure_visible_panel_loaded(cx);
+        }
         cx.notify();
     }
 
-    /// Open a repository chosen from the sidebar.
+    /// Open a repository chosen from the sidebar asynchronously on a
+    /// background thread so clicking a sidebar entry never stalls the UI.
     pub(super) fn select_repo(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if self.active.as_ref().is_some_and(|r| r.path() == path) {
             return;
         }
-        match data::open_repo(&path) {
-            Ok(repo) => self.activate_repo(repo, cx),
-            Err(e) => self.set_error(format!("could not open {}: {e}", path.display()), cx),
-        }
-        cx.notify();
+        self.host = None;
+        self.host_dialog = None;
+        self.generation += 1;
+        let open_gen = self.generation;
+        cx.spawn(async move |this, cx| {
+            let open_path = path.clone();
+            let result = cx
+                .background_spawn(async move { data::open_repo(&open_path) })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.generation != open_gen {
+                    return;
+                }
+                match result {
+                    Ok(repo) => this.activate_repo(repo, cx),
+                    Err(e) => this.set_error(format!("could not open {}: {e}", path.display()), cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub(super) fn on_copy_path(
@@ -899,14 +942,29 @@ impl WtmApp {
     /// for the full explanation), so this is the testable core of "Add
     /// Repository" reached directly, skipping only the picker itself.
     pub(super) fn finish_add_repository(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        match data::open_repo(&path) {
-            Ok(repo) => self.activate_repo(repo, cx),
-            Err(e) => self.set_error(
-                format!("{} is not a git repository: {e}", path.display()),
-                cx,
-            ),
-        }
-        cx.notify();
+        self.generation += 1;
+        let open_gen = self.generation;
+        cx.spawn(async move |this, cx| {
+            let open_path = path.clone();
+            let result = cx
+                .background_spawn(async move { data::open_repo(&open_path) })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.generation != open_gen {
+                    return;
+                }
+                match result {
+                    Ok(repo) => this.activate_repo(repo, cx),
+                    Err(e) => this.set_error(
+                        format!("{} is not a git repository: {e}", path.display()),
+                        cx,
+                    ),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 }
 

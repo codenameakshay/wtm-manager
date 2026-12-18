@@ -220,10 +220,18 @@ impl WtmApp {
     /// case, and what every existing single-target action (detail panel,
     /// ⌘⌫, Open in Editor) already assumes `selected` alone describes.
     pub(super) fn select(&mut self, row_ix: usize, cx: &mut Context<Self>) {
+        self.select_with_debounce(row_ix, false, cx);
+    }
+
+    fn select_with_debounce(&mut self, row_ix: usize, debounce: bool, cx: &mut Context<Self>) {
         if row_ix < self.rows.len() {
             self.selected = Some(row_ix);
             self.multi_selected.clear();
-            self.load_details_for_selection(cx);
+            if debounce {
+                self.load_details_for_selection_debounced(cx);
+            } else {
+                self.load_details_for_selection(cx);
+            }
             cx.notify();
         }
     }
@@ -254,7 +262,7 @@ impl WtmApp {
             Some(pos) => (self.visible_rows[pos], pos),
             None => (first, 0),
         };
-        self.select(next, cx);
+        self.select_with_debounce(next, true, cx);
         self.scroll_selected_into_view(display_ix);
     }
 
@@ -278,7 +286,7 @@ impl WtmApp {
             Some(pos) => (self.visible_rows[pos], pos),
             None => (first, 0),
         };
-        self.select(prev, cx);
+        self.select_with_debounce(prev, true, cx);
         self.scroll_selected_into_view(display_ix);
     }
 

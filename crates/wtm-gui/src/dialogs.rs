@@ -1172,6 +1172,8 @@ mod tests {
                 prune: wtm::config::PruneConfig { protected_branches },
                 ..Config::default()
             },
+            default_base: None,
+            remote_urls: crate::data::RemoteUrlCache::default(),
         }
     }
 
