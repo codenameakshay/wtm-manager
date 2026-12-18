@@ -166,7 +166,7 @@ fn shell_wrapper_cds_for_add_cd_switch_and_dash_c_switch() {
         let script = format!(
             r#"
 eval "$(command wtm init {shell})"
-wtm add feat --cd || exit 21
+wtm add feat --cd >/dev/null || exit 21
 pwd
 wtm switch main || exit 22
 pwd

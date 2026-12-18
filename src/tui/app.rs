@@ -1238,7 +1238,7 @@ mod tests {
         row.path = PathBuf::from("/Users/dev/Worktrees/reg-id-99");
 
         assert!(row_matches(&row, ""));
-        assert!(row_matches(&row, "FCT"));
+        assert!(row_matches(&row, "FTC"));
         assert!(row_matches(&row, "café"));
         assert!(row_matches(&row, "CAFÉ"));
         assert!(row_matches(&row, "über"));
