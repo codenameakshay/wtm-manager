@@ -7,8 +7,11 @@
 
 pub(crate) mod commit_graph;
 pub(crate) mod config;
+pub(crate) mod gitignore;
+pub(crate) mod index;
 pub(crate) mod refs;
 pub(crate) mod registry;
+pub(crate) mod status;
 
 /// Raw 20-byte SHA-1 object identifier.
 pub(crate) type Oid20 = [u8; 20];

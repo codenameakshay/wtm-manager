@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Upstream tracking configuration for a single local branch.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -25,6 +25,34 @@ pub(crate) enum UpstreamConfig {
     Unmapped,
 }
 
+/// Status-relevant Git configuration resolved across system/global/repo layers.
+#[derive(Debug, Clone)]
+pub(crate) struct StatusConfig {
+    pub(crate) filemode: bool,
+    pub(crate) symlinks: bool,
+    pub(crate) ignorecase: bool,
+    pub(crate) precomposeunicode: bool,
+    pub(crate) sparse_checkout: bool,
+    pub(crate) has_text_conv: bool,
+    pub(crate) has_filters: bool,
+    pub(crate) excludes_file: Option<PathBuf>,
+}
+
+impl Default for StatusConfig {
+    fn default() -> Self {
+        Self {
+            filemode: true,
+            symlinks: true,
+            ignorecase: false,
+            precomposeunicode: cfg!(target_os = "macos"),
+            sparse_checkout: false,
+            has_text_conv: false,
+            has_filters: false,
+            excludes_file: None,
+        }
+    }
+}
+
 /// Subset of `<git_dir>/config` needed for fast worktree listing and status.
 #[derive(Debug, Default)]
 pub(crate) struct RepoConfig {
@@ -34,6 +62,84 @@ pub(crate) struct RepoConfig {
     pub(crate) is_sha256: bool,
     pub(crate) branches: HashMap<String, BranchTracking>,
     pub(crate) remote_fetches: HashMap<String, Vec<String>>,
+    raw_status: RawStatusSettings,
+}
+
+#[derive(Debug, Default, Clone)]
+struct RawStatusSettings {
+    filemode: Option<bool>,
+    symlinks: Option<bool>,
+    ignorecase: Option<bool>,
+    precomposeunicode: Option<bool>,
+    sparse_checkout: Option<bool>,
+    autocrlf: Option<String>,
+    eol: Option<String>,
+    has_filters: bool,
+    excludes_file: Option<String>,
+}
+
+impl RawStatusSettings {
+    fn overlay(&mut self, higher: &Self) {
+        if let Some(v) = higher.filemode {
+            self.filemode = Some(v);
+        }
+        if let Some(v) = higher.symlinks {
+            self.symlinks = Some(v);
+        }
+        if let Some(v) = higher.ignorecase {
+            self.ignorecase = Some(v);
+        }
+        if let Some(v) = higher.precomposeunicode {
+            self.precomposeunicode = Some(v);
+        }
+        if let Some(v) = higher.sparse_checkout {
+            self.sparse_checkout = Some(v);
+        }
+        if let Some(v) = &higher.autocrlf {
+            self.autocrlf = Some(v.clone());
+        }
+        if let Some(v) = &higher.eol {
+            self.eol = Some(v.clone());
+        }
+        if higher.has_filters {
+            self.has_filters = true;
+        }
+        if let Some(v) = &higher.excludes_file {
+            self.excludes_file = Some(v.clone());
+        }
+    }
+
+    fn into_status_config(self) -> StatusConfig {
+        let mut cfg = StatusConfig::default();
+        if let Some(v) = self.filemode {
+            cfg.filemode = v;
+        }
+        if let Some(v) = self.symlinks {
+            cfg.symlinks = v;
+        }
+        if let Some(v) = self.ignorecase {
+            cfg.ignorecase = v;
+        }
+        if let Some(v) = self.precomposeunicode {
+            cfg.precomposeunicode = v;
+        }
+        if let Some(v) = self.sparse_checkout {
+            cfg.sparse_checkout = v;
+        }
+        if let Some(v) = self.autocrlf {
+            if !is_git_false(&v) {
+                cfg.has_text_conv = true;
+            }
+        }
+        if let Some(v) = self.eol {
+            if !v.is_empty() {
+                cfg.has_text_conv = true;
+            }
+        }
+        cfg.has_filters = self.has_filters;
+        cfg.excludes_file = self.excludes_file.and_then(|s| expand_git_path(&s));
+        cfg
+    }
 }
 
 impl RepoConfig {
@@ -160,6 +266,24 @@ impl RepoConfig {
                     }
                 }
             }
+            "core" if subsection.is_none() => match key {
+                "filemode" => self.raw_status.filemode = Some(is_git_true(&value)),
+                "symlinks" => self.raw_status.symlinks = Some(is_git_true(&value)),
+                "ignorecase" => self.raw_status.ignorecase = Some(is_git_true(&value)),
+                "precomposeunicode" => {
+                    self.raw_status.precomposeunicode = Some(is_git_true(&value));
+                }
+                "sparsecheckout" => self.raw_status.sparse_checkout = Some(is_git_true(&value)),
+                "autocrlf" => self.raw_status.autocrlf = Some(value),
+                "eol" => self.raw_status.eol = Some(value),
+                "excludesfile" => self.raw_status.excludes_file = Some(value),
+                _ => {}
+            },
+            "filter" if subsection.is_some() => {
+                if matches!(key, "clean" | "smudge" | "process") && !value.is_empty() {
+                    self.raw_status.has_filters = true;
+                }
+            }
             "remote" => {
                 if let Some(remote) = subsection {
                     if key == "fetch" {
@@ -175,6 +299,126 @@ impl RepoConfig {
             _ => {}
         }
     }
+    /// Resolve effective [`StatusConfig`] across system, global, and repo
+    /// config layers. Falls back to `git2::Config` only when `[include]` /
+    /// `[includeIf]` directives are present so conditional includes work even
+    /// on the fast dirty-status path.
+    pub(crate) fn resolve_status_config(&self, git_dir: &Path) -> StatusConfig {
+        let mut combined = RawStatusSettings::default();
+        let mut any_includes = self.has_includes;
+
+        for path in global_config_paths() {
+            if let Ok(content) = fs::read_to_string(&path) {
+                let parsed = Self::parse(&content);
+                if parsed.has_includes {
+                    any_includes = true;
+                }
+                combined.overlay(&parsed.raw_status);
+            }
+        }
+
+        if any_includes {
+            if let Some(cfg) = status_config_via_git2(git_dir) {
+                return cfg;
+            }
+        }
+
+        combined.overlay(&self.raw_status);
+        combined.into_status_config()
+    }
+}
+
+fn global_config_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if std::env::var_os("GIT_CONFIG_NOSYSTEM").is_none() {
+        let sys = std::env::var_os("GIT_CONFIG_SYSTEM")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/etc/gitconfig"));
+        paths.push(sys);
+    }
+    if let Some(global) = std::env::var_os("GIT_CONFIG_GLOBAL") {
+        if !global.is_empty() {
+            paths.push(PathBuf::from(global));
+        }
+        return paths;
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        paths.push(PathBuf::from(xdg).join("git").join("config"));
+    } else if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        paths.push(
+            PathBuf::from(&home)
+                .join(".config")
+                .join("git")
+                .join("config"),
+        );
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        paths.push(PathBuf::from(home).join(".gitconfig"));
+    }
+    paths
+}
+
+fn status_config_via_git2(git_dir: &Path) -> Option<StatusConfig> {
+    let repo = git2::Repository::open_bare(git_dir).ok()?;
+    let cfg = repo.config().ok()?.snapshot().ok()?;
+    let mut out = StatusConfig::default();
+    if let Ok(v) = cfg.get_bool("core.filemode") {
+        out.filemode = v;
+    }
+    if let Ok(v) = cfg.get_bool("core.symlinks") {
+        out.symlinks = v;
+    }
+    if let Ok(v) = cfg.get_bool("core.ignorecase") {
+        out.ignorecase = v;
+    }
+    if let Ok(v) = cfg.get_bool("core.precomposeunicode") {
+        out.precomposeunicode = v;
+    }
+    if let Ok(v) = cfg.get_bool("core.sparsecheckout") {
+        out.sparse_checkout = v;
+    }
+    if let Ok(v) = cfg.get_string("core.autocrlf") {
+        if !is_git_false(&v) {
+            out.has_text_conv = true;
+        }
+    }
+    if let Ok(v) = cfg.get_string("core.eol") {
+        if !v.is_empty() {
+            out.has_text_conv = true;
+        }
+    }
+    if let Ok(v) = cfg.get_path("core.excludesfile") {
+        if !v.as_os_str().is_empty() {
+            out.excludes_file = Some(v);
+        }
+    }
+    if let Ok(mut entries) = cfg.entries(Some("filter.*")) {
+        while let Some(Ok(entry)) = entries.next() {
+            if let Ok(name) = entry.name() {
+                if (name.ends_with(".clean")
+                    || name.ends_with(".smudge")
+                    || name.ends_with(".process"))
+                    && entry.value().is_ok_and(|v| !v.is_empty())
+                {
+                    out.has_filters = true;
+                    break;
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+pub(crate) fn expand_git_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        let home = std::env::var_os("HOME")?;
+        return Some(PathBuf::from(home).join(rest));
+    }
+    Some(PathBuf::from(trimmed))
 }
 
 fn is_git_true(v: &str) -> bool {
@@ -182,6 +426,14 @@ fn is_git_true(v: &str) -> bool {
         || v.eq_ignore_ascii_case("yes")
         || v.eq_ignore_ascii_case("on")
         || v == "1"
+}
+
+fn is_git_false(v: &str) -> bool {
+    v.is_empty()
+        || v.eq_ignore_ascii_case("false")
+        || v.eq_ignore_ascii_case("no")
+        || v.eq_ignore_ascii_case("off")
+        || v == "0"
 }
 
 /// Map a remote `merge_ref` (e.g. `refs/heads/main`) through a Git fetch
