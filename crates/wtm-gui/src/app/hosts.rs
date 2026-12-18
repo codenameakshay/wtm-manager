@@ -17,18 +17,56 @@ use super::dialog_forms::{destructive_count_line, labeled_field, uncommitted_cha
 use super::*;
 use crate::detail_panel::{truncate_path_tail, truncate_tail};
 
+/// One flattened, fixed-height row (`theme::LIST_ROW_PITCH`) in the
+/// virtualized Remote Host pane's `uniform_list`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HostDisplayRow {
+    RepoHeader {
+        repo_ix: usize,
+    },
+    Worktree {
+        repo_ix: usize,
+        wt_ix: usize,
+        row_ix: usize,
+    },
+}
+
+/// Pre-flatten `repos` into one contiguous `Vec<HostDisplayRow>` so scrolling
+/// or toggling selection never rebuilds an unvirtualized DOM tree over all
+/// remote repositories and worktrees.
+fn flatten_host_repos(repos: &[RemoteRepo]) -> Vec<HostDisplayRow> {
+    let total: usize = repos.iter().map(|r| 1 + r.worktrees.len()).sum();
+    let mut out = Vec::with_capacity(total);
+    let mut row_ix = 0usize;
+    for (repo_ix, repo) in repos.iter().enumerate() {
+        out.push(HostDisplayRow::RepoHeader { repo_ix });
+        for wt_ix in 0..repo.worktrees.len() {
+            out.push(HostDisplayRow::Worktree {
+                repo_ix,
+                wt_ix,
+                row_ix,
+            });
+            row_ix += 1;
+        }
+    }
+    out
+}
+
 /// A host shown in place of the worktree list.
 pub(super) struct HostView {
     pub(super) host: Host,
     /// `None` until the first scan lands.
     pub(super) repos: Option<Vec<RemoteRepo>>,
+    /// Cached flattened display rows for `repos`, rebuilt only when `repos`
+    /// changes in `apply_scan`.
+    pub(super) display_rows: Vec<HostDisplayRow>,
     /// The latest listing came from the sized pass.
     pub(super) sized: bool,
     pub(super) scanning: bool,
     pub(super) error: Option<String>,
     /// Selected worktrees by path, so a rescan's new order keeps them.
     pub(super) selected: BTreeSet<PathBuf>,
-    scroll: ScrollHandle,
+    scroll: UniformListScrollHandle,
 }
 
 impl HostView {
@@ -36,11 +74,12 @@ impl HostView {
         Self {
             host,
             repos: None,
+            display_rows: Vec::new(),
             sized: false,
             scanning: false,
             error: None,
             selected: BTreeSet::new(),
-            scroll: ScrollHandle::new(),
+            scroll: UniformListScrollHandle::new(),
         }
     }
 }
@@ -299,6 +338,7 @@ impl WtmApp {
                 .flat_map(|r| &r.worktrees)
                 .any(|w| &w.info.path == path)
         });
+        view.display_rows = flatten_host_repos(&repos);
         view.repos = Some(repos);
         view.sized = sized;
         view.scanning = !sized;
@@ -674,7 +714,7 @@ impl WtmApp {
     // Rendering: host pane
     // -------------------------------------------------------------
 
-    pub(super) fn render_host_pane(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_host_pane(&self, _window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(view) = &self.host else {
             return div().into_any_element();
         };
@@ -771,7 +811,7 @@ impl WtmApp {
                 )
                 .into_any_element()
             }
-            Some(repos) => self.render_host_repos(view, repos, window, &theme, cx),
+            Some(_) => self.render_host_repos(view, &theme, cx),
         };
 
         div()
@@ -832,68 +872,14 @@ impl WtmApp {
     fn render_host_repos(
         &self,
         view: &HostView,
-        repos: &[RemoteRepo],
-        window: &Window,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let card_width = self.worktree_row_card_width(window);
-        let mut children: Vec<AnyElement> = Vec::new();
-        let mut row_ix = 0;
-        for (repo_ix, repo) in repos.iter().enumerate() {
-            children.push(Self::render_host_repo_header(
-                repo_ix, repo, card_width, theme, cx,
-            ));
-            for worktree in &repo.worktrees {
-                let selected = view.selected.contains(&worktree.info.path);
-                let gutter = div()
-                    .flex_none()
-                    .w(px(ROW_CHECKBOX_SIZE))
-                    .h(px(ROW_CHECKBOX_SIZE))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(selected, |this| {
-                        this.child(ui::icon(icons::CHECK, 10.0, theme.accent))
-                    });
-                let row = worktree_list::render_row(
-                    &worktree.info,
-                    row_ix,
-                    selected,
-                    false,
-                    worktree.size_bytes.map(remote::format_size),
-                    card_width,
-                    theme,
-                    cx,
-                )
-                .flex_1()
-                .min_w_0();
-                let row = if worktree.info.is_main {
-                    row
-                } else {
-                    let path = worktree.info.path.clone();
-                    row.on_click(cx.listener(move |this, _, _window, cx| {
-                        this.toggle_host_selection(path.clone(), cx);
-                    }))
-                };
-                children.push(
-                    div()
-                        .px(px(theme::SPACE_8))
-                        .pb(px(theme::LIST_ROW_PITCH - theme::LIST_ROW_HEIGHT))
-                        .flex()
-                        .items_center()
-                        .gap(px(theme::SPACE_6))
-                        .child(gutter)
-                        .child(row)
-                        .into_any_element(),
-                );
-                row_ix += 1;
-            }
-        }
-
+        let row_count = view.display_rows.len();
+        let list_handle = view.scroll.0.borrow().base_handle.clone();
         let edges = ui::scroll_edges(
-            f32::from(view.scroll.offset().y),
-            f32::from(view.scroll.max_offset().height),
+            f32::from(list_handle.offset().y),
+            f32::from(list_handle.max_offset().height),
         );
         div()
             .relative()
@@ -902,17 +888,48 @@ impl WtmApp {
             .flex()
             .flex_col()
             .child(
-                div()
-                    .id("host-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .overflow_y_scroll()
-                    .track_scroll(&view.scroll)
-                    .px(px(theme::SPACE_8))
-                    .pb(px(theme::SPACE_8))
-                    .children(children),
+                uniform_list(
+                    "host-scroll",
+                    row_count,
+                    cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
+                        let Some(view) = this.host.as_ref() else {
+                            return Vec::new();
+                        };
+                        let Some(repos) = view.repos.as_deref() else {
+                            return Vec::new();
+                        };
+                        let theme = this.chrome_theme(cx);
+                        let card_width = this.worktree_row_card_width(window);
+                        range
+                            .filter_map(|display_ix| match *view.display_rows.get(display_ix)? {
+                                HostDisplayRow::RepoHeader { repo_ix } => {
+                                    Some(Self::render_host_repo_header(
+                                        repo_ix,
+                                        &repos[repo_ix],
+                                        card_width,
+                                        &theme,
+                                        cx,
+                                    ))
+                                }
+                                HostDisplayRow::Worktree {
+                                    repo_ix,
+                                    wt_ix,
+                                    row_ix,
+                                } => {
+                                    let worktree = &repos[repo_ix].worktrees[wt_ix];
+                                    let selected = view.selected.contains(&worktree.info.path);
+                                    Some(Self::render_host_worktree_row(
+                                        worktree, row_ix, selected, card_width, &theme, cx,
+                                    ))
+                                }
+                            })
+                            .collect()
+                    }),
+                )
+                .track_scroll(view.scroll.clone())
+                .flex_1()
+                .px(px(theme::SPACE_8))
+                .pb(px(theme::SPACE_8)),
             )
             .when(edges.leading, |this| {
                 this.child(ui::scroll_fade_top(theme.bg, theme::SPACE_24))
@@ -920,12 +937,64 @@ impl WtmApp {
             .when(edges.trailing, |this| {
                 this.child(ui::scroll_fade_bottom(theme.bg, theme::SPACE_24))
             })
-            .child(ui::scrollbar("host-scrollbar", &view.scroll))
+            .child(ui::scrollbar("host-scrollbar", &list_handle))
+            .into_any_element()
+    }
+
+    fn render_host_worktree_row(
+        worktree: &wtm::remote::RemoteWorktree,
+        row_ix: usize,
+        selected: bool,
+        card_width: f32,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let gutter = div()
+            .flex_none()
+            .w(px(ROW_CHECKBOX_SIZE))
+            .h(px(ROW_CHECKBOX_SIZE))
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(selected, |this| {
+                this.child(ui::icon(icons::CHECK, 10.0, theme.accent))
+            });
+        let row = worktree_list::render_row(
+            &worktree.info,
+            row_ix,
+            selected,
+            false,
+            worktree.size_bytes.map(remote::format_size),
+            card_width,
+            theme,
+            cx,
+        )
+        .flex_1()
+        .min_w_0();
+        let row = if worktree.info.is_main {
+            row
+        } else {
+            let path = worktree.info.path.clone();
+            row.on_click(cx.listener(move |this, _, _window, cx| {
+                this.toggle_host_selection(path.clone(), cx);
+            }))
+        };
+        div()
+            .h(px(theme::LIST_ROW_PITCH))
+            .px(px(theme::SPACE_8))
+            .pb(px(theme::LIST_ROW_PITCH - theme::LIST_ROW_HEIGHT))
+            .flex()
+            .items_center()
+            .gap(px(theme::SPACE_6))
+            .child(gutter)
+            .child(row)
             .into_any_element()
     }
 
     /// A repository's heading, aligned with the worktree cards under it:
-    /// the same checkbox gutter, then the card's own inner padding.
+    /// the same checkbox gutter, then the card's own inner padding. Sized to
+    /// `theme::LIST_ROW_PITCH` so repo headers and worktree cards share one
+    /// exact height in `uniform_list` without clipping.
     fn render_host_repo_header(
         repo_ix: usize,
         repo: &RemoteRepo,
@@ -951,9 +1020,10 @@ impl WtmApp {
         let repo_path = repo.path.clone();
 
         div()
+            .h(px(theme::LIST_ROW_PITCH))
             .px(px(theme::SPACE_8))
-            .pt(px(theme::SPACE_12))
-            .pb(px(theme::SPACE_4))
+            .pt(px(22.0))
+            .pb(px(theme::SPACE_8))
             .flex()
             .items_center()
             .gap(px(theme::SPACE_6))
@@ -1308,5 +1378,60 @@ mod tests {
 
         let sizes: Vec<Option<u64>> = repos[0].worktrees.iter().map(|w| w.size_bytes).collect();
         assert_eq!(sizes, [Some(7), Some(9), None]);
+    }
+
+    #[test]
+    fn flatten_host_repos_interleaves_headers_and_worktrees_with_continuous_row_ix() {
+        let repos = vec![
+            repo(
+                "/a",
+                vec![
+                    worktree("/a", true, Some(10)),
+                    worktree("/a-1", false, None),
+                ],
+            ),
+            repo(
+                "/b",
+                vec![
+                    worktree("/b", true, Some(20)),
+                    worktree("/b-1", false, Some(5)),
+                    worktree("/b-2", false, None),
+                ],
+            ),
+        ];
+
+        let flat = flatten_host_repos(&repos);
+        assert_eq!(
+            flat,
+            vec![
+                HostDisplayRow::RepoHeader { repo_ix: 0 },
+                HostDisplayRow::Worktree {
+                    repo_ix: 0,
+                    wt_ix: 0,
+                    row_ix: 0,
+                },
+                HostDisplayRow::Worktree {
+                    repo_ix: 0,
+                    wt_ix: 1,
+                    row_ix: 1,
+                },
+                HostDisplayRow::RepoHeader { repo_ix: 1 },
+                HostDisplayRow::Worktree {
+                    repo_ix: 1,
+                    wt_ix: 0,
+                    row_ix: 2,
+                },
+                HostDisplayRow::Worktree {
+                    repo_ix: 1,
+                    wt_ix: 1,
+                    row_ix: 3,
+                },
+                HostDisplayRow::Worktree {
+                    repo_ix: 1,
+                    wt_ix: 2,
+                    row_ix: 4,
+                },
+            ]
+        );
     }
 }

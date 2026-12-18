@@ -22,8 +22,8 @@ use std::path::PathBuf;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, App, Context, Div, Entity, Focusable, Hsla, ScrollHandle, SharedString, Stateful,
-    Subscription,
+    div, px, App, Context, Div, Entity, Focusable, Hsla, ScrollStrategy, SharedString, Stateful,
+    Subscription, UniformListScrollHandle,
 };
 
 use wtm::commands::prune::PruneCandidate;
@@ -134,6 +134,9 @@ pub enum CreatePhase {
     Progress(ProgressState),
 }
 
+/// Fixed height of every line in the create-progress virtualized setup log.
+pub const LOG_ROW_HEIGHT: f32 = 16.0;
+
 /// Progress view state: the streamed setup log, plus the outcome once the
 /// background create finishes (`None` while still running).
 pub struct ProgressState {
@@ -141,7 +144,7 @@ pub struct ProgressState {
     /// Filled in once creation succeeds; `None` beforehand and on failure.
     pub destination: Option<PathBuf>,
     pub log: Vec<LogEntry>,
-    pub scroll: ScrollHandle,
+    pub scroll: UniformListScrollHandle,
     pub outcome: Option<Result<PathBuf, String>>,
 }
 
@@ -151,7 +154,7 @@ impl ProgressState {
             branch,
             destination: None,
             log: Vec::new(),
-            scroll: ScrollHandle::new(),
+            scroll: UniformListScrollHandle::new(),
             outcome: None,
         }
     }
@@ -182,7 +185,8 @@ impl ProgressState {
 
     fn push(&mut self, kind: LogKind, text: String) {
         self.log.push(LogEntry { kind, text });
-        self.scroll.scroll_to_item(self.log.len().saturating_sub(1));
+        self.scroll
+            .scroll_to_item(self.log.len().saturating_sub(1), ScrollStrategy::Bottom);
     }
 }
 
@@ -519,11 +523,15 @@ pub fn render_log_entry(entry: &LogEntry, theme: &Theme) -> impl IntoElement {
         LogKind::Error => theme.danger,
     };
     div()
+        .h(px(LOG_ROW_HEIGHT))
+        .w_full()
+        .overflow_hidden()
+        .whitespace_nowrap()
         .font(ui::mono_font())
         .text_size(px(TEXT_XS))
-        .line_height(px(16.0))
+        .line_height(px(LOG_ROW_HEIGHT))
         .text_color(color)
-        .child(entry.text.clone())
+        .child(ui::non_empty_or_space(&entry.text).to_string())
 }
 
 /// A labeled toggle row: a checkbox glyph plus its label, dimmed and

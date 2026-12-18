@@ -303,6 +303,10 @@ pub struct WtmApp {
     /// Every changed file's diff for the selected worktree — the Changes
     /// tab. Loaded the same way `details` is; see `details_generation`.
     changes: ChangesState,
+    /// Pre-flattened virtualized display rows for `changes`.
+    changes_rows: Vec<diff_view::DiffDisplayRow>,
+    /// File paths currently collapsed in the Changes tab.
+    collapsed_diffs: HashSet<String>,
     /// The worktree path `changes` belongs to (or is loading for) — mirrors
     /// `details_path`.
     changes_path: Option<PathBuf>,
@@ -365,14 +369,12 @@ pub struct WtmApp {
     /// wraps a plain `ScrollHandle` — see `UniformListScrollState::base_handle`
     /// in the vendored `gpui-0.2.2` source).
     list_scroll: UniformListScrollHandle,
-    /// The Changes tab's own scroll position — same reasoning as
-    /// `list_scroll`, for `render_changes_tab`'s `"changes-scroll"` region
-    /// (the literal panel the user reported has no scrollbar).
-    changes_scroll: ScrollHandle,
-    /// The Files tab's tree column's own scroll position.
-    files_tree_scroll: ScrollHandle,
-    /// The Files tab's diff column's own scroll position.
-    files_diff_scroll: ScrollHandle,
+    /// The Changes tab's own virtualized scroll position.
+    changes_scroll: UniformListScrollHandle,
+    /// The Files tab's tree column's own virtualized scroll position.
+    files_tree_scroll: UniformListScrollHandle,
+    /// The Files tab's diff column's own virtualized scroll position.
+    files_diff_scroll: UniformListScrollHandle,
     /// The settings sheet's own scroll position, threaded into
     /// `settings::render` (`settings.rs` owns no persistent state of its
     /// own — see that module's doc — so this lives here like every other
@@ -532,6 +534,8 @@ impl WtmApp {
             selected_file_diff: SelectedFileDiff::Unselected,
             selected_file_diff_key: None,
             changes: ChangesState::Loading,
+            changes_rows: Vec::new(),
+            collapsed_diffs: HashSet::new(),
             changes_path: None,
             context_menu: ContextMenu::new(),
             context_menu_target: None,
@@ -549,9 +553,9 @@ impl WtmApp {
             run_command: None,
             create_load_id: 0,
             list_scroll: UniformListScrollHandle::new(),
-            changes_scroll: ScrollHandle::new(),
-            files_tree_scroll: ScrollHandle::new(),
-            files_diff_scroll: ScrollHandle::new(),
+            changes_scroll: UniformListScrollHandle::new(),
+            files_tree_scroll: UniformListScrollHandle::new(),
+            files_diff_scroll: UniformListScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
             hosts: remote::load_hosts(),
             host: None,

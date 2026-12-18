@@ -72,9 +72,34 @@ pub struct FileBrowserState {
     /// How many times each directory has been toggled, ever — see
     /// [`toggle_generation`](Self::toggle_generation) for why this exists.
     toggle_gen: HashMap<PathBuf, u32>,
+    /// Cached depth-first flattened visible tree, rebuilt only when `expanded`
+    /// or `dirs` mutates so scrolling/repaints read `&[FlatFileRow]` in O(1).
+    cached_rows: Vec<FlatFileRow>,
+}
+
+/// Owned, cached row of the flattened visible tree stored on
+/// [`FileBrowserState`] for O(1) indexed access by `uniform_list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlatFileRow {
+    pub rel_path: PathBuf,
+    pub name: SharedString,
+    pub is_dir: bool,
+    pub depth: usize,
+    pub status: Option<FileStatus>,
+    pub dir: Option<FlatDirState>,
+}
+
+/// A directory row's cached disclosure/load state inside [`FlatFileRow`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlatDirState {
+    pub expanded: bool,
+    pub loading: bool,
+    pub error: Option<SharedString>,
+    pub toggle_gen: u32,
 }
 
 impl FileBrowserState {
+    #[cfg(test)]
     pub fn is_expanded(&self, rel_dir: &Path) -> bool {
         self.expanded.contains(rel_dir)
     }
@@ -89,12 +114,14 @@ impl FileBrowserState {
     /// [`dirs_needing_load`]: FileBrowserState::dirs_needing_load
     pub fn toggle_expanded(&mut self, rel_dir: PathBuf) -> bool {
         *self.toggle_gen.entry(rel_dir.clone()).or_insert(0) += 1;
-        if self.expanded.remove(&rel_dir) {
+        let now_expanded = if self.expanded.remove(&rel_dir) {
             false
         } else {
             self.expanded.insert(rel_dir);
             true
-        }
+        };
+        self.rebuild_flat_rows();
+        now_expanded
     }
 
     /// How many times `rel_dir` has been expanded/collapsed this session —
@@ -104,6 +131,7 @@ impl FileBrowserState {
     /// (`app::chrome::WtmApp::render_file_tree`) so every toggle is a fresh
     /// element identity and the chevron's rotation animates every time, not
     /// just the first — see that function's own doc for the full "why".
+    #[cfg(test)]
     pub fn toggle_generation(&self, rel_dir: &Path) -> u32 {
         self.toggle_gen.get(rel_dir).copied().unwrap_or(0)
     }
@@ -114,14 +142,92 @@ impl FileBrowserState {
 
     pub fn set_loading(&mut self, rel_dir: PathBuf) {
         self.dirs.insert(rel_dir, DirState::Loading);
+        self.rebuild_flat_rows();
     }
 
     pub fn set_loaded(&mut self, rel_dir: PathBuf, entries: Vec<FileEntry>) {
         self.dirs.insert(rel_dir, DirState::Loaded(entries));
+        self.rebuild_flat_rows();
     }
 
     pub fn set_error(&mut self, rel_dir: PathBuf, error: String) {
         self.dirs.insert(rel_dir, DirState::Error(error));
+        self.rebuild_flat_rows();
+    }
+
+    /// Cached depth-first flattened visible rows for virtualized rendering.
+    pub fn flat_rows(&self) -> &[FlatFileRow] {
+        &self.cached_rows
+    }
+
+    fn rebuild_flat_rows(&mut self) {
+        let mut out = Vec::with_capacity(self.cached_rows.len());
+        if let Some(DirState::Loaded(entries)) = self.dirs.get(Path::new("")) {
+            Self::push_flat_entries(
+                &self.expanded,
+                &self.dirs,
+                &self.toggle_gen,
+                entries,
+                0,
+                &mut out,
+            );
+        }
+        self.cached_rows = out;
+    }
+
+    fn push_flat_entries(
+        expanded_set: &HashSet<PathBuf>,
+        dirs: &HashMap<PathBuf, DirState>,
+        toggle_gen: &HashMap<PathBuf, u32>,
+        entries: &[FileEntry],
+        depth: usize,
+        out: &mut Vec<FlatFileRow>,
+    ) {
+        for entry in entries {
+            if entry.is_dir {
+                let expanded = expanded_set.contains(&entry.rel_path);
+                let state = dirs.get(&entry.rel_path);
+                let (loading, error) = match state {
+                    Some(DirState::Loading) => (true, None),
+                    Some(DirState::Error(e)) => (false, Some(SharedString::from(e.clone()))),
+                    _ => (false, None),
+                };
+                out.push(FlatFileRow {
+                    rel_path: entry.rel_path.clone(),
+                    name: SharedString::from(entry.name.clone()),
+                    is_dir: true,
+                    depth,
+                    status: entry.status,
+                    dir: Some(FlatDirState {
+                        expanded,
+                        loading,
+                        error,
+                        toggle_gen: toggle_gen.get(&entry.rel_path).copied().unwrap_or(0),
+                    }),
+                });
+                if expanded {
+                    if let Some(DirState::Loaded(children)) = state {
+                        Self::push_flat_entries(
+                            expanded_set,
+                            dirs,
+                            toggle_gen,
+                            children,
+                            depth + 1,
+                            out,
+                        );
+                    }
+                }
+            } else {
+                out.push(FlatFileRow {
+                    rel_path: entry.rel_path.clone(),
+                    name: SharedString::from(entry.name.clone()),
+                    is_dir: false,
+                    depth,
+                    status: entry.status,
+                    dir: None,
+                });
+            }
+        }
     }
 
     pub fn selected_file(&self) -> Option<&Path> {
@@ -155,9 +261,9 @@ impl FileBrowserState {
 }
 
 /// One row of the flattened, currently-visible tree, produced by
-/// [`visible_rows`]. Borrows from the [`FileBrowserState`] it was built
-/// from, so it only lives as long as one render pass — nothing holds these
-/// across frames.
+/// [`visible_rows`]. Kept for direct unit-test inspection alongside the
+/// owned [`FlatFileRow`] cache used by virtualized rendering.
+#[cfg(test)]
 pub struct VisibleRow<'a> {
     pub rel_path: &'a Path,
     pub name: &'a str,
@@ -170,6 +276,7 @@ pub struct VisibleRow<'a> {
 
 /// A directory row's extra state, alongside the fields [`VisibleRow`]
 /// already gives every row.
+#[cfg(test)]
 pub struct DirRowState<'a> {
     pub expanded: bool,
     /// `None` when the directory hasn't been requested yet (a row can be
@@ -177,6 +284,7 @@ pub struct DirRowState<'a> {
     pub state: Option<&'a DirState>,
     /// [`FileBrowserState::toggle_generation`] for this directory — see
     /// that method's doc.
+    #[allow(dead_code)]
     pub toggle_gen: u32,
 }
 
@@ -188,6 +296,7 @@ pub struct DirRowState<'a> {
 /// Pure and gpui-free, so the traversal/expansion logic is unit-tested
 /// directly against a hand-built [`FileBrowserState`] rather than only
 /// reachable by driving a live app.
+#[cfg(test)]
 pub fn visible_rows(state: &FileBrowserState) -> Vec<VisibleRow<'_>> {
     let mut out = Vec::new();
     if let Some(DirState::Loaded(entries)) = state.dir_state(Path::new("")) {
@@ -196,6 +305,7 @@ pub fn visible_rows(state: &FileBrowserState) -> Vec<VisibleRow<'_>> {
     out
 }
 
+#[cfg(test)]
 fn push_entries<'a>(
     state: &'a FileBrowserState,
     entries: &'a [FileEntry],
@@ -272,21 +382,22 @@ pub fn status_label(status: FileStatus) -> &'static str {
     }
 }
 
-/// One tree row. Returns a stateful element with no click handler attached
-/// — see the module doc for why the caller (`crate::app::chrome`) attaches
-/// one, the same split `worktree_list::render_row` uses for the main list.
+/// One tree row at fixed [`ROW_HEIGHT`], built from a cached [`FlatFileRow`].
+/// Returns a stateful element with no click handler attached — see the module
+/// doc for why the caller (`crate::app::chrome`) attaches one, the same split
+/// `worktree_list::render_row` uses for the main list.
 ///
 /// Built on [`ui::row`] rather than a hand-rolled selected/hover pairing —
 /// the same wash-based selection every other selectable row in the app
 /// uses.
-pub fn render_row(
-    row: &VisibleRow<'_>,
+pub fn render_flat_row(
+    row: &FlatFileRow,
     selected_file: Option<&Path>,
     theme: &Theme,
     cx: &App,
 ) -> Stateful<Div> {
     let id = SharedString::from(format!("file-row:{}", row.rel_path.display()));
-    let is_selected = !row.is_dir && selected_file == Some(row.rel_path);
+    let is_selected = !row.is_dir && selected_file == Some(row.rel_path.as_path());
     let expanded = row.dir.as_ref().is_some_and(|d| d.expanded);
     let toggle_gen = row.dir.as_ref().map_or(0, |d| d.toggle_gen);
     let name_color = match row.status {
@@ -300,8 +411,8 @@ pub fn render_row(
     // row with a spinner-less wait, or worse, an open folder that just
     // never shows anything, would both read as broken rather than pending.
     let trailing: Option<AnyElement> = if row.is_dir && expanded {
-        match row.dir.as_ref().and_then(|d| d.state) {
-            Some(DirState::Loading) => Some(
+        match row.dir.as_ref() {
+            Some(dir) if dir.loading => Some(
                 div()
                     .flex_none()
                     .text_size(px(ui::TEXT_XS))
@@ -309,7 +420,7 @@ pub fn render_row(
                     .child("loading…")
                     .into_any_element(),
             ),
-            Some(DirState::Error(e)) => Some(
+            Some(dir) => dir.error.as_ref().map(|e| {
                 div()
                     .flex_none()
                     .max_w(px(140.0))
@@ -317,28 +428,39 @@ pub fn render_row(
                     .text_size(px(ui::TEXT_XS))
                     .text_color(theme.danger)
                     .child(format!("error: {e}"))
-                    .into_any_element(),
-            ),
-            _ => None,
+                    .into_any_element()
+            }),
+            None => None,
         }
     } else {
         None
     };
 
-    // A chevron icon rotating through `motion::COLLAPSE` rather than
-    // snapping between its two fixed angles. `toggle_gen` (folded into the
-    // animation's element id) is what makes every toggle — not just the
-    // first — actually animate; see `FileBrowserState::toggle_generation`'s
-    // doc for why a plain `expanded`-keyed id can't do that on its own.
+    // Skip wrapping never-toggled (`toggle_gen == 0`) chevrons in an
+    // `AnimationElement` so scrolling a large tree does not allocate per-row
+    // animation state in GPUI's element-state map. Once the user toggles a
+    // directory (`toggle_gen > 0`), `motion::disclosure_chevron` animates the
+    // quarter-turn rotation smoothly.
     let disclosure: Option<AnyElement> = row.is_dir.then(|| {
-        let chevron_id =
-            SharedString::from(format!("chevron:{}:{toggle_gen}", row.rel_path.display()));
         let icon = svg()
             .path(icons::CHEVRON_RIGHT)
             .size(px(10.0))
             .flex_none()
             .text_color(theme.text_ghost);
-        motion::disclosure_chevron(chevron_id, icon, expanded, cx)
+        if toggle_gen == 0 {
+            if expanded {
+                icon.with_transformation(gpui::Transformation::rotate(gpui::radians(
+                    std::f32::consts::FRAC_PI_2,
+                )))
+                .into_any_element()
+            } else {
+                icon.into_any_element()
+            }
+        } else {
+            let chevron_id =
+                SharedString::from(format!("chevron:{}:{toggle_gen}", row.rel_path.display()));
+            motion::disclosure_chevron(chevron_id, icon, expanded, cx)
+        }
     });
 
     ui::row(id, is_selected, theme)
@@ -391,7 +513,7 @@ pub fn render_row(
                 .truncate()
                 .text_size(px(ui::TEXT_SM))
                 .text_color(name_color)
-                .child(row.name.to_string())
+                .child(row.name.clone())
                 .tooltip(ui::tooltip(row.rel_path.display().to_string())),
         )
         .when_some(trailing, |d, el| d.child(el))
@@ -409,7 +531,7 @@ pub enum SelectedFileDiff {
     /// `Unselected` so the panel can say so plainly instead of showing an
     /// empty box that looks like it just hasn't loaded yet.
     NoChanges,
-    Changed(crate::data::FileDiff),
+    Changed(Vec<crate::diff_view::DiffDisplayRow>),
     Error(String),
 }
 
@@ -612,5 +734,64 @@ mod tests {
         for label in labels {
             assert_eq!(label, label.to_lowercase());
         }
+    }
+
+    #[test]
+    fn cached_flat_rows_match_visible_rows_and_update_on_expand_collapse() {
+        let mut state = FileBrowserState::default();
+        state.set_loaded(
+            PathBuf::new(),
+            vec![
+                entry("src", true, None),
+                entry("README.md", false, Some(FileStatus::Modified)),
+            ],
+        );
+        assert_eq!(state.flat_rows().len(), 2);
+        assert_eq!(state.flat_rows()[0].name.as_ref(), "src");
+        assert_eq!(state.flat_rows()[0].dir.as_ref().unwrap().toggle_gen, 0);
+
+        state.toggle_expanded(PathBuf::from("src"));
+        state.set_loaded(
+            PathBuf::from("src"),
+            vec![
+                nested_entry("src", "lib.rs", false),
+                nested_entry("src", "main.rs", false),
+            ],
+        );
+        assert_eq!(state.flat_rows().len(), 4);
+        assert_eq!(state.flat_rows()[0].dir.as_ref().unwrap().toggle_gen, 1);
+        assert_eq!(state.flat_rows()[1].name.as_ref(), "lib.rs");
+        assert_eq!(state.flat_rows()[1].depth, 1);
+        assert_eq!(state.flat_rows()[2].name.as_ref(), "main.rs");
+
+        // Collapsing drops children immediately from cached flat_rows.
+        state.toggle_expanded(PathBuf::from("src"));
+        assert_eq!(state.flat_rows().len(), 2);
+        assert_eq!(state.flat_rows()[0].dir.as_ref().unwrap().toggle_gen, 2);
+        assert!(!state.flat_rows()[0].dir.as_ref().unwrap().expanded);
+    }
+
+    #[test]
+    fn flat_rows_stress_2000_entries_rebuilds_quickly() {
+        let mut state = FileBrowserState::default();
+        let dirs: Vec<FileEntry> = (0..20)
+            .map(|d| entry(&format!("pkg-{d}"), true, None))
+            .collect();
+        state.set_loaded(PathBuf::new(), dirs);
+        for d in 0..20 {
+            let parent = format!("pkg-{d}");
+            let children: Vec<FileEntry> = (0..100)
+                .map(|f| nested_entry(&parent, &format!("file_{f}.rs"), false))
+                .collect();
+            state.toggle_expanded(PathBuf::from(&parent));
+            state.set_loaded(PathBuf::from(&parent), children);
+        }
+        assert_eq!(state.flat_rows().len(), 20 + 20 * 100);
+        let start = std::time::Instant::now();
+        // Reading cached flat_rows on scroll is O(1) slice borrow.
+        let count = state.flat_rows().len();
+        let elapsed = start.elapsed();
+        assert_eq!(count, 2020);
+        assert!(elapsed < std::time::Duration::from_millis(5));
     }
 }

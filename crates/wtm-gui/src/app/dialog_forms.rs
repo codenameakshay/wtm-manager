@@ -308,30 +308,47 @@ impl WtmApp {
                         this.child(ui::meta(icons::FOLDER, dest.display().to_string(), theme))
                     }),
             )
-            .child(
-                // Progress/log views are mono on `surface_inset`, newest
-                // line pinned in view. The mono face itself lives on each
-                // `render_log_entry` line (its own doc), so this well only
-                // owns the surface/radius.
+            .child({
+                // Virtualized mono setup log on `surface_inset`, newest line
+                // pinned in view via `ProgressState::push`.
+                let log_len = progress.log.len();
+                let log_handle = progress.scroll.0.borrow().base_handle.clone();
                 div()
-                    .id("create-log")
-                    .flex()
-                    .flex_col()
-                    .gap(px(SPACE_2))
+                    .relative()
                     .h(px(200.0))
-                    .overflow_y_scroll()
-                    .track_scroll(&progress.scroll)
-                    .px(px(SPACE_8))
-                    .py(px(SPACE_8))
                     .rounded(px(RADIUS_CONTROL))
                     .bg(theme.surface_inset)
-                    .children(
-                        progress
-                            .log
-                            .iter()
-                            .map(|entry| dialogs::render_log_entry(entry, theme)),
-                    ),
-            )
+                    .flex()
+                    .flex_col()
+                    .child(
+                        uniform_list(
+                            "create-log",
+                            log_len,
+                            cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                                let Some(Dialog::Create(state)) = &this.dialog else {
+                                    return Vec::new();
+                                };
+                                let CreatePhase::Progress(progress) = &state.phase else {
+                                    return Vec::new();
+                                };
+                                let theme = Theme::of(cx);
+                                range
+                                    .filter_map(|ix| {
+                                        progress
+                                            .log
+                                            .get(ix)
+                                            .map(|entry| dialogs::render_log_entry(entry, &theme))
+                                    })
+                                    .collect()
+                            }),
+                        )
+                        .track_scroll(progress.scroll.clone())
+                        .flex_1()
+                        .px(px(SPACE_8))
+                        .py(px(SPACE_8)),
+                    )
+                    .child(ui::scrollbar("create-log-scrollbar", &log_handle))
+            })
             .when_some(progress.outcome.as_ref(), |this, outcome| match outcome {
                 Ok(_) => this,
                 Err(e) => this.child(ui::inline_error(

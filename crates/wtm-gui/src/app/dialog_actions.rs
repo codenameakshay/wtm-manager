@@ -1391,6 +1391,13 @@ impl WtmApp {
         cx.notify();
     }
 
+    pub(crate) fn run_command_progress(&self) -> Option<&run_panel::RunProgressState> {
+        match &self.run_command.as_ref()?.phase {
+            run_panel::RunPhase::Running(progress) => Some(progress),
+            run_panel::RunPhase::Form => None,
+        }
+    }
+
     pub(super) fn render_run_command_dialog(
         &self,
         theme: &Theme,
