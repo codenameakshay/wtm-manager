@@ -33,6 +33,7 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{AsyncApp, Context, Task, WeakEntity};
+use notify_debouncer_full::notify::event::{AccessKind, AccessMode, EventKind};
 use notify_debouncer_full::notify::{self, RecommendedWatcher, RecursiveMode};
 use notify_debouncer_full::{new_debouncer_opt, DebounceEventResult, Debouncer, NoCache};
 
@@ -199,20 +200,7 @@ fn start_watching(
         None,
         move |result: DebounceEventResult| {
             let event = match &result {
-                Ok(events) => {
-                    let mut merged: Option<WatchEvent> = None;
-                    for ev in events {
-                        for path in &ev.paths {
-                            if let Some(classified) = classify_change_resolved(path, &resolved) {
-                                merged = Some(match merged {
-                                    None => classified,
-                                    Some(prev) => merge_watch_events(prev, classified),
-                                });
-                            }
-                        }
-                    }
-                    merged
-                }
+                Ok(events) => classify_events(events.iter().map(|e| &e.event), &resolved),
                 // A watch error (e.g. the OS event queue overflowed) means
                 // events may have been missed; resync everything.
                 Err(_) => Some(WatchEvent::FullResync),
@@ -268,7 +256,7 @@ fn watch_worktree(
     let mut watched = watch_path(debouncer, root, RecursiveMode::NonRecursive);
 
     let dot_git = root.join(".git");
-    if dot_git.as_path() != git_dir {
+    if dot_git.as_path() != git_dir && dot_git.exists() {
         watched |= watch_path(debouncer, &dot_git, RecursiveMode::NonRecursive);
     }
 
@@ -289,6 +277,53 @@ fn watch_path(
             false
         }
     }
+}
+
+/// Whether a `notify::EventKind` represents an actual filesystem mutation (or
+/// imprecise backend fallback) rather than a read-only open/read/close.
+///
+/// Linux `inotify` emits `EventKind::Access(AccessKind::Open(_))` and
+/// `EventKind::Access(AccessKind::Close(AccessMode::Read))` whenever any
+/// process — including `notify` itself walking subdirectories to add recursive
+/// watches, or `wtm-gui` opening a `git2::Repository` — reads a watched path.
+/// Dropping non-mutating access events prevents spurious `RefsChanged`/
+/// `FullResync` refreshes on Linux.
+fn is_mutating_event_kind(kind: EventKind) -> bool {
+    matches!(
+        kind,
+        EventKind::Any
+            | EventKind::Create(_)
+            | EventKind::Modify(_)
+            | EventKind::Remove(_)
+            | EventKind::Access(AccessKind::Close(AccessMode::Write))
+    )
+}
+
+/// Classify and merge a batch of `notify::Event`s into at most one
+/// [`WatchEvent`]. Pure so Linux `inotify` access-event filtering is directly
+/// unit-testable on every OS.
+fn classify_events<'a>(
+    events: impl IntoIterator<Item = &'a notify::Event>,
+    target: &ResolvedTarget,
+) -> Option<WatchEvent> {
+    let mut merged: Option<WatchEvent> = None;
+    for ev in events {
+        if ev.need_rescan() {
+            return Some(WatchEvent::FullResync);
+        }
+        if !is_mutating_event_kind(ev.kind) {
+            continue;
+        }
+        for path in &ev.paths {
+            if let Some(classified) = classify_change_resolved(path, target) {
+                merged = Some(match merged {
+                    None => classified,
+                    Some(prev) => merge_watch_events(prev, classified),
+                });
+            }
+        }
+    }
+    merged
 }
 
 /// Classify a filesystem path against a [`WatchTarget`]. Pure helper for unit
@@ -590,6 +625,43 @@ mod tests {
     }
 
     #[test]
+    fn ignores_read_only_inotify_access_events_while_keeping_mutations() {
+        use notify_debouncer_full::notify::event::{CreateKind, DataChange, ModifyKind};
+        use notify_debouncer_full::notify::Event;
+
+        let target = sample_target();
+        let resolved = ResolvedTarget::from_target(&target);
+
+        // Reproduce Linux inotify: walking `.git/refs` emits Open + Close(Read)
+        // in the same debounce window as a real write inside `/wts/feat`.
+        let events = [
+            Event::new(EventKind::Access(AccessKind::Open(AccessMode::Any)))
+                .add_path(PathBuf::from("/repo/.git/refs")),
+            Event::new(EventKind::Access(AccessKind::Close(AccessMode::Read)))
+                .add_path(PathBuf::from("/repo/.git/refs/heads")),
+            Event::new(EventKind::Create(CreateKind::File))
+                .add_path(PathBuf::from("/wts/feat/touched.txt")),
+            Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
+                .add_path(PathBuf::from("/wts/feat/touched.txt")),
+            Event::new(EventKind::Access(AccessKind::Close(AccessMode::Write)))
+                .add_path(PathBuf::from("/wts/feat/touched.txt")),
+        ];
+
+        assert_eq!(
+            classify_events(events.iter(), &resolved),
+            Some(WatchEvent::WorktreeDirty(PathBuf::from("/wts/feat")))
+        );
+
+        // A rescan flag must still escalate to FullResync even with EventKind::Other.
+        let rescan = [Event::new(EventKind::Other)
+            .set_flag(notify_debouncer_full::notify::event::Flag::Rescan)];
+        assert_eq!(
+            classify_events(rescan.iter(), &resolved),
+            Some(WatchEvent::FullResync)
+        );
+    }
+
+    #[test]
     fn watching_worktree_reports_targeted_dirty_event() {
         let tmp = tempfile::TempDir::new().unwrap();
         let main = tmp.path().join("main");
@@ -597,6 +669,7 @@ mod tests {
         let wt = tmp.path().join("feat");
         fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
         fs::create_dir_all(&wt).unwrap();
+        fs::write(wt.join(".git"), b"gitdir: ../main/.git/worktrees/feat\n").unwrap();
 
         let target = WatchTarget {
             git_dir,
