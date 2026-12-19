@@ -11,7 +11,7 @@ use std::sync::Mutex;
 
 use crate::cli::{GlobalArgs, RemoveArgs};
 use crate::error::{Error, Result};
-use crate::gitcmd;
+use crate::gitfast::remove::{self as fast_remove, RemoveTarget};
 use crate::model::WorktreeInfo;
 use crate::repo::RepoContext;
 
@@ -45,18 +45,20 @@ pub fn run(args: &RemoveArgs, global: &GlobalArgs) -> Result<()> {
     let path = target.path.clone();
     remove_worktree_inner(
         &ctx,
+        &target.name,
         &name,
         &path,
         target.is_main,
         target.is_missing,
         args.force,
         global.quiet || args.json,
+        false,
     )?;
 
     let mut branch_deleted = false;
     match branch_to_delete {
         Some(branch) => {
-            gitcmd::branch_delete(&ctx.main_root, &[&branch])?;
+            fast_remove::delete_branch_native(&ctx.git_dir, &ctx.main_root, &branch)?;
             branch_deleted = true;
             if !global.quiet && !args.json {
                 println!("Deleted branch '{branch}'");
@@ -101,23 +103,55 @@ pub fn remove_worktree(
 ) -> Result<()> {
     remove_worktree_inner(
         ctx,
+        &target.name,
         target.display_name(),
         &target.path,
         target.is_main,
         target.is_missing,
         force,
         quiet,
+        false,
     )
 }
 
+/// Opt-in fast removal helper for long-lived callers (such as `wtm-gui`).
+///
+/// Applies the exact same safety rules as [`remove_worktree`] (main-worktree
+/// refusal, lock refusal even with `force`, single dirty check when `!force`,
+/// submodule fallback, and verified admin ownership), then atomically renames
+/// the working tree into a same-device hidden staging directory, drops the
+/// Git admin entry synchronously, and unlinks the staged tree on a detached
+/// background thread.
+pub fn remove_worktree_async_reap(
+    ctx: &RepoContext,
+    target: &WorktreeInfo,
+    force: bool,
+    quiet: bool,
+) -> Result<()> {
+    remove_worktree_inner(
+        ctx,
+        &target.name,
+        target.display_name(),
+        &target.path,
+        target.is_main,
+        target.is_missing,
+        force,
+        quiet,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn remove_worktree_inner(
     ctx: &RepoContext,
+    registry_name: &str,
     display_name: &str,
     path: &Path,
     is_main: bool,
     is_missing: bool,
     force: bool,
     quiet: bool,
+    async_reap: bool,
 ) -> Result<()> {
     if is_main {
         return Err(Error::MainWorktree {
@@ -125,25 +159,25 @@ fn remove_worktree_inner(
         });
     }
 
-    if is_missing {
-        if !quiet {
-            eprintln!(
-                "note: directory {} is missing; removing the stale registry entry",
-                path.display()
-            );
-        }
-        gitcmd::worktree_remove(&ctx.main_root, path, true)?;
-    } else {
-        if !force && is_dirty(path)? {
-            return Err(Error::Dirty {
-                name: display_name.to_string(),
-                path: path.to_path_buf(),
-            });
-        }
-        gitcmd::worktree_remove(&ctx.main_root, path, force)?;
+    if is_missing && !quiet {
+        eprintln!(
+            "note: directory {} is missing; removing the stale registry entry",
+            path.display()
+        );
     }
 
-    Ok(())
+    let target = RemoveTarget {
+        registry_name,
+        display_name,
+        path,
+        is_missing,
+    };
+
+    if async_reap {
+        fast_remove::remove_worktree_async_reap(ctx, &target, force)
+    } else {
+        fast_remove::remove_worktree_native(ctx, &target, force)
+    }
 }
 
 /// Is `path` (or a subdirectory of it) the current working directory?

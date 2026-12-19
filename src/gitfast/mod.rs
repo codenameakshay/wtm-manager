@@ -1,10 +1,11 @@
-//! Native, zero-subprocess Git metadata readers and worktree creation engine
-//! for high-throughput listing, graph queries, and CoW worktree creation.
+//! Native, zero-subprocess Git metadata readers, CoW worktree creation, and
+//! parallel worktree removal/prune primitives with automatic `git2`/`gitcmd`
+//! fallback.
 //!
-//! Every reader and mutator degrades cleanly to `git2` or `gitcmd` when
-//! encountering uncommon repository extensions (`reftable`, `sha256`,
-//! `worktreeConfig`, config includes), hooks, attribute filters, or commits
-//! absent from the commit-graph.
+//! Every reader and mutator degrades cleanly when encountering uncommon
+//! repository extensions (`reftable`, `sha256`, `worktreeConfig`, config
+//! includes), hooks, attribute filters, submodules, custom prune expiry, or
+//! commits absent from the commit-graph.
 
 pub(crate) mod cache;
 pub(crate) mod commit_graph;
@@ -14,6 +15,7 @@ pub(crate) mod gitignore;
 pub(crate) mod index;
 pub(crate) mod refs;
 pub(crate) mod registry;
+pub(crate) mod remove;
 pub(crate) mod status;
 
 // Shared macOS `getattrlistbulk(2)` FFI declaration so all `gitfast` callers
