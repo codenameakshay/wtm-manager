@@ -223,7 +223,7 @@ fn status_config_cache() -> &'static RwLock<StatusConfigCacheMap> {
 pub(crate) fn get_or_load_status_config(
     git_dir: &Path,
     stamp: StatusConfigStamp,
-    load: impl FnOnce() -> StatusConfig,
+    load: impl FnOnce() -> (StatusConfig, bool),
 ) -> Arc<StatusConfig> {
     if let Ok(guard) = status_config_cache().read() {
         if let Some((cached_stamp, val)) = guard.get(git_dir) {
@@ -232,12 +232,17 @@ pub(crate) fn get_or_load_status_config(
             }
         }
     }
-    let val = Arc::new(load());
+    let (cfg, cacheable) = load();
+    let val = Arc::new(cfg);
     if let Ok(mut guard) = status_config_cache().write() {
-        if guard.len() >= FILE_CACHE_CAP && !guard.contains_key(git_dir) {
-            guard.clear();
+        if cacheable {
+            if guard.len() >= FILE_CACHE_CAP && !guard.contains_key(git_dir) {
+                guard.clear();
+            }
+            guard.insert(git_dir.to_path_buf(), (stamp, Arc::clone(&val)));
+        } else {
+            guard.remove(git_dir);
         }
-        guard.insert(git_dir.to_path_buf(), (stamp, Arc::clone(&val)));
     }
     val
 }

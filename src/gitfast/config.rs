@@ -333,13 +333,17 @@ impl RepoConfig {
             }
 
             if any_includes {
+                // Never cache `StatusConfig` when `[include]`/`[includeIf]` is
+                // present so edits to included files are observed immediately.
                 if let Some(cfg) = status_config_via_git2(git_dir) {
-                    return cfg;
+                    return (cfg, false);
                 }
+                combined.overlay(&self.raw_status);
+                return (combined.into_status_config(), false);
             }
 
             combined.overlay(&self.raw_status);
-            combined.into_status_config()
+            (combined.into_status_config(), true)
         })
     }
 }
@@ -710,6 +714,32 @@ mod tests {
         assert_eq!(
             cfg.resolve_upstream_ref("main"),
             UpstreamConfig::Ref("refs/remotes/origin/first".to_string())
+        );
+    }
+
+    #[test]
+    fn status_config_does_not_cache_when_includes_are_present() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let main = tmp.path().join("main");
+        crate::testgit::init_repo(&main);
+
+        let inc_path = tmp.path().join("included.gitconfig");
+        fs::write(&inc_path, "[core]\n\tfilemode = false\n").unwrap();
+        crate::testgit::git(
+            &main,
+            &["config", "include.path", inc_path.to_str().unwrap()],
+        );
+
+        let git_dir = main.join(".git");
+        let cfg1 = RepoConfig::load(&git_dir).resolve_status_config(&git_dir);
+        assert!(!cfg1.filemode);
+
+        // Mutate ONLY the included file without touching `.git/config`.
+        fs::write(&inc_path, "[core]\n\tfilemode = true\n").unwrap();
+        let cfg2 = RepoConfig::load(&git_dir).resolve_status_config(&git_dir);
+        assert!(
+            cfg2.filemode,
+            "edits to included config files must be observed immediately"
         );
     }
 }

@@ -230,7 +230,6 @@ struct WalkScratch {
     rel_buf: Vec<u8>,
     seen: Vec<bool>,
     cstr_buf: Vec<u8>,
-    file_buf: Vec<u8>,
 }
 
 impl WalkScratch {
@@ -243,7 +242,6 @@ impl WalkScratch {
             rel_buf: Vec::with_capacity(256),
             seen: Vec::new(),
             cstr_buf: Vec::with_capacity(128),
-            file_buf: Vec::new(),
         }
     }
 
@@ -900,7 +898,9 @@ impl WalkState<'_> {
             return EntryCheck::Dirty;
         }
 
-        let Some(oid) = sha1_file_at(dir_fd, self.scratch, name_start, name_end) else {
+        let expected_size = disk.has_size.then_some(disk.size);
+        let Some(oid) = sha1_file_at(dir_fd, self.scratch, name_start, name_end, expected_size)
+        else {
             return EntryCheck::Fallback;
         };
         self.used_sha1_check = true;
@@ -973,7 +973,7 @@ fn open_child_dir_at(
         libc::openat(
             dir_fd,
             scratch.cstr_buf.as_ptr().cast::<libc::c_char>(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
         )
     };
     if fd < 0 {
@@ -1079,6 +1079,7 @@ fn sha1_file_at(
     scratch: &mut WalkScratch,
     name_start: usize,
     name_end: usize,
+    expected_size: Option<u64>,
 ) -> Option<Oid20> {
     scratch.cstr_buf.clear();
     scratch
@@ -1094,7 +1095,7 @@ fn sha1_file_at(
         libc::openat(
             dir_fd,
             scratch.cstr_buf.as_ptr().cast::<libc::c_char>(),
-            libc::O_RDONLY | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
         )
     };
     if fd < 0 {
@@ -1103,7 +1104,24 @@ fn sha1_file_at(
     // SAFETY: `fd` is owned exclusively here.
     let owned = unsafe { OwnedFd::from_raw_fd(fd) };
 
-    scratch.file_buf.clear();
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(owned.as_raw_fd(), &mut st) } != 0
+        || (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+    {
+        return None;
+    }
+    let stat_size = u64::try_from(st.st_size).ok()?;
+    let blob_len = match expected_size {
+        Some(sz) if sz == stat_size => sz,
+        Some(_) => return None,
+        None => stat_size,
+    };
+
+    let header = format!("blob {blob_len}\0");
+    let mut hasher = Sha1::new();
+    hasher.update(header.as_bytes());
+
+    let mut total_read = 0u64;
     let mut chunk = [0u8; 16 * 1024];
     loop {
         let n = unsafe {
@@ -1122,9 +1140,16 @@ fn sha1_file_at(
         if n == 0 {
             break;
         }
-        scratch.file_buf.extend_from_slice(&chunk[..n as usize]);
+        total_read = total_read.checked_add(n as u64)?;
+        if total_read > blob_len {
+            return None;
+        }
+        hasher.update(&chunk[..n as usize]);
     }
-    Some(sha1_git_blob(&scratch.file_buf))
+    if total_read != blob_len {
+        return None;
+    }
+    Some(hasher.finalize())
 }
 
 // ---------------------------------------------------------------------------
@@ -2059,7 +2084,14 @@ mod tests {
         };
 
         assert!(matches!(
-            scan_worktree_native(&main, &wt_git.join("index"), Some(tree), &shared, false),
+            scan_worktree_native(
+                &main,
+                &wt_git.join("index"),
+                None,
+                Some(tree),
+                &shared,
+                false
+            ),
             NativeScan::Count(1)
         ));
         assert_eq!(compute_dirty_git2(&main), Some((true, 1)));
@@ -2086,7 +2118,14 @@ mod tests {
         };
 
         assert!(matches!(
-            scan_worktree_native(&main, &wt_git.join("index"), Some(tree), &shared, false),
+            scan_worktree_native(
+                &main,
+                &wt_git.join("index"),
+                None,
+                Some(tree),
+                &shared,
+                false
+            ),
             NativeScan::Fallback
         ));
         assert_matches_git2(&main, "non-utf8-gitignore");
@@ -2117,10 +2156,61 @@ mod tests {
         };
 
         assert!(matches!(
-            scan_worktree_native(&main, &wt_git.join("index"), Some(tree), &shared, false),
+            scan_worktree_native(
+                &main,
+                &wt_git.join("index"),
+                None,
+                Some(tree),
+                &shared,
+                false
+            ),
             NativeScan::Count(0)
         ));
         assert_eq!(compute_dirty_git2(&main), Some((false, 0)));
         assert_matches_git2(&main, "fifo-skipped");
+    }
+
+    #[test]
+    fn fifo_gitignore_does_not_block_and_streaming_sha1_hashes_large_files() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let main = tmp.path().join("main");
+        init_repo(&main);
+
+        // Multi-chunk (> 32 KiB) file tested via streaming SHA-1 (racily clean + edited).
+        let big = vec![b'A'; 40 * 1024];
+        fs::write(main.join("big.bin"), &big).unwrap();
+        git(&main, &["add", "big.bin"]);
+        git(&main, &["commit", "-m", "add big"]);
+        assert_matches_git2(&main, "streaming-sha1-clean");
+        let mut big2 = big.clone();
+        big2[35 * 1024] = b'B';
+        fs::write(main.join("big.bin"), &big2).unwrap();
+        assert_matches_git2(&main, "streaming-sha1-same-size-dirty");
+        fs::write(main.join("big.bin"), &big).unwrap();
+        assert_matches_git2(&main, "streaming-sha1-reverted-clean");
+
+        // A FIFO named `.gitignore` must never block `scan_worktree_native`.
+        let gi_fifo = main.join(".gitignore");
+        let cpath = CString::new(gi_fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: valid NUL-terminated path in temp directory.
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+
+        let (wt_git, common_git) = resolve_worktree_git_dirs(&main).unwrap();
+        let repo_cfg = RepoConfig::load(&common_git);
+        let shared = SharedStatusContext::load(&common_git, &repo_cfg);
+        let HeadTree::CommitTree(tree) = resolve_head_tree_oid(&wt_git, &common_git) else {
+            panic!("expected tree");
+        };
+        assert!(matches!(
+            scan_worktree_native(
+                &main,
+                &wt_git.join("index"),
+                None,
+                Some(tree),
+                &shared,
+                false
+            ),
+            NativeScan::Fallback
+        ));
     }
 }
