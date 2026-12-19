@@ -359,6 +359,15 @@ fn copy_file_at(
     }
 
     let name = path_c_string(dest_name)?;
+    let mode = permissions.mode() & 0o7777;
+
+    #[cfg(target_os = "macos")]
+    {
+        if try_macos_fclonefileat(input.as_raw_fd(), dest_parent.as_raw_fd(), &name, mode)? {
+            return Ok(());
+        }
+    }
+
     let raw = unsafe {
         libc::openat(
             dest_parent.as_raw_fd(),
@@ -372,12 +381,84 @@ fn copy_file_at(
     }
     let owned = unsafe { OwnedFd::from_raw_fd(raw) };
     let mut output = fs::File::from(owned);
-    io::copy(&mut input, &mut output)?;
-    let mode = permissions.mode() & 0o7777;
+
+    #[cfg(target_os = "linux")]
+    let cloned = try_linux_ficlone(input.as_raw_fd(), output.as_raw_fd());
+    #[cfg(not(target_os = "linux"))]
+    let cloned = false;
+
+    if !cloned {
+        io::copy(&mut input, &mut output)?;
+    }
+
     if unsafe { libc::fchmod(output.as_raw_fd(), mode as libc::mode_t) } != 0 {
         return Err(Error::Io(std::io::Error::last_os_error()));
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn try_macos_fclonefileat(
+    src_fd: std::os::fd::RawFd,
+    dst_dir_fd: std::os::fd::RawFd,
+    dst_name: &std::ffi::CStr,
+    mode: u32,
+) -> Result<bool> {
+    const CLONE_NOFOLLOW: u32 = 0x0001;
+    const CLONE_NOOWNERCOPY: u32 = 0x0002;
+    extern "C" {
+        fn fclonefileat(
+            srcfd: libc::c_int,
+            dst_dirfd: libc::c_int,
+            dst: *const libc::c_char,
+            flags: u32,
+        ) -> libc::c_int;
+    }
+
+    // SAFETY: `src_fd` is an open regular file verified via `O_NOFOLLOW` +
+    // `is_file()`, `dst_dir_fd` is an open directory fd, and `dst_name` is a
+    // NUL-terminated single filename. `fclonefileat` fails with `EEXIST` if the
+    // destination already exists and never follows symlinks at the destination.
+    let rc = unsafe {
+        fclonefileat(
+            src_fd,
+            dst_dir_fd,
+            dst_name.as_ptr(),
+            CLONE_NOFOLLOW | CLONE_NOOWNERCOPY,
+        )
+    };
+    if rc == 0 {
+        // SAFETY: `dst_dir_fd` and `dst_name` are valid; `AT_SYMLINK_NOFOLLOW`
+        // prevents following any symlink.
+        if unsafe {
+            libc::fchmodat(
+                dst_dir_fd,
+                dst_name.as_ptr(),
+                mode as libc::mode_t,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Err(Error::Io(std::io::Error::last_os_error()));
+        }
+        return Ok(true);
+    }
+
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::EEXIST) {
+        return Err(Error::Io(err));
+    }
+    // Unsupported filesystem (ENOTSUP), cross-device (EXDEV), etc.: fall back to io::copy.
+    Ok(false)
+}
+
+#[cfg(target_os = "linux")]
+fn try_linux_ficlone(src_fd: std::os::fd::RawFd, dst_fd: std::os::fd::RawFd) -> bool {
+    // `_IOW(0x94, 9, int)` = 0x4004_9409 (Linux FICLONE ioctl).
+    const FICLONE: libc::Ioctl = 0x4004_9409;
+    // SAFETY: both fds are open regular files (`src_fd` opened with
+    // `O_NOFOLLOW`, `dst_fd` freshly created with `O_CREAT | O_EXCL | O_NOFOLLOW`).
+    unsafe { libc::ioctl(dst_fd, FICLONE, src_fd) == 0 }
 }
 
 fn open_dir_path(path: &Path) -> Result<std::os::fd::OwnedFd> {
@@ -905,5 +986,38 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn cow_copy_preserves_contents_permissions_and_isolation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_tmp, main, wt) = fixture();
+        let payload = vec![0xABu8; 128 * 1024];
+        fs::write(main.join("blob.bin"), &payload).unwrap();
+        set_mode(&main.join("blob.bin"), 0o640);
+
+        let config = make_config(
+            vec![CopyEntry {
+                path: "blob.bin".to_string(),
+                mode: CopyMode::Copy,
+            }],
+            vec![],
+        );
+        run(&config, &main, &wt, true).unwrap();
+
+        assert_eq!(fs::read(wt.join("blob.bin")).unwrap(), payload);
+        assert_eq!(
+            fs::metadata(wt.join("blob.bin"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640
+        );
+
+        // Mutating the copied file must not mutate the source (true CoW isolation).
+        fs::write(wt.join("blob.bin"), b"modified").unwrap();
+        assert_eq!(fs::read(main.join("blob.bin")).unwrap(), payload);
     }
 }

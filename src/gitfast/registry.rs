@@ -578,16 +578,6 @@ fn bulk_visit_regular_files(
         forkattr: u32,
     }
 
-    extern "C" {
-        fn getattrlistbulk(
-            dirfd: libc::c_int,
-            alist: *mut AttrList,
-            attribute_buffer: *mut libc::c_void,
-            buffer_size: libc::size_t,
-            options: u64,
-        ) -> libc::c_int;
-    }
-
     thread_local! {
         static PROBE_BUF: RefCell<Vec<u8>> = RefCell::new(vec![0u8; 16 * 1024]);
     }
@@ -626,9 +616,9 @@ fn bulk_visit_regular_files(
         loop {
             // SAFETY: `dir_fd`, `alist`, and `buf` are valid.
             let count = unsafe {
-                getattrlistbulk(
+                crate::gitfast::getattrlistbulk(
                     dir_fd.as_raw_fd(),
-                    &mut alist,
+                    (&raw mut alist).cast::<libc::c_void>(),
                     buf.as_mut_ptr().cast::<libc::c_void>(),
                     buf.len(),
                     FSOPT_NOFOLLOW,

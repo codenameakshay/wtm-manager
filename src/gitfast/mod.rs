@@ -1,18 +1,34 @@
-//! Native, zero-subprocess Git metadata readers for high-throughput listing
-//! and graph queries.
+//! Native, zero-subprocess Git metadata readers and worktree creation engine
+//! for high-throughput listing, graph queries, and CoW worktree creation.
 //!
-//! Every reader degrades cleanly to `git2` when encountering uncommon
-//! repository extensions (`reftable`, `sha256`, `worktreeConfig`, config
-//! includes) or commits absent from the commit-graph.
+//! Every reader and mutator degrades cleanly to `git2` or `gitcmd` when
+//! encountering uncommon repository extensions (`reftable`, `sha256`,
+//! `worktreeConfig`, config includes), hooks, attribute filters, or commits
+//! absent from the commit-graph.
 
 pub(crate) mod cache;
 pub(crate) mod commit_graph;
 pub(crate) mod config;
+pub(crate) mod create;
 pub(crate) mod gitignore;
 pub(crate) mod index;
 pub(crate) mod refs;
 pub(crate) mod registry;
 pub(crate) mod status;
+
+// Shared macOS `getattrlistbulk(2)` FFI declaration so all `gitfast` callers
+// (`create`, `registry`, `status`) share one extern signature without
+// `clashing_extern_declarations` warnings.
+#[cfg(target_os = "macos")]
+extern "C" {
+    pub(crate) fn getattrlistbulk(
+        dirfd: libc::c_int,
+        alist: *mut libc::c_void,
+        attribute_buffer: *mut libc::c_void,
+        buffer_size: libc::size_t,
+        options: u64,
+    ) -> libc::c_int;
+}
 
 /// Raw 20-byte SHA-1 object identifier.
 pub(crate) type Oid20 = [u8; 20];
