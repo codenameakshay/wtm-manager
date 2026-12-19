@@ -148,7 +148,7 @@ if [ "$skip_build" = false ]; then
 	build_args=(build -p wtm-gui)
 	if [ "$profile" = release ]; then
 		build_args+=(--release)
-		if xcrun -f metal >/dev/null 2>&1; then
+		if xcrun -sdk macosx metal --version >/dev/null 2>&1; then
 			echo "==> Metal toolchain detected; embedding precompiled shaders"
 			build_args+=(--no-default-features)
 		else

@@ -100,6 +100,7 @@ struct FuzzyScratch {
     q_chars: Vec<char>,
     c_lower: Vec<char>,
     c_orig: Vec<char>,
+    c_orig_idx: Vec<usize>,
 }
 
 thread_local! {
@@ -298,11 +299,19 @@ fn fuzzy_match_unicode_with_scratch(
         .q_chars
         .extend(query.chars().flat_map(char::to_lowercase));
     scratch.c_lower.clear();
-    scratch
-        .c_lower
-        .extend(candidate.chars().flat_map(char::to_lowercase));
     scratch.c_orig.clear();
-    scratch.c_orig.extend(candidate.chars());
+    scratch.c_orig_idx.clear();
+    // Map each lowered char back to its source character and char offset so
+    // case-expanding characters (e.g. 'İ' -> 'i' + '\u{0307}') keep `c_orig`
+    // aligned with `c_lower` (never panicking out of bounds) and yield valid
+    // char indices into `candidate`.
+    for (orig_ix, ch) in candidate.chars().enumerate() {
+        for lc in ch.to_lowercase() {
+            scratch.c_lower.push(lc);
+            scratch.c_orig.push(ch);
+            scratch.c_orig_idx.push(orig_ix);
+        }
+    }
 
     let qlen = scratch.q_chars.len();
     let clen = scratch.c_lower.len();
@@ -324,7 +333,8 @@ fn fuzzy_match_unicode_with_scratch(
 
     let q = &scratch.q_chars[..qlen];
     let c_lower = &scratch.c_lower[..clen];
-    let c_orig = &scratch.c_orig;
+    let c_orig = &scratch.c_orig[..clen];
+    let c_orig_idx = &scratch.c_orig_idx[..clen];
     let prev_dp = &mut scratch.prev_dp[..clen];
     let curr_dp = &mut scratch.curr_dp[..clen];
     let back = &mut scratch.back[..back_needed];
@@ -370,11 +380,12 @@ fn fuzzy_match_unicode_with_scratch(
     let mut indices = vec![0usize; qlen];
     let mut j = best_j;
     for i in (0..qlen).rev() {
-        indices[i] = j;
+        indices[i] = c_orig_idx[j];
         if i > 0 {
             j = back[i * clen + j];
         }
     }
+    indices.dedup();
     Some(FuzzyMatch {
         score: best_score,
         indices,
@@ -1298,6 +1309,35 @@ mod tests {
             score: best_score,
             indices,
         })
+    }
+
+    #[test]
+    fn case_expanding_unicode_never_panics_and_returns_valid_char_indices() {
+        // 'İ' (U+0130) expands to two chars on `.to_lowercase()` ('i' + U+0307),
+        // making `c_lower` longer than `candidate.chars()`.
+        let candidate = "İstanbul";
+        let char_count = candidate.chars().count();
+
+        for query in ["İ", "İstanbul", "istanbul", "bul", "İb"] {
+            let m = fuzzy_match(query, candidate)
+                .unwrap_or_else(|| panic!("expected {query:?} to match {candidate:?}"));
+            assert!(fuzzy_is_match(query, candidate));
+            assert!(!m.indices.is_empty());
+            for w in m.indices.windows(2) {
+                assert!(
+                    w[0] < w[1],
+                    "indices must strictly increase: {:?}",
+                    m.indices
+                );
+            }
+            assert!(
+                *m.indices.last().unwrap() < char_count,
+                "index out of candidate char bounds for {query:?}: {:?}",
+                m.indices
+            );
+        }
+        assert_eq!(indices_of("İ", candidate), vec![0]);
+        assert_eq!(indices_of("bul", candidate), vec![5, 6, 7]);
     }
 
     #[test]

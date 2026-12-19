@@ -63,6 +63,7 @@ impl WtmApp {
         self.missing_repos.remove(&repo_path);
         self.prefs.last_repo = Some(repo_path.clone());
 
+        let forgotten_gen = forgotten_gen_for(&repo_path);
         let save_gen = self.prefs_save_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let prefs_save_gen = Arc::clone(&self.prefs_save_gen);
         let prefs_snapshot = self.prefs.clone();
@@ -70,8 +71,11 @@ impl WtmApp {
             let (reg_res, prefs_res) = cx
                 .background_spawn(async move {
                     let _guard = PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                    let reg_res =
-                        registry::remember(&repo_path, &repo_name).map_err(|e| e.to_string());
+                    let reg_res = if forgotten_gen_for(&repo_path) == forgotten_gen {
+                        registry::remember(&repo_path, &repo_name).map_err(|e| e.to_string())
+                    } else {
+                        Ok(())
+                    };
                     let prefs_res = if prefs_save_gen.load(Ordering::Acquire) == save_gen {
                         prefs::save(&prefs_snapshot)
                     } else {

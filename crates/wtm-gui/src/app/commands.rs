@@ -472,8 +472,13 @@ impl WtmApp {
             if n == 0 {
                 (before, 0, Ok(()), Vec::new())
             } else {
-                let res = registry::save(&reg);
                 let after = reg.entries();
+                for entry in &before {
+                    if !after.iter().any(|kept| kept.path == entry.path) {
+                        bump_forgotten_gen(&entry.path);
+                    }
+                }
+                let res = registry::save(&reg);
                 (before, n, res, after)
             }
         };
@@ -526,11 +531,15 @@ impl WtmApp {
     /// Drop `path` from the sidebar registry. Never touches the filesystem —
     /// see `wtm::registry::Registry::forget`'s own doc on that guarantee.
     fn forget_repo(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let had_in_memory = self.repos.iter().any(|entry| entry.path == path);
         let outcome = {
             let _guard = PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            bump_forgotten_gen(path);
             let mut reg = registry::load();
             if reg.forget(path) {
-                Some((registry::save(&reg), reg.entries()))
+                Some((registry::save(&reg), Some(reg.entries())))
+            } else if had_in_memory {
+                Some((Ok(()), None))
             } else {
                 None
             }
@@ -538,7 +547,11 @@ impl WtmApp {
         if let Some((save_res, entries)) = outcome {
             match save_res {
                 Ok(()) => {
-                    self.repos = sidebar_sorted(entries);
+                    if let Some(entries) = entries {
+                        self.repos = sidebar_sorted(entries);
+                    } else {
+                        self.repos.retain(|entry| entry.path != path);
+                    }
                     self.missing_repos.remove(path);
                     self.refresh_missing_repos(cx);
                     if self.prefs.recent_commands.remove(path).is_some() {

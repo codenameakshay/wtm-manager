@@ -25,7 +25,7 @@ mod selection;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, LazyLock, Mutex};
 
 use gpui::prelude::*;
 use gpui::{
@@ -396,6 +396,33 @@ pub struct WtmApp {
 /// background persistence tasks and foreground mutations so rapid repo
 /// switches can never race on the shared `.json.tmp` sibling path.
 static PERSIST_LOCK: Mutex<()> = Mutex::new(());
+
+/// Monotonic per-path "forgotten" generation so a background
+/// `registry::remember` spawned before `forget_repo` / `forget_missing_repos`
+/// skips writing once it acquires `PERSIST_LOCK` instead of resurrecting a
+/// removed sidebar entry on disk.
+///
+/// Lock ordering: whenever both locks are used together, `PERSIST_LOCK` is
+/// always acquired first and `FORGOTTEN_GEN` is only held for the in-memory
+/// map lookup/update (never across disk I/O), so reading the generation on
+/// the UI thread never blocks on file writes.
+static FORGOTTEN_GEN: LazyLock<Mutex<HashMap<PathBuf, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub(super) fn forgotten_gen_for(path: &Path) -> u64 {
+    FORGOTTEN_GEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(path)
+        .copied()
+        .unwrap_or(0)
+}
+
+pub(super) fn bump_forgotten_gen(path: &Path) {
+    let mut map = FORGOTTEN_GEN.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = map.entry(path.to_path_buf()).or_insert(0);
+    *entry = entry.wrapping_add(1);
+}
 
 /// Sort registry entries into the order the sidebar displays them in:
 /// alphabetically by name (case-insensitive), path as tie-break.
