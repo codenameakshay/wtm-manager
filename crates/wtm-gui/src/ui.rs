@@ -74,15 +74,23 @@ pub const FONT_MONO: &str = crate::theme::FONT_MONO_DEFAULT;
 /// bundled face fails to register.
 const MONOSPACE_FALLBACKS: &[&str] = &["SF Mono", "Menlo", "Monaco", "Courier New"];
 
+/// Cached monospace [`Font`] so every diff line and log row avoids allocating
+/// a fresh `Vec<String>` + `FontFallbacks` on every frame.
+static MONO_FONT: OnceLock<Font> = OnceLock::new();
+
 /// The app's one monospace font, for every surface that renders code, diffs,
 /// or command output (paths/SHAs/branch names use `theme.font_mono`
 /// directly instead, since they already have a `&Theme` in scope).
 pub fn mono_font() -> Font {
-    let mut f = gpui::font(FONT_MONO);
-    f.fallbacks = Some(gpui::FontFallbacks::from_fonts(
-        MONOSPACE_FALLBACKS.iter().map(|s| s.to_string()).collect(),
-    ));
-    f
+    MONO_FONT
+        .get_or_init(|| {
+            let mut f = gpui::font(FONT_MONO);
+            f.fallbacks = Some(gpui::FontFallbacks::from_fonts(
+                MONOSPACE_FALLBACKS.iter().map(|s| s.to_string()).collect(),
+            ));
+            f
+        })
+        .clone()
 }
 
 /// Estimated advance width, in pixels, of one monospace character at the UI

@@ -164,7 +164,7 @@ impl WtmApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let is_active = active_path == Some(entry.path.as_path());
-        let missing = !entry.exists();
+        let missing = self.missing_repos.contains(&entry.path);
         let path = entry.path.clone();
 
         ui::row(
@@ -548,19 +548,13 @@ impl WtmApp {
         // up from `theme.tab_stops` automatically the way those do.
         self.filter_input
             .update(cx, |input, cx| input.set_tab_stop(theme.tab_stops, cx));
-        let visible = self.visible_row_indices(cx);
-        let shown = visible.len();
+        let shown = self.visible_rows.len();
         let total = self.rows.len();
         let filter_active = !self.filter_input.read(cx).value().trim().is_empty();
         // The same baseline `dialogs::PruneState::new()` starts with
-        // (`merged`/`gone` both off), so this count never promises more
-        // than what clicking through to the Prune dialog will actually
-        // show by default.
-        let prunable = self
-            .active
-            .as_ref()
-            .map(|repo| prunable_count(repo, &self.rows))
-            .unwrap_or(0);
+        // (`merged`/`gone` both off), cached on `WtmApp` whenever `rows` or
+        // `active` changes rather than recomputed on every frame.
+        let prunable = self.cached_prunable_count;
         let prune_label = if prunable > 0 {
             format!("Prune… ({prunable})")
         } else {
@@ -735,7 +729,6 @@ impl WtmApp {
                                     shown,
                                     cx.processor(
                                         |this, range: std::ops::Range<usize>, window, cx| {
-                                            let visible = this.visible_row_indices(cx);
                                             let theme = this.chrome_theme(cx);
                                             // Computed once per visible range rather
                                             // than once per row: every row's age is
@@ -759,7 +752,7 @@ impl WtmApp {
                                             let card_width = this.worktree_row_card_width(window);
                                             range
                                                 .map(|display_ix| {
-                                                    let ix = visible[display_ix];
+                                                    let ix = this.visible_rows[display_ix];
                                                     let selected = this.is_row_selected(ix);
                                                     let age = this
                                                         .activity
@@ -1624,7 +1617,7 @@ fn parent_label(path: &std::path::Path) -> String {
 /// so it is directly testable against a synthetic repo/rows, the same shape
 /// `crate::dialogs`'s own prune tests already use, rather than only
 /// reachable through a live `WtmApp`.
-fn prunable_count(repo: &OpenRepo, rows: &[WorktreeInfo]) -> usize {
+pub(super) fn prunable_count(repo: &OpenRepo, rows: &[WorktreeInfo]) -> usize {
     data::prune_candidates(repo, rows, false, false, false).len()
 }
 

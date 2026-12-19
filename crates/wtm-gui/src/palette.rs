@@ -32,9 +32,11 @@
 //! reaches `TextInput`'s "enter" binding at all (gpui keybindings match
 //! modifiers exactly), so this is the only place that can see it.
 
+use std::cell::RefCell;
+
 use gpui::prelude::*;
 use gpui::{
-    div, px, AnyElement, Context, Entity, ScrollHandle, SharedString, Subscription, Window,
+    div, px, AnyElement, App, Context, Entity, ScrollHandle, SharedString, Subscription, Window,
 };
 use wtm::model::WorktreeInfo;
 
@@ -88,20 +90,83 @@ pub struct FuzzyMatch {
     pub indices: Vec<usize>,
 }
 
+/// Reusable flat DP scratch buffers so scoring hundreds of candidates allocates
+/// zero intermediate DP vectors per candidate.
+#[derive(Default)]
+struct FuzzyScratch {
+    prev_dp: Vec<i64>,
+    curr_dp: Vec<i64>,
+    back: Vec<usize>,
+    q_chars: Vec<char>,
+    c_lower: Vec<char>,
+    c_orig: Vec<char>,
+    c_orig_idx: Vec<usize>,
+}
+
+thread_local! {
+    static FUZZY_SCRATCH: RefCell<FuzzyScratch> = RefCell::new(FuzzyScratch::default());
+}
+
+/// Zero-allocation O(N) case-insensitive ASCII subsequence check.
+#[inline]
+fn ascii_is_subsequence(qb: &[u8], cb: &[u8]) -> bool {
+    if qb.len() > cb.len() {
+        return false;
+    }
+    let mut qi = 0;
+    for &b in cb {
+        if b.eq_ignore_ascii_case(&qb[qi]) {
+            qi += 1;
+            if qi == qb.len() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Zero-allocation O(N) case-insensitive Unicode subsequence check.
+fn unicode_is_subsequence(query: &str, candidate: &str) -> bool {
+    let mut q_iter = query.chars().flat_map(char::to_lowercase);
+    let Some(mut target) = q_iter.next() else {
+        return true;
+    };
+    for c in candidate.chars().flat_map(char::to_lowercase) {
+        if c == target {
+            match q_iter.next() {
+                Some(next) => target = next,
+                None => return true,
+            }
+        }
+    }
+    false
+}
+
+/// Fast zero-allocation boolean predicate equivalent to
+/// `fuzzy_match(query, candidate).is_some()`. Used by filter paths (like the
+/// main worktree list filter) that only need match/no-match, not scores or
+/// highlighted indices.
+pub fn fuzzy_is_match(query: &str, candidate: &str) -> bool {
+    let query = query.trim();
+    if query.is_empty() {
+        return true;
+    }
+    if query.is_ascii() && candidate.is_ascii() {
+        ascii_is_subsequence(query.as_bytes(), candidate.as_bytes())
+    } else {
+        unicode_is_subsequence(query, candidate)
+    }
+}
+
 /// Score `candidate` as a fuzzy subsequence match for `query`, or `None`
 /// if `query`'s characters do not all appear in `candidate` in order.
 /// Case-insensitive. An empty (or all-whitespace) `query` matches every
 /// candidate with a flat score of `0` and no highlighted characters — the
 /// palette's "browse everything" state before the user types anything.
 ///
-/// This is a small dynamic-program: for each query character `i` and each
-/// candidate position `j` it could land on, `dp[i][j]` holds the best total
-/// score of a match ending exactly there, built from the best `dp[i-1][k]`
-/// for any `k < j` (tracked as a running maximum while scanning `j` left to
-/// right, so the whole thing stays O(query_len * candidate_len) rather than
-/// the O(query_len * candidate_len^2) a naive "search every earlier k"
-/// would be). Backpointers recover the actual matched indices once the best
-/// final position is found.
+/// Runs a zero-allocation O(N) subsequence pre-filter first so non-matches
+/// return `None` without touching the allocator, then scores matches with a
+/// flat 1D dynamic program backed by reusable thread-local scratch buffers.
 pub fn fuzzy_match(query: &str, candidate: &str) -> Option<FuzzyMatch> {
     let query = query.trim();
     if query.is_empty() {
@@ -111,57 +176,236 @@ pub fn fuzzy_match(query: &str, candidate: &str) -> Option<FuzzyMatch> {
         });
     }
 
-    let q: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
-    let c_lower: Vec<char> = candidate.chars().flat_map(char::to_lowercase).collect();
-    let c_orig: Vec<char> = candidate.chars().collect();
-    let qlen = q.len();
-    let clen = c_lower.len();
+    if query.is_ascii() && candidate.is_ascii() {
+        let qb = query.as_bytes();
+        let cb = candidate.as_bytes();
+        if !ascii_is_subsequence(qb, cb) {
+            return None;
+        }
+        return FUZZY_SCRATCH.with(|cell| {
+            if let Ok(mut scratch) = cell.try_borrow_mut() {
+                fuzzy_match_ascii_with_scratch(qb, cb, &mut scratch)
+            } else {
+                let mut scratch = FuzzyScratch::default();
+                fuzzy_match_ascii_with_scratch(qb, cb, &mut scratch)
+            }
+        });
+    }
+
+    if !unicode_is_subsequence(query, candidate) {
+        return None;
+    }
+
+    FUZZY_SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            fuzzy_match_unicode_with_scratch(query, candidate, &mut scratch)
+        } else {
+            let mut scratch = FuzzyScratch::default();
+            fuzzy_match_unicode_with_scratch(query, candidate, &mut scratch)
+        }
+    })
+}
+
+fn fuzzy_match_ascii_with_scratch(
+    qb: &[u8],
+    cb: &[u8],
+    scratch: &mut FuzzyScratch,
+) -> Option<FuzzyMatch> {
+    let qlen = qb.len();
+    let clen = cb.len();
     if qlen == 0 || qlen > clen {
         return None;
     }
 
     const NEG_INF: i64 = i64::MIN / 2;
-    let mut dp: Vec<Vec<i64>> = vec![vec![NEG_INF; clen]; qlen];
-    let mut back: Vec<Vec<usize>> = vec![vec![usize::MAX; clen]; qlen];
-
-    for j in 0..clen {
-        if c_lower[j] == q[0] {
-            dp[0][j] = char_score(j, None, &c_orig);
-        }
+    if scratch.prev_dp.len() < clen {
+        scratch.prev_dp.resize(clen, NEG_INF);
     }
-    for i in 1..qlen {
+    if scratch.curr_dp.len() < clen {
+        scratch.curr_dp.resize(clen, NEG_INF);
+    }
+    let back_needed = qlen * clen;
+    if scratch.back.len() < back_needed {
+        scratch.back.resize(back_needed, usize::MAX);
+    }
+
+    let prev_dp = &mut scratch.prev_dp[..clen];
+    let curr_dp = &mut scratch.curr_dp[..clen];
+    let back = &mut scratch.back[..back_needed];
+
+    let q0 = qb[0];
+    for j in 0..clen {
+        prev_dp[j] = if cb[j].eq_ignore_ascii_case(&q0) {
+            ascii_char_score(j, None, cb)
+        } else {
+            NEG_INF
+        };
+    }
+
+    for (i, &qi) in qb.iter().enumerate().skip(1) {
         let mut running_best = NEG_INF;
         let mut running_best_k = usize::MAX;
+        let row_offset = i * clen;
         for j in 0..clen {
-            if j > 0 && dp[i - 1][j - 1] > running_best {
-                running_best = dp[i - 1][j - 1];
+            if j > 0 && prev_dp[j - 1] > running_best {
+                running_best = prev_dp[j - 1];
                 running_best_k = j - 1;
             }
-            if c_lower[j] != q[i] || running_best <= NEG_INF {
-                continue;
+            if cb[j].eq_ignore_ascii_case(&qi) && running_best > NEG_INF {
+                curr_dp[j] = running_best + ascii_char_score(j, Some(running_best_k), cb);
+                back[row_offset + j] = running_best_k;
+            } else {
+                curr_dp[j] = NEG_INF;
             }
-            dp[i][j] = running_best + char_score(j, Some(running_best_k), &c_orig);
-            back[i][j] = running_best_k;
         }
+        prev_dp.copy_from_slice(curr_dp);
     }
 
-    let (best_score, best_j) = (0..clen)
-        .filter(|&j| dp[qlen - 1][j] > NEG_INF)
-        .map(|j| (dp[qlen - 1][j], j))
-        .max_by_key(|(score, _)| *score)?;
+    let mut best_score = NEG_INF;
+    let mut best_j = usize::MAX;
+    for (j, &score) in prev_dp.iter().enumerate() {
+        // `>=` matches `Iterator::max_by_key`, which breaks ties in favor of
+        // the last maximum element.
+        if score > NEG_INF && (best_j == usize::MAX || score >= best_score) {
+            best_score = score;
+            best_j = j;
+        }
+    }
+    if best_j == usize::MAX {
+        return None;
+    }
 
     let mut indices = vec![0usize; qlen];
     let mut j = best_j;
     for i in (0..qlen).rev() {
         indices[i] = j;
         if i > 0 {
-            j = back[i][j];
+            j = back[i * clen + j];
         }
     }
     Some(FuzzyMatch {
         score: best_score,
         indices,
     })
+}
+
+fn fuzzy_match_unicode_with_scratch(
+    query: &str,
+    candidate: &str,
+    scratch: &mut FuzzyScratch,
+) -> Option<FuzzyMatch> {
+    scratch.q_chars.clear();
+    scratch
+        .q_chars
+        .extend(query.chars().flat_map(char::to_lowercase));
+    scratch.c_lower.clear();
+    scratch.c_orig.clear();
+    scratch.c_orig_idx.clear();
+    // Map each lowered char back to its source character and char offset so
+    // case-expanding characters (e.g. 'İ' -> 'i' + '\u{0307}') keep `c_orig`
+    // aligned with `c_lower` (never panicking out of bounds) and yield valid
+    // char indices into `candidate`.
+    for (orig_ix, ch) in candidate.chars().enumerate() {
+        for lc in ch.to_lowercase() {
+            scratch.c_lower.push(lc);
+            scratch.c_orig.push(ch);
+            scratch.c_orig_idx.push(orig_ix);
+        }
+    }
+
+    let qlen = scratch.q_chars.len();
+    let clen = scratch.c_lower.len();
+    if qlen == 0 || qlen > clen {
+        return None;
+    }
+
+    const NEG_INF: i64 = i64::MIN / 2;
+    if scratch.prev_dp.len() < clen {
+        scratch.prev_dp.resize(clen, NEG_INF);
+    }
+    if scratch.curr_dp.len() < clen {
+        scratch.curr_dp.resize(clen, NEG_INF);
+    }
+    let back_needed = qlen * clen;
+    if scratch.back.len() < back_needed {
+        scratch.back.resize(back_needed, usize::MAX);
+    }
+
+    let q = &scratch.q_chars[..qlen];
+    let c_lower = &scratch.c_lower[..clen];
+    let c_orig = &scratch.c_orig[..clen];
+    let c_orig_idx = &scratch.c_orig_idx[..clen];
+    let prev_dp = &mut scratch.prev_dp[..clen];
+    let curr_dp = &mut scratch.curr_dp[..clen];
+    let back = &mut scratch.back[..back_needed];
+
+    for j in 0..clen {
+        prev_dp[j] = if c_lower[j] == q[0] {
+            char_score(j, None, c_orig)
+        } else {
+            NEG_INF
+        };
+    }
+    for (i, &qi) in q.iter().enumerate().skip(1) {
+        let mut running_best = NEG_INF;
+        let mut running_best_k = usize::MAX;
+        let row_offset = i * clen;
+        for j in 0..clen {
+            if j > 0 && prev_dp[j - 1] > running_best {
+                running_best = prev_dp[j - 1];
+                running_best_k = j - 1;
+            }
+            if c_lower[j] == qi && running_best > NEG_INF {
+                curr_dp[j] = running_best + char_score(j, Some(running_best_k), c_orig);
+                back[row_offset + j] = running_best_k;
+            } else {
+                curr_dp[j] = NEG_INF;
+            }
+        }
+        prev_dp.copy_from_slice(curr_dp);
+    }
+
+    let mut best_score = NEG_INF;
+    let mut best_j = usize::MAX;
+    for (j, &score) in prev_dp.iter().enumerate() {
+        if score > NEG_INF && (best_j == usize::MAX || score >= best_score) {
+            best_score = score;
+            best_j = j;
+        }
+    }
+    if best_j == usize::MAX {
+        return None;
+    }
+
+    let mut indices = vec![0usize; qlen];
+    let mut j = best_j;
+    for i in (0..qlen).rev() {
+        indices[i] = c_orig_idx[j];
+        if i > 0 {
+            j = back[i * clen + j];
+        }
+    }
+    indices.dedup();
+    Some(FuzzyMatch {
+        score: best_score,
+        indices,
+    })
+}
+
+/// ASCII counterpart to [`char_score`], operating directly on UTF-8 bytes
+/// without building `Vec<char>` copies.
+#[inline]
+fn ascii_char_score(j: usize, prev: Option<usize>, bytes: &[u8]) -> i64 {
+    let is_boundary = j == 0
+        || matches!(bytes[j - 1], b'/' | b'-' | b'_' | b'.' | b' ')
+        || (bytes[j - 1].is_ascii_lowercase() && bytes[j].is_ascii_uppercase());
+    let mut score = BASE + if is_boundary { BOUNDARY_BONUS } else { 0 };
+    score += match prev {
+        Some(p) if j == p + 1 => CONSECUTIVE_BONUS,
+        Some(p) => -((j - p - 1) as i64),
+        None => -(j as i64),
+    };
+    score
 }
 
 /// The score contribution of matching a single character at position `j`,
@@ -464,13 +708,19 @@ pub struct PaletteState {
     // for the same convention.
     _input_sub: Subscription,
     /// Index into the *flat* result list `compute_results` produces
-    /// (worktrees then commands) — recomputed at render time, not stored,
-    /// so this is the only piece of navigation state that persists between
-    /// keystrokes.
+    /// (worktrees then commands).
     pub highlighted: usize,
     /// The results column's own scroll position — `ui::scrollbar` needs a
     /// handle that survives across renders.
     scroll: ScrollHandle,
+    /// Cached `compute_results` output so mouse hover, ↑/↓ navigation, and
+    /// unrelated repaints never re-run fuzzy matching unless the query or
+    /// `WtmApp::rows_version` actually changed.
+    cached_rows_version: u64,
+    cached_query: SharedString,
+    cached_results: Vec<PaletteEntry>,
+    cached_worktree_count: usize,
+    cache_valid: bool,
 }
 
 impl PaletteState {
@@ -479,7 +729,8 @@ impl PaletteState {
         // `ui::popover` card's own well — a borderless inset well — rather
         // than drawing a second box of its own — see
         // `TextInput::borderless`'s doc.
-        let input = cx.new(|cx| TextInput::new("Search worktrees and commands…", cx).borderless());
+        let input =
+            cx.new(|cx| TextInput::new("Search worktrees and commands…", window, cx).borderless());
         let sub = cx.subscribe_in(&input, window, {
             // Only ever calls back through `WtmApp`'s own `pub(crate)`
             // methods, never reaches into its fields directly — the same
@@ -510,7 +761,41 @@ impl PaletteState {
             _input_sub: sub,
             highlighted: 0,
             scroll: ScrollHandle::new(),
+            cached_rows_version: 0,
+            cached_query: SharedString::default(),
+            cached_results: Vec::new(),
+            cached_worktree_count: 0,
+            cache_valid: false,
         }
+    }
+
+    /// Ensure the cached result list matches `(rows_version, current query)`.
+    pub(crate) fn ensure_results(&mut self, rows_version: u64, rows: &[WorktreeInfo], cx: &App) {
+        let query = self.input.read(cx).value();
+        if self.cache_valid
+            && self.cached_rows_version == rows_version
+            && self.cached_query.as_ref() == query
+        {
+            return;
+        }
+        let results = compute_results(query, rows);
+        let worktree_count = results
+            .iter()
+            .take_while(|e| matches!(e, PaletteEntry::Worktree { .. }))
+            .count();
+        self.cached_rows_version = rows_version;
+        self.cached_query = SharedString::from(query.to_string());
+        self.cached_results = results;
+        self.cached_worktree_count = worktree_count;
+        self.cache_valid = true;
+    }
+
+    pub(crate) fn cached_results(&self) -> &[PaletteEntry] {
+        &self.cached_results
+    }
+
+    pub(crate) fn cached_worktree_count(&self) -> usize {
+        self.cached_worktree_count
     }
 
     /// Scroll `self.scroll` so the currently highlighted result is inside
@@ -541,19 +826,19 @@ impl PaletteState {
 /// section always reflects whatever the list is currently showing,
 /// including a background reload that lands while the palette is open.
 pub fn render(
-    state: &PaletteState,
+    state: &mut PaletteState,
+    rows_version: u64,
     rows: &[WorktreeInfo],
     theme: &Theme,
     cx: &mut Context<WtmApp>,
 ) -> AnyElement {
-    let query = state.input.read(cx).value().to_string();
-    let results = compute_results(&query, rows);
+    state.ensure_results(rows_version, rows, cx);
+    let results = state.cached_results();
+    let worktree_count = state.cached_worktree_count();
     let highlighted = state.highlighted.min(results.len().saturating_sub(1));
 
-    let (worktree_entries, command_entries): (Vec<(usize, &PaletteEntry)>, Vec<_>) = results
-        .iter()
-        .enumerate()
-        .partition(|(_, e)| matches!(e, PaletteEntry::Worktree { .. }));
+    let worktree_entries = &results[..worktree_count];
+    let command_entries = &results[worktree_count..];
 
     let results_list = div()
         .id("palette-results")
@@ -569,7 +854,8 @@ pub fn render(
             this.children(
                 worktree_entries
                     .iter()
-                    .map(|(ix, e)| render_entry(*ix, e, *ix == highlighted, theme, cx)),
+                    .enumerate()
+                    .map(|(ix, e)| render_entry(ix, e, ix == highlighted, theme, cx)),
             )
         })
         // No "Worktrees" / "Commands" eyebrow labels: a hairline divider
@@ -588,11 +874,10 @@ pub fn render(
             },
         )
         .when(!command_entries.is_empty(), |this| {
-            this.children(
-                command_entries
-                    .iter()
-                    .map(|(ix, e)| render_entry(*ix, e, *ix == highlighted, theme, cx)),
-            )
+            this.children(command_entries.iter().enumerate().map(|(offset, e)| {
+                let ix = worktree_count + offset;
+                render_entry(ix, e, ix == highlighted, theme, cx)
+            }))
         })
         .when(results.is_empty(), |this| {
             // A one-line empty state, not the full icon+headline
@@ -964,5 +1249,203 @@ mod tests {
     fn results_scroll_child_index_is_none_when_out_of_range() {
         assert_eq!(results_scroll_child_index(2, 1, 3), None);
         assert_eq!(results_scroll_child_index(0, 0, 0), None);
+    }
+
+    /// Reference 2D-Vec DP implementation (the original algorithm) used to
+    /// verify exact scoring and index parity + measure the speedup of the
+    /// zero-alloc pre-filter and flat 1D DP.
+    fn reference_fuzzy_match(query: &str, candidate: &str) -> Option<FuzzyMatch> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Some(FuzzyMatch {
+                score: 0,
+                indices: Vec::new(),
+            });
+        }
+        let q: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+        let c_lower: Vec<char> = candidate.chars().flat_map(char::to_lowercase).collect();
+        let c_orig: Vec<char> = candidate.chars().collect();
+        let qlen = q.len();
+        let clen = c_lower.len();
+        if qlen == 0 || qlen > clen {
+            return None;
+        }
+        const NEG_INF: i64 = i64::MIN / 2;
+        let mut dp: Vec<Vec<i64>> = vec![vec![NEG_INF; clen]; qlen];
+        let mut back: Vec<Vec<usize>> = vec![vec![usize::MAX; clen]; qlen];
+        for j in 0..clen {
+            if c_lower[j] == q[0] {
+                dp[0][j] = char_score(j, None, &c_orig);
+            }
+        }
+        for i in 1..qlen {
+            let mut running_best = NEG_INF;
+            let mut running_best_k = usize::MAX;
+            for j in 0..clen {
+                if j > 0 && dp[i - 1][j - 1] > running_best {
+                    running_best = dp[i - 1][j - 1];
+                    running_best_k = j - 1;
+                }
+                if c_lower[j] != q[i] || running_best <= NEG_INF {
+                    continue;
+                }
+                dp[i][j] = running_best + char_score(j, Some(running_best_k), &c_orig);
+                back[i][j] = running_best_k;
+            }
+        }
+        let (best_score, best_j) = (0..clen)
+            .filter(|&j| dp[qlen - 1][j] > NEG_INF)
+            .map(|j| (dp[qlen - 1][j], j))
+            .max_by_key(|(score, _)| *score)?;
+        let mut indices = vec![0usize; qlen];
+        let mut j = best_j;
+        for i in (0..qlen).rev() {
+            indices[i] = j;
+            if i > 0 {
+                j = back[i][j];
+            }
+        }
+        Some(FuzzyMatch {
+            score: best_score,
+            indices,
+        })
+    }
+
+    #[test]
+    fn case_expanding_unicode_never_panics_and_returns_valid_char_indices() {
+        // 'İ' (U+0130) expands to two chars on `.to_lowercase()` ('i' + U+0307),
+        // making `c_lower` longer than `candidate.chars()`.
+        let candidate = "İstanbul";
+        let char_count = candidate.chars().count();
+
+        for query in ["İ", "İstanbul", "istanbul", "bul", "İb"] {
+            let m = fuzzy_match(query, candidate)
+                .unwrap_or_else(|| panic!("expected {query:?} to match {candidate:?}"));
+            assert!(fuzzy_is_match(query, candidate));
+            assert!(!m.indices.is_empty());
+            for w in m.indices.windows(2) {
+                assert!(
+                    w[0] < w[1],
+                    "indices must strictly increase: {:?}",
+                    m.indices
+                );
+            }
+            assert!(
+                *m.indices.last().unwrap() < char_count,
+                "index out of candidate char bounds for {query:?}: {:?}",
+                m.indices
+            );
+        }
+        assert_eq!(indices_of("İ", candidate), vec![0]);
+        assert_eq!(indices_of("bul", candidate), vec![5, 6, 7]);
+    }
+
+    #[test]
+    fn fuzzy_match_exact_parity_with_reference_dp() {
+        let candidates = [
+            "main",
+            "t3code/migrate-wtm-to-gpui-app",
+            "New Worktree",
+            "aabb",
+            "ab--------",
+            "a--------b",
+            "camelCaseIdentifier",
+            "feature/auth-oauth2-refresh-token",
+            "origin/release/2026.04-hotfix",
+            "cafe\u{e9}-branch",
+            "功能/日本語-branch",
+            "zzazzz",
+            "zzzzza",
+            "",
+        ];
+        let queries = [
+            "",
+            "   ",
+            "a",
+            "ab",
+            "mwg",
+            "nw",
+            "CCI",
+            "auth2",
+            "xyz",
+            "rel26hf",
+            "café",
+            "日本語",
+            "longquerylongerthancandidate",
+        ];
+        for query in queries {
+            for candidate in candidates {
+                let expected = reference_fuzzy_match(query, candidate);
+                let actual = fuzzy_match(query, candidate);
+                assert_eq!(
+                    actual, expected,
+                    "parity mismatch for query={query:?} candidate={candidate:?}"
+                );
+                assert_eq!(
+                    fuzzy_is_match(query, candidate),
+                    expected.is_some(),
+                    "fuzzy_is_match mismatch for query={query:?} candidate={candidate:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fuzzy_match_benchmark_500_candidates_matches_and_speeds_up() {
+        let candidates: Vec<String> = (0..500)
+            .map(|i| match i % 5 {
+                0 => format!("feature/team-{}/implement-service-worker-{i}", i % 17),
+                1 => format!("bugfix/issue-{i}-fix-metal-shader-cache"),
+                2 => format!("origin/release/v{}.{}-patch", i / 50, i % 50),
+                3 => format!("chore/deps-update-gpui-crate-{i}"),
+                _ => format!("t3code/migrate-wtm-to-gpui-app-{i}"),
+            })
+            .collect();
+        let queries = ["mwg", "shader", "oauth-missing", "v3", "gpui-42"];
+
+        // Verify exact parity across all 500 candidates * 5 queries.
+        for &query in &queries {
+            for c in &candidates {
+                assert_eq!(fuzzy_match(query, c), reference_fuzzy_match(query, c));
+            }
+        }
+
+        // Measure reference vs optimized over 50 iterations of 500 candidates * 5 queries.
+        let rounds = 50;
+        let t0 = std::time::Instant::now();
+        let mut ref_hits = 0usize;
+        for _ in 0..rounds {
+            for &query in &queries {
+                for c in &candidates {
+                    if let Some(m) = reference_fuzzy_match(query, c) {
+                        ref_hits += m.indices.len();
+                    }
+                }
+            }
+        }
+        let ref_elapsed = t0.elapsed();
+
+        let t1 = std::time::Instant::now();
+        let mut opt_hits = 0usize;
+        for _ in 0..rounds {
+            for &query in &queries {
+                for c in &candidates {
+                    if let Some(m) = fuzzy_match(query, c) {
+                        opt_hits += m.indices.len();
+                    }
+                }
+            }
+        }
+        let opt_elapsed = t1.elapsed();
+
+        assert_eq!(opt_hits, ref_hits);
+        let speedup = ref_elapsed.as_secs_f64() / opt_elapsed.as_secs_f64().max(1e-9);
+        eprintln!(
+            "fuzzy_match 500x5 ({rounds} rounds): ref={ref_elapsed:?} opt={opt_elapsed:?} ({speedup:.1}x)"
+        );
+        assert!(
+            opt_elapsed < ref_elapsed,
+            "optimized fuzzy_match ({opt_elapsed:?}) should beat reference 2D-Vec DP ({ref_elapsed:?})"
+        );
     }
 }

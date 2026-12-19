@@ -568,6 +568,20 @@ fn remote_name(upstream: Option<&str>) -> Option<&str> {
 /// screen. Grapheme clusters are the smallest unit that's always safe to
 /// cut between.
 pub(crate) fn truncate_path_tail(path: &str, max_chars: usize) -> String {
+    // Fast path for plain ASCII without `\r` (avoiding CRLF which forms a
+    // single extended grapheme cluster): every byte is one grapheme cluster,
+    // so we skip two Unicode segmentation passes on 99.9% of paths.
+    if path.is_ascii() && !path.as_bytes().contains(&b'\r') {
+        if path.len() <= max_chars {
+            return path.to_string();
+        }
+        let tail_len = max_chars.saturating_sub(1); // room for the leading ellipsis
+        let tail = &path[path.len() - tail_len..];
+        let mut out = String::with_capacity('…'.len_utf8() + tail.len());
+        out.push('…');
+        out.push_str(tail);
+        return out;
+    }
     let len = path.graphemes(true).count();
     if len <= max_chars {
         return path.to_string();
@@ -591,6 +605,17 @@ pub(crate) fn truncate_path_tail(path: &str, max_chars: usize) -> String {
 /// Grapheme-cluster-safe, for the same reason [`truncate_path_tail`] is —
 /// see its doc.
 pub(crate) fn truncate_tail(s: &str, max_chars: usize) -> String {
+    if s.is_ascii() && !s.as_bytes().contains(&b'\r') {
+        if s.len() <= max_chars {
+            return s.to_string();
+        }
+        let head_len = max_chars.saturating_sub(1); // room for the trailing ellipsis
+        let head = &s[..head_len];
+        let mut out = String::with_capacity(head.len() + '…'.len_utf8());
+        out.push_str(head);
+        out.push('…');
+        return out;
+    }
     let len = s.graphemes(true).count();
     if len <= max_chars {
         return s.to_string();

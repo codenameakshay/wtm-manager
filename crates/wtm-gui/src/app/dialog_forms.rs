@@ -26,28 +26,37 @@ impl WtmApp {
             self.dialog = None;
             return None;
         }
-        match self.dialog.as_ref()? {
+        match self.dialog.as_mut()? {
             Dialog::Create(state) => {
-                let repo = self.active.as_ref()?;
-                Some(self.render_create_dialog(state, repo, &theme, cx))
+                let repo_name = self.active.as_ref()?.name().to_string();
+                Some(Self::render_create_dialog(state, &repo_name, &theme, cx))
             }
-            Dialog::Remove(state) => Some(self.render_remove_dialog(state, &theme, cx)),
-            Dialog::Prune(state) => Some(self.render_prune_dialog(state, &theme, cx)),
+            Dialog::Remove(state) => Some(Self::render_remove_dialog(
+                state,
+                &self.dialog_safe_focus,
+                &theme,
+                cx,
+            )),
+            Dialog::Prune(state) => Some(Self::render_prune_dialog(
+                state,
+                &self.dialog_safe_focus,
+                &theme,
+                cx,
+            )),
         }
     }
 
     fn render_create_dialog(
-        &self,
-        state: &CreateState,
-        repo: &OpenRepo,
+        state: &mut CreateState,
+        repo_name: &str,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let body: AnyElement = match &state.phase {
-            CreatePhase::Form => self.render_create_form(state, theme, cx).into_any_element(),
-            CreatePhase::Progress(progress) => self
-                .render_create_progress(progress, theme, cx)
-                .into_any_element(),
+            CreatePhase::Form => Self::render_create_form(state, theme, cx).into_any_element(),
+            CreatePhase::Progress(progress) => {
+                Self::render_create_progress(progress, theme, cx).into_any_element()
+            }
         };
 
         let card = ui::modal_card(440.0, theme)
@@ -60,7 +69,7 @@ impl WtmApp {
             .on_key_down(cx.listener(WtmApp::on_create_dialog_key_down))
             .child(ui::modal_header(
                 "New Worktree",
-                Some(&format!("in {}", repo.name())),
+                Some(&format!("in {repo_name}")),
                 theme,
             ))
             .child(body);
@@ -69,14 +78,14 @@ impl WtmApp {
     }
 
     fn render_create_form(
-        &self,
-        state: &CreateState,
+        state: &mut CreateState,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let query = state.branch_input.read(cx).value().to_string();
-        let filtered = dialogs::filter_branches(&state.branches, &query);
-        let can_submit = !query.trim().is_empty();
+        state.ensure_branch_cache(cx);
+        let can_submit = !state.branch_input.read(cx).value().trim().is_empty();
+        let base_field = Self::render_base_field(state, theme, cx);
+        let filtered = state.cached_branch_indices();
 
         div()
             .flex()
@@ -85,7 +94,7 @@ impl WtmApp {
             .px(px(SPACE_16))
             .py(px(SPACE_12))
             .child(labeled_field("Branch", state.branch_input.clone(), theme))
-            .child(self.render_base_field(state, theme, cx))
+            .child(base_field)
             .child(
                 div()
                     .id("create-branch-list")
@@ -101,7 +110,8 @@ impl WtmApp {
                     } else {
                         filtered
                             .iter()
-                            .map(|branch| {
+                            .map(|&ix| {
+                                let branch = &state.branches[ix];
                                 let row = dialogs::render_branch_row(branch, theme);
                                 if branch.is_checked_out {
                                     ui::disabled(row).into_any_element()
@@ -177,15 +187,15 @@ impl WtmApp {
     /// `state.base_picker_open` is true, the floating ref picker directly
     /// beneath it.
     fn render_base_field(
-        &self,
-        state: &CreateState,
+        state: &mut CreateState,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let picker = state
+            .base_picker_open
+            .then(|| Self::render_base_picker(state, theme, cx));
         labeled_field("Base", state.base_input.clone(), theme)
-            .when(state.base_picker_open, |this| {
-                this.child(self.render_base_picker(state, theme, cx))
-            })
+            .when_some(picker, |this, picker| this.child(picker))
     }
 
     /// The Base field's ref picker itself: `ui::popover` — the same
@@ -209,13 +219,12 @@ impl WtmApp {
     /// deliberate compromise over the reference design's true floating
     /// overlay, traded for a z-order bug this dialog cannot end up with.
     fn render_base_picker(
-        &self,
-        state: &CreateState,
+        state: &mut CreateState,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let query = state.base_input.read(cx).value().to_string();
-        let filtered = dialogs::filter_refs(&state.base_refs, &query);
+        state.ensure_ref_cache(cx);
+        let filtered = state.cached_ref_indices();
         let highlighted = dialogs::clamp_highlight(state.base_picker_highlight, filtered.len());
 
         ui::popover(theme)
@@ -237,7 +246,8 @@ impl WtmApp {
                 filtered
                     .iter()
                     .enumerate()
-                    .map(|(ix, r)| {
+                    .map(|(ix, &ref_ix)| {
+                        let r = &state.base_refs[ref_ix];
                         let name = r.name.clone();
                         dialogs::render_ref_row(r, ix == highlighted, theme)
                             // Not a Tab stop: this list is arrow-key
@@ -273,7 +283,6 @@ impl WtmApp {
     }
 
     fn render_create_progress(
-        &self,
         progress: &ProgressState,
         theme: &Theme,
         cx: &mut Context<Self>,
@@ -333,11 +342,10 @@ impl WtmApp {
                     theme,
                 )),
             })
-            .child(self.render_create_progress_footer(progress, theme, cx))
+            .child(Self::render_create_progress_footer(progress, theme, cx))
     }
 
     fn render_create_progress_footer(
-        &self,
         progress: &ProgressState,
         theme: &Theme,
         cx: &mut Context<Self>,
@@ -382,8 +390,8 @@ impl WtmApp {
     }
 
     fn render_remove_dialog(
-        &self,
         state: &RemoveState,
+        dialog_safe_focus: &FocusHandle,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -470,7 +478,7 @@ impl WtmApp {
             // has no text field, so Cancel (never the destructive Remove
             // button) is where focus lands.
             ui::button("remove-cancel", "Cancel", ButtonVariant::Secondary, theme)
-                .track_focus(&self.dialog_safe_focus)
+                .track_focus(dialog_safe_focus)
                 .on_click(cx.listener(|this, _, window, cx| this.close_dialog(window, cx))),
         );
         if !is_main {
@@ -499,8 +507,8 @@ impl WtmApp {
     }
 
     fn render_prune_dialog(
-        &self,
         state: &PruneState,
+        dialog_safe_focus: &FocusHandle,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -581,7 +589,7 @@ impl WtmApp {
                     // the Remove dialog's own Cancel button — see its
                     // comment.
                     ui::button("prune-cancel", "Cancel", ButtonVariant::Secondary, theme)
-                        .track_focus(&self.dialog_safe_focus)
+                        .track_focus(dialog_safe_focus)
                         .on_click(cx.listener(|this, _, window, cx| this.close_dialog(window, cx))),
                 );
                 let confirm = ui::button("prune-confirm", "Prune", ButtonVariant::Danger, theme);

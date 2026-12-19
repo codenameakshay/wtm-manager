@@ -46,6 +46,8 @@ impl WtmApp {
     /// write failure is surfaced: a papercut worth telling the user about,
     /// never a reason to interrupt what they were doing.
     pub(super) fn save_prefs(&mut self) {
+        self.prefs_save_gen.fetch_add(1, Ordering::AcqRel);
+        let _guard = PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if let Err(e) = prefs::save(&self.prefs) {
             self.set_status(format!("could not save preferences: {e}"), true);
         }
@@ -130,6 +132,7 @@ impl WtmApp {
         if self.overlay_open() {
             return;
         }
+        self.settings_config_paths = settings::ConfigPathsStatus::probe(self.active.as_ref());
         self.settings_open = true;
         cx.notify();
     }
@@ -461,21 +464,38 @@ impl WtmApp {
 
     /// Forget every sidebar entry whose folder is gone. Never touches disk.
     pub(super) fn forget_missing_repos(&mut self, cx: &mut Context<Self>) {
-        let mut reg = registry::load();
-        let before = reg.entries();
-        let n = reg.forget_missing();
+        let (before, n, save_res, after) = {
+            let _guard = PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut reg = registry::load();
+            let before = reg.entries();
+            let n = reg.forget_missing();
+            if n == 0 {
+                (before, 0, Ok(()), Vec::new())
+            } else {
+                let after = reg.entries();
+                for entry in &before {
+                    if !after.iter().any(|kept| kept.path == entry.path) {
+                        bump_forgotten_gen(&entry.path);
+                    }
+                }
+                let res = registry::save(&reg);
+                (before, n, res, after)
+            }
+        };
         if n == 0 {
             self.set_info("no missing repositories in the sidebar", cx);
             return;
         }
-        match registry::save(&reg) {
+        match save_res {
             Ok(()) => {
-                let after = reg.entries();
                 let removed: Vec<RepoEntry> = before
                     .into_iter()
                     .filter(|entry| !after.iter().any(|kept| kept.path == entry.path))
                     .collect();
                 self.repos = sidebar_sorted(after);
+                self.missing_repos
+                    .retain(|path| self.repos.iter().any(|entry| &entry.path == path));
+                self.refresh_missing_repos(cx);
                 // `prefs.recent_commands` is the single store for Run
                 // Command suggestions (see `WtmApp`'s doc) — a repository
                 // whose folder is gone can never be opened again, so its
@@ -511,11 +531,29 @@ impl WtmApp {
     /// Drop `path` from the sidebar registry. Never touches the filesystem —
     /// see `wtm::registry::Registry::forget`'s own doc on that guarantee.
     fn forget_repo(&mut self, path: &Path, cx: &mut Context<Self>) {
-        let mut reg = registry::load();
-        if reg.forget(path) {
-            match registry::save(&reg) {
+        let had_in_memory = self.repos.iter().any(|entry| entry.path == path);
+        let outcome = {
+            let _guard = PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            bump_forgotten_gen(path);
+            let mut reg = registry::load();
+            if reg.forget(path) {
+                Some((registry::save(&reg), Some(reg.entries())))
+            } else if had_in_memory {
+                Some((Ok(()), None))
+            } else {
+                None
+            }
+        };
+        if let Some((save_res, entries)) = outcome {
+            match save_res {
                 Ok(()) => {
-                    self.repos = sidebar_sorted(reg.entries());
+                    if let Some(entries) = entries {
+                        self.repos = sidebar_sorted(entries);
+                    } else {
+                        self.repos.retain(|entry| entry.path != path);
+                    }
+                    self.missing_repos.remove(path);
+                    self.refresh_missing_repos(cx);
                     if self.prefs.recent_commands.remove(path).is_some() {
                         self.save_prefs();
                     }

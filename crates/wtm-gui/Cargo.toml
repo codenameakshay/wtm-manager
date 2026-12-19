@@ -12,6 +12,15 @@ publish = false
 name = "wtm-gui"
 path = "src/main.rs"
 
+[features]
+default = ["runtime-shaders"]
+# Compiles Metal shaders at app startup instead of at build time so local
+# `cargo build`/`cargo test` and CI work on a stock Xcode install without
+# the downloadable MetalToolchain component. Release macOS bundles disable
+# default features (`--no-default-features`) when `xcrun -f metal` is
+# available so gpui embeds precompiled `shaders.metallib`.
+runtime-shaders = ["gpui/runtime_shaders"]
+
 [dependencies]
 # All git and worktree logic is reused from the CLI crate; this crate only
 # renders it and routes input.
@@ -22,14 +31,12 @@ anyhow = "1.0.104"
 # branches directly via git2 (cheap reads only — mutations still go through
 # `wtm::gitcmd`/the shared cores).
 git2 = { version = "0.21.0", default-features = false }
-# `runtime_shaders` compiles the Metal shaders at app startup instead of at
-# build time. Xcode 26 moved the `metal` compiler into a separately
-# downloadable component (`xcodebuild -downloadComponent MetalToolchain`), and
-# without it a build-time compile fails outright. Runtime compilation costs a
-# few milliseconds on first window open and keeps the build working on a
-# stock Xcode install. Drop this feature once the toolchain is present
-# everywhere the app is built, including CI.
-gpui = { version = "0.2.2", features = ["runtime_shaders"] }
+# Metal shaders default to runtime compilation via the `runtime-shaders`
+# feature above so builds work on stock Xcode installs without the separate
+# MetalToolchain component. Release macOS bundles pass `--no-default-features`
+# when `xcrun -f metal` is available so gpui precompiles `shaders.metallib`
+# into the binary and skips cold Metal compilation on first window open.
+gpui = "0.2.2"
 # Live refresh: watch each repo's .git directory so worktrees created or
 # switched outside the app show up without a manual reload.
 notify = "8.2.0"
@@ -48,10 +55,11 @@ unicode-segmentation = "1.13"
 [dev-dependencies]
 tempfile = "3.27.0"
 # Headless integration-test harness only: `TestAppContext`, `#[gpui::test]`,
-# and the input/window simulation helpers. Dev-dependency only (matching the
-# normal dependency's `runtime_shaders` feature) so release builds never pull
-# in test scaffolding — see `crates/wtm-gui/src/app/integration_tests.rs`.
-gpui = { version = "0.2.2", features = ["runtime_shaders", "test-support"] }
+# and the input/window simulation helpers. Dev-dependency only so release
+# builds never pull in test scaffolding — see
+# `crates/wtm-gui/src/app/integration_tests.rs`. Shader mode is inherited
+# from `[features]` above (`runtime-shaders` by default).
+gpui = { version = "0.2.2", features = ["test-support"] }
 
 # Drives `cargo deb -p wtm-gui`, which builds usr/bin/wtm-gui.deb for Debian
 # and Ubuntu. See scripts/README.md for the full workflow; this section only

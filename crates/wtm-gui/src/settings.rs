@@ -62,12 +62,38 @@ pub struct ShortcutMeta {
     pub label: &'static str,
 }
 
+/// Snapshot of the optional config files' existence probed once when opening
+/// the Settings sheet, so `settings::render` never calls `Path::exists()` on
+/// every repaint/scroll/keystroke frame.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConfigPathsStatus {
+    pub global: Option<(PathBuf, bool)>,
+    pub repo: Option<(PathBuf, bool)>,
+}
+
+impl ConfigPathsStatus {
+    /// Probe the global and (optional) repository config files once.
+    pub fn probe(repo: Option<&OpenRepo>) -> Self {
+        let global = wtm::config::global_config_path().map(|path| {
+            let exists = path.exists();
+            (path, exists)
+        });
+        let repo = repo.map(|r| {
+            let path = r.ctx.main_root.join(".worktree.toml");
+            let exists = path.exists();
+            (path, exists)
+        });
+        Self { global, repo }
+    }
+}
+
 /// Render the settings sheet: the scrim plus the card. Mirrors the treatment
 /// `crate::app`'s dialog renderers give the create/remove/prune dialogs —
 /// same backdrop, same card, same "click outside or Escape to dismiss".
 pub fn render(
     prefs: &Prefs,
     repo: Option<&OpenRepo>,
+    config_paths: &ConfigPathsStatus,
     terminal_input: Entity<TextInput>,
     scroll: &ScrollHandle,
     theme: &Theme,
@@ -101,7 +127,7 @@ pub fn render(
                 .child(ui::divider(theme))
                 .child(render_terminal_section(terminal_input, theme))
                 .child(ui::divider(theme))
-                .child(render_config_section(repo, theme, cx))
+                .child(render_config_section(repo, config_paths, theme, cx))
                 .child(ui::divider(theme))
                 .child(render_shortcuts_section(theme)),
         )
@@ -194,6 +220,7 @@ fn render_terminal_section(terminal_input: Entity<TextInput>, theme: &Theme) -> 
 
 fn render_config_section(
     repo: Option<&OpenRepo>,
+    config_paths: &ConfigPathsStatus,
     theme: &Theme,
     cx: &mut Context<WtmApp>,
 ) -> impl IntoElement {
@@ -269,7 +296,7 @@ fn render_config_section(
             )),
     };
 
-    section.child(render_config_paths(repo, theme, cx))
+    section.child(render_config_paths(config_paths, theme, cx))
 }
 
 /// The config file(s) the values above were merged from, each with a
@@ -277,27 +304,28 @@ fn render_config_section(
 /// the app never rewrites it") points at something concrete rather than
 /// asking the user to take it on faith.
 fn render_config_paths(
-    repo: Option<&OpenRepo>,
+    config_paths: &ConfigPathsStatus,
     theme: &Theme,
     cx: &mut Context<WtmApp>,
 ) -> impl IntoElement {
     let mut rows = div().flex().flex_col().gap(px(SPACE_4));
-    if let Some(global) = wtm::config::global_config_path() {
+    if let Some((global, exists)) = &config_paths.global {
         rows = rows.child(config_path_row(
             "global-config",
             "Global config",
-            global,
+            global.clone(),
+            *exists,
             "Not created — wtm uses its built-in defaults.",
             theme,
             cx,
         ));
     }
-    if let Some(repo) = repo {
-        let repo_config = repo.ctx.main_root.join(".worktree.toml");
+    if let Some((repo_config, exists)) = &config_paths.repo {
         rows = rows.child(config_path_row(
             "repo-config",
             "Repo config",
-            repo_config,
+            repo_config.clone(),
+            *exists,
             "Not created — run `wtm config init` to add one.",
             theme,
             cx,
@@ -315,11 +343,11 @@ fn config_path_row(
     id: &'static str,
     label: &'static str,
     path: PathBuf,
+    exists: bool,
     missing_note: &'static str,
     theme: &Theme,
     cx: &mut Context<WtmApp>,
 ) -> impl IntoElement {
-    let exists = path.exists();
     // Once the file is gone, "Reveal" would land on its containing folder
     // (via `reveal_in_finder`'s ancestor fallback) rather than the file
     // itself — say so instead of promising a file that isn't there.

@@ -190,6 +190,7 @@ impl WtmApp {
         let closed_settings = self.settings_open;
         self.settings_open = false;
         if closed_settings {
+            self.settings_config_paths = settings::ConfigPathsStatus::default();
             // The Terminal field's `Changed` handler only updates
             // `self.prefs` in memory (see `update_terminal_pref`) so typing
             // doesn't write `gui.json` on every keystroke — persist once
@@ -264,7 +265,7 @@ impl WtmApp {
             }
             state.branches_loading = false;
             match result {
-                Ok(branches) => state.branches = branches,
+                Ok(branches) => state.set_branches(branches),
                 Err(e) => self.set_error(format!("could not list branches: {e}"), cx),
             }
         }
@@ -336,7 +337,7 @@ impl WtmApp {
             }
             state.base_refs_loading = false;
             match result {
-                Ok(refs) => state.base_refs = refs,
+                Ok(refs) => state.set_base_refs(refs),
                 Err(e) => self.set_error(format!("could not list refs: {e}"), cx),
             }
         }
@@ -395,9 +396,11 @@ impl WtmApp {
     /// row Enter would pick.
     pub(super) fn set_base_picker_highlight(&mut self, ix: usize, cx: &mut Context<Self>) {
         if let Some(Dialog::Create(state)) = &mut self.dialog {
-            state.base_picker_highlight = ix;
+            if state.base_picker_highlight != ix {
+                state.base_picker_highlight = ix;
+                cx.notify();
+            }
         }
-        cx.notify();
     }
 
     /// The Base field's `Submit` reaction (Enter). While the picker is
@@ -416,20 +419,28 @@ impl WtmApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(Dialog::Create(state)) = &self.dialog else {
-            return;
+        let picked = {
+            let Some(Dialog::Create(state)) = &mut self.dialog else {
+                return;
+            };
+            if !state.base_picker_open {
+                None
+            } else {
+                state.ensure_ref_cache(cx);
+                let filtered = state.cached_ref_indices();
+                let highlighted =
+                    dialogs::clamp_highlight(state.base_picker_highlight, filtered.len());
+                Some(
+                    filtered
+                        .get(highlighted)
+                        .map(|&ref_ix| state.base_refs[ref_ix].name.clone()),
+                )
+            }
         };
-        if !state.base_picker_open {
-            self.submit_create_dialog(window, cx);
-            return;
-        }
-        let query = state.base_input.read(cx).value().to_string();
-        let filtered = dialogs::filter_refs(&state.base_refs, &query);
-        let highlighted = dialogs::clamp_highlight(state.base_picker_highlight, filtered.len());
-        let picked = filtered.get(highlighted).map(|r| r.name.clone());
         match picked {
-            Some(name) => self.select_base_ref_in_create(name, window, cx),
-            None => self.close_base_picker(cx),
+            None => self.submit_create_dialog(window, cx),
+            Some(Some(name)) => self.select_base_ref_in_create(name, window, cx),
+            Some(None) => self.close_base_picker(cx),
         }
     }
 
@@ -472,23 +483,19 @@ impl WtmApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(Dialog::Create(state)) = &self.dialog else {
-            return;
-        };
-        if !state.base_picker_open {
-            return;
-        }
         let delta = match event.keystroke.key.as_str() {
             "down" => 1,
             "up" => -1,
             _ => return,
         };
-        let query = state.base_input.read(cx).value().to_string();
-        let len = dialogs::filter_refs(&state.base_refs, &query).len();
-
         let Some(Dialog::Create(state)) = &mut self.dialog else {
             return;
         };
+        if !state.base_picker_open {
+            return;
+        }
+        state.ensure_ref_cache(cx);
+        let len = state.cached_ref_indices().len();
         state.base_picker_highlight =
             dialogs::move_highlight(state.base_picker_highlight, delta, len);
         cx.notify();
@@ -978,8 +985,10 @@ impl WtmApp {
 
     pub(crate) fn palette_set_highlight(&mut self, entry_ix: usize, cx: &mut Context<Self>) {
         if let Some(state) = &mut self.palette {
-            state.highlighted = entry_ix;
-            cx.notify();
+            if state.highlighted != entry_ix {
+                state.highlighted = entry_ix;
+                cx.notify();
+            }
         }
     }
 
@@ -989,23 +998,17 @@ impl WtmApp {
     /// `SelectPrev` are no-ops here (`overlay_open` is true while the
     /// palette is open).
     pub(crate) fn palette_move_highlight(&mut self, delta: i32, cx: &mut Context<Self>) {
-        let Some(state) = &self.palette else {
-            return;
-        };
-        let query = state.input.read(cx).value().to_string();
-        let results = palette::compute_results(&query, &self.rows);
-        if results.is_empty() {
-            return;
-        }
-        let worktree_count = results
-            .iter()
-            .filter(|e| matches!(e, palette::PaletteEntry::Worktree { .. }))
-            .count();
-        let command_count = results.len() - worktree_count;
         let Some(state) = &mut self.palette else {
             return;
         };
-        state.highlighted = dialogs::move_highlight(state.highlighted, delta, results.len());
+        state.ensure_results(self.rows_version, &self.rows, cx);
+        let total = state.cached_results().len();
+        if total == 0 {
+            return;
+        }
+        let worktree_count = state.cached_worktree_count();
+        let command_count = total - worktree_count;
+        state.highlighted = dialogs::move_highlight(state.highlighted, delta, total);
         state.scroll_highlighted_into_view(worktree_count, command_count);
         cx.notify();
     }
@@ -1044,26 +1047,27 @@ impl WtmApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(state) = &self.palette else {
-            return;
-        };
-        let query = state.input.read(cx).value().to_string();
-        let Some(entry) = palette::compute_results(&query, &self.rows)
-            .into_iter()
-            .nth(entry_ix)
-        else {
-            return;
+        let chosen = {
+            let Some(state) = &mut self.palette else {
+                return;
+            };
+            state.ensure_results(self.rows_version, &self.rows, cx);
+            match state.cached_results().get(entry_ix) {
+                Some(palette::PaletteEntry::Worktree { row_ix, .. }) => Ok(*row_ix),
+                Some(palette::PaletteEntry::Command { spec, .. }) => Err(spec.id),
+                None => return,
+            }
         };
         self.close_palette(window, cx);
-        match entry {
-            palette::PaletteEntry::Worktree { row_ix, .. } => {
+        match chosen {
+            Ok(row_ix) => {
                 self.select(row_ix, cx);
                 if open_in_editor {
                     self.open_row_in_editor(row_ix, cx);
                 }
             }
-            palette::PaletteEntry::Command { spec, .. } => {
-                self.run_palette_command(spec.id, window, cx);
+            Err(cmd_id) => {
+                self.run_palette_command(cmd_id, window, cx);
             }
         }
     }
@@ -1142,11 +1146,11 @@ impl WtmApp {
         }
     }
 
-    pub(super) fn render_palette(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let Some(state) = &self.palette else {
+    pub(super) fn render_palette(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let Some(state) = &mut self.palette else {
             return div().into_any_element();
         };
-        palette::render(state, &self.rows, theme, cx)
+        palette::render(state, self.rows_version, &self.rows, theme, cx)
     }
 
     // -------------------------------------------------------------
