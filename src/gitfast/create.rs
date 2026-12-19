@@ -134,15 +134,66 @@ pub(crate) fn try_create_worktree(
     });
 
     // --- Begin mutations under RollbackGuard ---
+    // Any I/O or validation error after mutations have started (except
+    // `DestinationExists`) rolls back via `RollbackGuard` and returns
+    // `Fallback` so `git worktree add` retries cleanly.
+    match execute_mutations(
+        ctx,
+        repo,
+        dest,
+        &preview_canon_dest,
+        base_wt_name,
+        mode,
+        &target_commit,
+        target_commit_oid20,
+        upstream_shorthand,
+        &gate,
+        &target,
+        &dir_tree,
+        #[cfg(target_os = "macos")]
+        classification.as_ref(),
+    ) {
+        Ok(outcome) => Ok(outcome),
+        Err(Error::DestinationExists(path)) => Err(Error::DestinationExists(path)),
+        Err(_) => Ok(NativeCreateOutcome::Fallback),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_mutations(
+    ctx: &RepoContext,
+    repo: &git2::Repository,
+    dest: &Path,
+    preview_canon_dest: &Path,
+    base_wt_name: &str,
+    mode: CreateMode<'_>,
+    target_commit: &git2::Commit<'_>,
+    target_commit_oid20: Oid20,
+    upstream_shorthand: Option<&str>,
+    gate: &SafetyGate,
+    target: &TargetTree,
+    dir_tree: &DirTree,
+    #[cfg(target_os = "macos")] classification: Option<&Classification>,
+) -> Result<NativeCreateOutcome> {
     let mut guard = RollbackGuard::new(ctx.git_dir.clone());
 
-    // 1. Allocate unique `<git_dir>/worktrees/<wt_name>` atomically.
+    // 1. Allocate unique `<git_dir>/worktrees/<wt_name>` atomically, and
+    //    immediately protect it with `locked` + `gitdir` so concurrent
+    //    `git worktree prune` / `worktree_prune_native` cannot delete it
+    //    mid-checkout.
     let (wt_name, admin_dir) = allocate_admin_dir(&ctx.git_dir, base_wt_name)?;
     guard.admin_dir = Some(admin_dir.clone());
 
+    let locked_path = admin_dir.join("locked");
+    write_file_bytes(&locked_path, b"initializing\n")?;
+    let mut init_gitdir = Vec::with_capacity(preview_canon_dest.as_os_str().len() + 6);
+    init_gitdir.extend_from_slice(preview_canon_dest.as_os_str().as_bytes());
+    init_gitdir.extend_from_slice(b"/.git\n");
+    write_file_bytes(&admin_dir.join("gitdir"), &init_gitdir)?;
+
     // 2. Create branch ref (and optional upstream tracking) for NewBranch.
     if let CreateMode::NewBranch { branch } = mode {
-        let mut new_branch = match repo.branch(branch, &target_commit, false) {
+        let mut new_branch = match repo.branch(branch, target_commit, false) {
             Ok(b) => b,
             Err(_) => {
                 // D/F conflict, race, or invalid ref: roll back admin_dir and
@@ -161,19 +212,11 @@ pub(crate) fn try_create_worktree(
         }
     }
 
-    // 3. Create destination directory atomically.
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    match fs::create_dir(dest) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            return Err(Error::DestinationExists(dest.to_path_buf()));
-        }
-        Err(e) => return Err(Error::Io(e)),
-    }
+    // 3. Create destination directory atomically, retrying on ENOENT if a
+    //    concurrent rmdir removed an empty parent directory.
+    create_dest_dir_atomic(dest)?;
     guard.dest_dir = Some(dest.to_path_buf());
-    let canon_dest = fs::canonicalize(dest).unwrap_or(preview_canon_dest);
+    let canon_dest = fs::canonicalize(dest).unwrap_or_else(|_| preview_canon_dest.to_path_buf());
 
     // 4. Materialize working tree files (subtree CoW on macOS + ODB writes) and
     //    collect real post-checkout stat metadata for every entry.
@@ -183,14 +226,14 @@ pub(crate) fn try_create_worktree(
     let file_tasks = materialize_tree_macos(
         &ctx.main_root,
         &canon_dest,
-        &dir_tree,
+        dir_tree,
         &target.entries,
-        classification.as_ref(),
+        classification,
         &mut stats,
     )?;
 
     #[cfg(not(target_os = "macos"))]
-    let file_tasks = materialize_tree_generic(&canon_dest, &dir_tree, &target.entries)?;
+    let file_tasks = materialize_tree_generic(&canon_dest, dir_tree, &target.entries)?;
 
     materialize_file_tasks(
         ctx,
@@ -207,7 +250,8 @@ pub(crate) fn try_create_worktree(
         .map(|s| s.ok_or_else(|| Error::Other("missing stat metadata after checkout".into())))
         .collect::<Result<Vec<_>>>()?;
 
-    // 5. Write admin files + binary v2 index + `<dest>/.git`.
+    // 5. Write admin files + binary v2 index + `<dest>/.git`, then remove the
+    //    temporary `locked` guard as the very last step.
     let index_bytes = serialize_index_v2(&target.entries, &final_stats, &target.raw_tree_ext);
     write_file_bytes(&admin_dir.join("commondir"), b"../..\n")?;
 
@@ -230,6 +274,8 @@ pub(crate) fn try_create_worktree(
     dotgit_content.extend_from_slice(admin_dir.as_os_str().as_bytes());
     dotgit_content.push(b'\n');
     write_file_bytes(&canon_dest.join(".git"), &dotgit_content)?;
+
+    fs::remove_file(&locked_path)?;
 
     // Everything succeeded — disarm rollback!
     guard.disarm();
@@ -304,6 +350,7 @@ fn check_safety_gate(
     upstream_shorthand: Option<&str>,
 ) -> Option<SafetyGate> {
     // Any Git environment override falls back to the git CLI.
+    // Note: `GIT_CONFIG_GLOBAL` is intentionally supported via `repo.config()`.
     for var in [
         "GIT_DIR",
         "GIT_WORK_TREE",
@@ -311,6 +358,7 @@ fn check_safety_gate(
         "GIT_COMMON_DIR",
         "GIT_OBJECT_DIRECTORY",
         "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
         "GIT_CONFIG",
         "GIT_CONFIG_PARAMETERS",
         "GIT_CONFIG_COUNT",
@@ -342,6 +390,7 @@ fn check_safety_gate(
     let mut hooks_path: Option<String> = None;
     let mut attributes_file: Option<String> = None;
     let mut repo_format_version: Option<String> = None;
+    let mut shared_repository: Option<String> = None;
     let mut use_relative_paths: Option<String> = None;
     let mut auto_setup_merge: Option<String> = None;
     let mut auto_setup_rebase: Option<String> = None;
@@ -367,6 +416,7 @@ fn check_safety_gate(
                 "core.hookspath" => hooks_path = Some(val),
                 "core.attributesfile" => attributes_file = Some(val),
                 "core.repositoryformatversion" => repo_format_version = Some(val),
+                "core.sharedrepository" => shared_repository = Some(val),
                 "worktree.userelativepaths" => use_relative_paths = Some(val),
                 "branch.autosetupmerge" => auto_setup_merge = Some(val),
                 "branch.autosetuprebase" => auto_setup_rebase = Some(val),
@@ -414,6 +464,12 @@ fn check_safety_gate(
     if eol.as_deref().is_some_and(|v| !v.trim().is_empty()) {
         return None;
     }
+    if shared_repository
+        .as_deref()
+        .is_some_and(|v| !is_git_false(v) && !v.eq_ignore_ascii_case("umask"))
+    {
+        return None;
+    }
     if use_relative_paths.as_deref().is_some_and(is_git_true) {
         return None;
     }
@@ -447,7 +503,7 @@ fn check_safety_gate(
         return None;
     }
 
-    // Repo & global gitattributes check.
+    // Repo, global, and system gitattributes check.
     if file_triggers_attribute_transform(&ctx.git_dir.join("info").join("attributes")) {
         return None;
     }
@@ -455,6 +511,11 @@ fn check_safety_gate(
         if file_triggers_attribute_transform(&global_attrs) {
             return None;
         }
+    }
+    if std::env::var_os("GIT_ATTR_NOSYSTEM").is_none()
+        && file_triggers_attribute_transform(Path::new("/etc/gitattributes"))
+    {
+        return None;
     }
 
     Some(SafetyGate {
@@ -477,7 +538,8 @@ fn resolve_hooks_dir(ctx: &RepoContext, configured: Option<&str>) -> Option<Path
     if p.is_absolute() {
         Some(p.to_path_buf())
     } else {
-        Some(ctx.main_root.join(p))
+        // Relative `core.hooksPath` can depend on the checked-out worktree; fall back to `git`.
+        None
     }
 }
 
@@ -566,9 +628,11 @@ fn is_safe_worktree_name(name: &str) -> bool {
     !name.is_empty()
         && name != "."
         && name != ".."
+        && !name.starts_with('.')
         && !name.contains('/')
         && !name.contains('\\')
         && !name.contains('\0')
+        && git2::Reference::is_valid_name(&format!("refs/heads/{name}"))
 }
 
 fn is_safe_path_component(comp: &[u8]) -> bool {
@@ -1296,14 +1360,8 @@ mod macos_cow {
 
             let mut offset = 0usize;
             for _ in 0..count {
-                if offset + 4 > buf.len() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "truncated getattrlistbulk entry length",
-                    ));
-                }
-                let entry_len = read_unaligned_u32(buf, offset) as usize;
-                if entry_len < 4 || offset + entry_len > buf.len() {
+                let entry_len = read_unaligned_checked::<u32>(buf, offset, buf.len())? as usize;
+                if entry_len < 4 || offset.checked_add(entry_len).is_none_or(|e| e > buf.len()) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "invalid getattrlistbulk entry length",
@@ -1312,50 +1370,62 @@ mod macos_cow {
                 let entry_end = offset + entry_len;
                 let mut cur = offset + 4;
 
-                if cur + std::mem::size_of::<AttributeSet>() > entry_end {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "truncated attribute_set",
-                    ));
-                }
-                let returned = read_unaligned::<AttributeSet>(buf, cur);
+                let returned = read_unaligned_checked::<AttributeSet>(buf, cur, entry_end)?;
                 cur += std::mem::size_of::<AttributeSet>();
 
                 let mut name = Vec::new();
                 if (returned.commonattr & ATTR_CMN_NAME) != 0 {
                     let ref_off = cur;
-                    let aref = read_unaligned::<AttrReference>(buf, cur);
+                    let aref = read_unaligned_checked::<AttrReference>(buf, cur, entry_end)?;
                     cur += std::mem::size_of::<AttrReference>();
                     if aref.dataoffset >= 0 {
-                        let start = ref_off + aref.dataoffset as usize;
+                        let start =
+                            ref_off
+                                .checked_add(aref.dataoffset as usize)
+                                .ok_or_else(|| {
+                                    io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "getattrlistbulk name offset overflow",
+                                    )
+                                })?;
                         let len = aref.length as usize;
-                        if start + len <= entry_end {
-                            let slice = &buf[start..start + len];
-                            let trimmed = match slice.iter().position(|&b| b == 0) {
-                                Some(n) => &slice[..n],
-                                None => slice,
-                            };
-                            name.extend_from_slice(trimmed);
+                        let end = start.checked_add(len).ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "getattrlistbulk name length overflow",
+                            )
+                        })?;
+                        if end > entry_end {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "truncated getattrlistbulk name",
+                            ));
                         }
+                        let slice = &buf[start..end];
+                        let trimmed = match slice.iter().position(|&b| b == 0) {
+                            Some(n) => &slice[..n],
+                            None => slice,
+                        };
+                        name.extend_from_slice(trimmed);
                     }
                 }
 
                 let mut dev = 0u32;
                 if (returned.commonattr & ATTR_CMN_DEVID) != 0 {
-                    dev = read_unaligned::<i32>(buf, cur) as u32;
+                    dev = read_unaligned_checked::<i32>(buf, cur, entry_end)? as u32;
                     cur += 4;
                 }
 
                 let mut objtype = 0u32;
                 if (returned.commonattr & ATTR_CMN_OBJTYPE) != 0 {
-                    objtype = read_unaligned_u32(buf, cur);
+                    objtype = read_unaligned_checked::<u32>(buf, cur, entry_end)?;
                     cur += 4;
                 }
 
                 let mut mtime_sec_i64 = 0i64;
                 let mut mtime_nsec_i64 = 0i64;
                 if (returned.commonattr & ATTR_CMN_MODTIME) != 0 {
-                    let ts = read_unaligned::<libc::timespec>(buf, cur);
+                    let ts = read_unaligned_checked::<libc::timespec>(buf, cur, entry_end)?;
                     mtime_sec_i64 = ts.tv_sec;
                     mtime_nsec_i64 = ts.tv_nsec;
                     cur += std::mem::size_of::<libc::timespec>();
@@ -1364,7 +1434,7 @@ mod macos_cow {
                 let mut ctime_sec_i64 = 0i64;
                 let mut ctime_nsec_i64 = 0i64;
                 if (returned.commonattr & ATTR_CMN_CHGTIME) != 0 {
-                    let ts = read_unaligned::<libc::timespec>(buf, cur);
+                    let ts = read_unaligned_checked::<libc::timespec>(buf, cur, entry_end)?;
                     ctime_sec_i64 = ts.tv_sec;
                     ctime_nsec_i64 = ts.tv_nsec;
                     cur += std::mem::size_of::<libc::timespec>();
@@ -1372,32 +1442,32 @@ mod macos_cow {
 
                 let mut uid = 0u32;
                 if (returned.commonattr & ATTR_CMN_OWNERID) != 0 {
-                    uid = read_unaligned_u32(buf, cur);
+                    uid = read_unaligned_checked::<u32>(buf, cur, entry_end)?;
                     cur += 4;
                 }
 
                 let mut gid = 0u32;
                 if (returned.commonattr & ATTR_CMN_GRPID) != 0 {
-                    gid = read_unaligned_u32(buf, cur);
+                    gid = read_unaligned_checked::<u32>(buf, cur, entry_end)?;
                     cur += 4;
                 }
 
                 let mut mode_bits = 0u32;
                 if (returned.commonattr & ATTR_CMN_ACCESSMASK) != 0 {
-                    mode_bits = read_unaligned_u32(buf, cur);
+                    mode_bits = read_unaligned_checked::<u32>(buf, cur, entry_end)?;
                     cur += 4;
                 }
 
                 let mut ino = 0u32;
                 if (returned.commonattr & ATTR_CMN_FILEID) != 0 {
-                    ino = read_unaligned::<u64>(buf, cur) as u32;
+                    ino = read_unaligned_checked::<u64>(buf, cur, entry_end)? as u32;
                     cur += 8;
                 }
 
                 let mut size_u64 = 0u64;
                 let mut has_size = false;
                 if (returned.fileattr & ATTR_FILE_DATALENGTH) != 0 {
-                    let sz = read_unaligned::<i64>(buf, cur);
+                    let sz = read_unaligned_checked::<i64>(buf, cur, entry_end)?;
                     if sz >= 0 {
                         size_u64 = sz as u64;
                         has_size = true;
@@ -1466,15 +1536,32 @@ mod macos_cow {
     }
 
     #[inline]
-    fn read_unaligned<T: Copy>(buf: &[u8], off: usize) -> T {
-        debug_assert!(off + std::mem::size_of::<T>() <= buf.len());
-        // SAFETY: caller verified bounds; `read_unaligned` handles 4-byte packed records.
-        unsafe { buf.as_ptr().add(off).cast::<T>().read_unaligned() }
-    }
-
-    #[inline]
-    fn read_unaligned_u32(buf: &[u8], off: usize) -> u32 {
-        read_unaligned::<u32>(buf, off)
+    pub(super) fn read_unaligned_checked<T: Copy>(
+        buf: &[u8],
+        off: usize,
+        limit: usize,
+    ) -> io::Result<T> {
+        let end = off.checked_add(std::mem::size_of::<T>()).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "getattrlistbulk offset overflow",
+            )
+        })?;
+        if end > limit || end > buf.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated getattrlistbulk record",
+            ));
+        }
+        let slice = buf.get(off..end).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated getattrlistbulk record",
+            )
+        })?;
+        // SAFETY: `slice` is `size_of::<T>()` valid bytes and `T: Copy`;
+        // `read_unaligned` handles 4-byte packed kernel records safely.
+        Ok(unsafe { slice.as_ptr().cast::<T>().read_unaligned() })
     }
 
     pub(super) fn clonefile_path(src: &Path, dst: &Path) -> io::Result<()> {
@@ -1499,9 +1586,17 @@ mod macos_cow {
 }
 
 #[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScannedStamp {
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    size: u64,
+}
+
+#[cfg(target_os = "macos")]
 struct Classification {
     dir_pure: Vec<bool>,
-    entry_clean: Vec<bool>,
+    entry_clean: Vec<Option<ScannedStamp>>,
 }
 
 #[cfg(target_os = "macos")]
@@ -1514,7 +1609,7 @@ fn classify_main_tree(
     main_index: &MainIndex,
 ) -> Classification {
     let mut dir_pure = vec![false; dir_tree.nodes.len()];
-    let mut entry_clean = vec![false; target_entries.len()];
+    let mut entry_clean = vec![None; target_entries.len()];
     let mut buf = Vec::with_capacity(64 * 1024);
 
     classify_dir_recursive(
@@ -1547,7 +1642,7 @@ fn classify_dir_recursive(
     matches_main_index: bool,
     main_index: &MainIndex,
     dir_pure: &mut [bool],
-    entry_clean: &mut [bool],
+    entry_clean: &mut [Option<ScannedStamp>],
     buf: &mut Vec<u8>,
 ) -> bool {
     use macos_cow::{open_dir_nofollow, read_dir_bulk, VDIR, VLNK, VREG};
@@ -1646,7 +1741,11 @@ fn classify_dir_recursive(
                         )
                     });
                     if is_clean {
-                        entry_clean[entry_idx] = true;
+                        entry_clean[entry_idx] = Some(ScannedStamp {
+                            mtime_sec: entry.mtime_sec_i64,
+                            mtime_nsec: entry.mtime_nsec_i64,
+                            size: entry.size_u64,
+                        });
                     } else {
                         all_clean = false;
                     }
@@ -1732,7 +1831,7 @@ fn is_entry_stat_clean(
 struct FileTask {
     entry_idx: usize,
     #[cfg(target_os = "macos")]
-    cow_src: Option<PathBuf>,
+    cow_src: Option<(PathBuf, ScannedStamp)>,
 }
 
 #[cfg(target_os = "macos")]
@@ -1758,8 +1857,13 @@ fn materialize_tree_macos(
         &mut file_tasks,
     )?;
 
-    // Refresh real post-clone stats for every cloned subtree via `getattrlistbulk`.
+    // Refresh real post-clone stats for every cloned subtree via `getattrlistbulk`,
+    // verifying zero unexpected files and exact TOCTOU stamp parity.
     if !cloned_dirs.is_empty() {
+        let entry_clean = classification
+            .map(|c| c.entry_clean.as_slice())
+            .ok_or_else(|| Error::Other("missing classification for cloned subtree".into()))?;
+
         let mut flat_dirs = Vec::new();
         let mut total_cloned_entries = 0usize;
         for &root_idx in &cloned_dirs {
@@ -1779,6 +1883,7 @@ fn materialize_tree_macos(
                             dest_root,
                             dir_tree,
                             target_entries,
+                            entry_clean,
                             buf,
                             &mut local,
                         )?;
@@ -1801,6 +1906,7 @@ fn materialize_tree_macos(
                     dest_root,
                     dir_tree,
                     target_entries,
+                    entry_clean,
                     &mut buf,
                     &mut local,
                 )?;
@@ -1831,16 +1937,11 @@ fn materialize_dir_macos(
     for &entry_idx in &node.files {
         let entry = &target_entries[entry_idx];
         let cow_src = classification
-            .filter(|c| c.entry_clean[entry_idx] && entry.mode != 0o120000)
-            .and_then(|_| {
-                let src = main_root.join(OsStr::from_bytes(&entry.path));
-                let size = fs::symlink_metadata(&src).ok()?.len();
-                if size >= u64::from(PER_FILE_COW_MIN_BYTES) {
-                    Some(src)
-                } else {
-                    None
-                }
-            });
+            .and_then(|c| c.entry_clean[entry_idx])
+            .filter(|stamp| {
+                entry.mode != 0o120000 && stamp.size >= u64::from(PER_FILE_COW_MIN_BYTES)
+            })
+            .map(|stamp| (main_root.join(OsStr::from_bytes(&entry.path)), stamp));
         file_tasks.push(FileTask { entry_idx, cow_src });
     }
 
@@ -1856,8 +1957,9 @@ fn materialize_dir_macos(
                 cloned_dirs.push(child_idx);
                 continue;
             }
-            // Cross-device (EXDEV) or non-APFS (ENOTSUP): fall back cleanly to
-            // directory creation + ODB materialization for this subtree.
+            // Clean up any partial clone before falling back to directory
+            // creation + ODB materialization for this subtree.
+            let _ = fs::remove_dir_all(&dst_dir);
         }
 
         fs::create_dir(&dst_dir)?;
@@ -1879,9 +1981,7 @@ fn materialize_dir_macos(
 #[cfg(target_os = "macos")]
 fn collect_subtree_dir_indices(dir_tree: &DirTree, dir_idx: usize, out: &mut Vec<usize>) {
     let node = &dir_tree.nodes[dir_idx];
-    if !node.files.is_empty() {
-        out.push(dir_idx);
-    }
+    out.push(dir_idx);
     for &child in &node.subdirs {
         collect_subtree_dir_indices(dir_tree, child, out);
     }
@@ -1893,10 +1993,11 @@ fn collect_one_dir_stats(
     dest_root: &Path,
     dir_tree: &DirTree,
     target_entries: &[TargetEntry],
+    entry_clean: &[Option<ScannedStamp>],
     buf: &mut Vec<u8>,
     out: &mut Vec<(usize, IndexStat)>,
 ) -> Result<()> {
-    use macos_cow::{open_dir_nofollow, read_dir_bulk, VLNK, VREG};
+    use macos_cow::{open_dir_nofollow, read_dir_bulk, VDIR, VLNK, VREG};
 
     let node = &dir_tree.nodes[dir_idx];
     let dir_path = dest_root.join(OsStr::from_bytes(&node.rel_path));
@@ -1904,16 +2005,57 @@ fn collect_one_dir_stats(
     let entries = read_dir_bulk(dir_fd.as_raw_fd(), buf)?;
     drop(dir_fd);
 
+    let mut seen_files = 0usize;
+    let mut seen_subdirs = 0usize;
+
     for entry in entries {
-        if entry.objtype == VREG || entry.objtype == VLNK {
-            if let Ok(pos) = node
+        if entry.name == b"." || entry.name == b".." {
+            continue;
+        }
+        if entry.objtype == VDIR {
+            if node
+                .subdirs
+                .binary_search_by(|&s| dir_tree.nodes[s].name.as_slice().cmp(entry.name.as_slice()))
+                .is_err()
+            {
+                return Err(Error::Other(
+                    "unexpected directory in cloned subtree".into(),
+                ));
+            }
+            seen_subdirs += 1;
+        } else if entry.objtype == VREG || entry.objtype == VLNK {
+            let Ok(pos) = node
                 .files
                 .binary_search_by(|&f| target_entries[f].leaf_name().cmp(entry.name.as_slice()))
+            else {
+                return Err(Error::Other("unexpected file in cloned subtree".into()));
+            };
+            let entry_idx = node.files[pos];
+            let Some(expected) = entry_clean[entry_idx] else {
+                return Err(Error::Other("missing TOCTOU stamp for cloned file".into()));
+            };
+            if !entry.has_size
+                || entry.mtime_sec_i64 != expected.mtime_sec
+                || entry.mtime_nsec_i64 != expected.mtime_nsec
+                || entry.size_u64 != expected.size
             {
-                out.push((node.files[pos], entry.stat));
+                return Err(Error::Other("TOCTOU mismatch on cloned file".into()));
             }
+            seen_files += 1;
+            out.push((entry_idx, entry.stat));
+        } else {
+            return Err(Error::Other(
+                "unexpected special entry in cloned subtree".into(),
+            ));
         }
     }
+
+    if seen_files != node.files.len() || seen_subdirs != node.subdirs.len() {
+        return Err(Error::Other(
+            "entry count mismatch in cloned subtree".into(),
+        ));
+    }
+
     Ok(())
 }
 
@@ -2000,9 +2142,19 @@ fn materialize_one_file(
     let dst_path = dest_root.join(OsStr::from_bytes(&entry.path));
 
     #[cfg(target_os = "macos")]
-    if let Some(src_path) = task.cow_src.as_deref() {
+    if let Some((src_path, expected)) = task.cow_src.as_ref() {
         if macos_cow::clonefile_path(src_path, &dst_path).is_ok() {
-            return lstat_index(&dst_path);
+            let st = lstat_raw(&dst_path)?;
+            if st.st_mtime == expected.mtime_sec
+                && st.st_mtime_nsec == expected.mtime_nsec
+                && st.st_size >= 0
+                && st.st_size as u64 == expected.size
+            {
+                return Ok(stat_from_libc(&st));
+            }
+            // Source changed between classify and clonefile: discard clone and
+            // materialize clean bytes from the ODB instead.
+            let _ = fs::remove_file(&dst_path);
         }
     }
     #[cfg(not(target_os = "macos"))]
@@ -2048,7 +2200,7 @@ fn materialize_one_file(
     Ok(stat_from_libc(&st))
 }
 
-fn lstat_index(path: &Path) -> Result<IndexStat> {
+fn lstat_raw(path: &Path) -> Result<libc::stat> {
     let cpath = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| Error::Io(io::Error::new(io::ErrorKind::InvalidInput, "NUL in path")))?;
     let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
@@ -2057,8 +2209,11 @@ fn lstat_index(path: &Path) -> Result<IndexStat> {
         return Err(Error::Io(io::Error::last_os_error()));
     }
     // SAFETY: `lstat` succeeded and initialized `st`.
-    let st = unsafe { st.assume_init() };
-    Ok(stat_from_libc(&st))
+    Ok(unsafe { st.assume_init() })
+}
+
+fn lstat_index(path: &Path) -> Result<IndexStat> {
+    lstat_raw(path).map(|st| stat_from_libc(&st))
 }
 
 // ---------------------------------------------------------------------------
@@ -2140,12 +2295,33 @@ fn serialize_index_v2(
     buf
 }
 
+fn create_dest_dir_atomic(dest: &Path) -> Result<()> {
+    for attempt in 0..5 {
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        match fs::create_dir(dest) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(Error::DestinationExists(dest.to_path_buf()));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound && attempt < 4 => continue,
+            Err(e) => return Err(Error::Io(e)),
+        }
+    }
+    Err(Error::Io(io::Error::new(
+        io::ErrorKind::NotFound,
+        "parent directory vanished during worktree creation",
+    )))
+}
+
 fn allocate_admin_dir(git_dir: &Path, base_name: &str) -> Result<(String, PathBuf)> {
     let worktrees_dir = git_dir.join("worktrees");
-    fs::create_dir_all(&worktrees_dir)?;
 
     let mut suffix = 0u32;
+    let mut enoent_retries = 0u32;
     loop {
+        fs::create_dir_all(&worktrees_dir)?;
         let candidate = if suffix == 0 {
             base_name.to_string()
         } else {
@@ -2158,6 +2334,9 @@ fn allocate_admin_dir(git_dir: &Path, base_name: &str) -> Result<(String, PathBu
                 suffix = suffix
                     .checked_add(1)
                     .ok_or_else(|| Error::Other("exhausted worktree registry names".into()))?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound && enoent_retries < 4 => {
+                enoent_retries += 1;
             }
             Err(e) => return Err(Error::Io(e)),
         }
@@ -2737,5 +2916,141 @@ mod tests {
                 .is_err(),
             "rollback must delete newly created branch ref"
         );
+    }
+
+    #[test]
+    fn safety_gate_rejects_relative_hooks_shared_repo_and_bad_worktree_names() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let main = tmp.path().join("main");
+        init_repo(&main);
+
+        let ctx = crate::repo::discover(Some(&main)).unwrap();
+        let repo = git2::Repository::open_bare(&ctx.git_dir).unwrap();
+        let head = repo.head().unwrap().peel_to_commit().unwrap().id();
+        let repo_cfg = RepoConfig::load(&ctx.git_dir);
+
+        // Relative core.hooksPath must fall back.
+        git(&main, &["config", "core.hooksPath", ".githooks"]);
+        let out = try_create_worktree(
+            &ctx,
+            &repo,
+            &repo_cfg,
+            &tmp.path().join("wt-rel-hooks"),
+            CreateMode::Detached,
+            head,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(out, NativeCreateOutcome::Fallback));
+        git(&main, &["config", "--unset", "core.hooksPath"]);
+
+        // core.sharedRepository = group must fall back.
+        git(&main, &["config", "core.sharedRepository", "group"]);
+        let out = try_create_worktree(
+            &ctx,
+            &repo,
+            &repo_cfg,
+            &tmp.path().join("wt-shared"),
+            CreateMode::Detached,
+            head,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(out, NativeCreateOutcome::Fallback));
+        git(&main, &["config", "--unset", "core.sharedRepository"]);
+
+        // Invalid refname worktree ids must be rejected.
+        for bad in [
+            "", ".", "..", ".hidden", "foo.lock", "a..b", "a:b", "a?b", "a*b", "a[b", "a~b", "a^b",
+            "a b", "a@{b}",
+        ] {
+            assert!(
+                !is_safe_worktree_name(bad),
+                "expected {bad:?} to be rejected"
+            );
+        }
+        assert!(is_safe_worktree_name("feat-123"));
+        assert!(is_safe_worktree_name("café"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn read_unaligned_checked_and_toctou_stats_guard() {
+        let small = [1u8, 2, 3];
+        let err = macos_cow::read_unaligned_checked::<u32>(&small, 0, small.len()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let err2 = macos_cow::read_unaligned_checked::<u32>(&[0u8; 8], 2, 5).unwrap_err();
+        assert_eq!(err2.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            macos_cow::read_unaligned_checked::<u32>(&42u32.to_ne_bytes(), 0, 4).unwrap(),
+            42
+        );
+
+        // Verify collect_one_dir_stats rejects unexpected files AND mtime/size drift.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("sub");
+        fs::create_dir(&dir).unwrap();
+        let file_path = dir.join("a.txt");
+        fs::write(&file_path, "hello").unwrap();
+        let st = lstat_raw(&file_path).unwrap();
+
+        let entries = vec![TargetEntry {
+            path: b"sub/a.txt".to_vec(),
+            mode: 0o100644,
+            oid: [0u8; 20],
+        }];
+        let dir_tree = DirTree::build(&entries);
+        let sub_idx = dir_tree.nodes[0].subdirs[0];
+        let good_stamp = vec![Some(ScannedStamp {
+            mtime_sec: st.st_mtime,
+            mtime_nsec: st.st_mtime_nsec,
+            size: st.st_size as u64,
+        })];
+
+        let mut buf = Vec::new();
+        let mut out = Vec::new();
+        collect_one_dir_stats(
+            sub_idx,
+            tmp.path(),
+            &dir_tree,
+            &entries,
+            &good_stamp,
+            &mut buf,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out.len(), 1);
+
+        // Size mismatch triggers TOCTOU error.
+        let bad_stamp = vec![Some(ScannedStamp {
+            mtime_sec: st.st_mtime,
+            mtime_nsec: st.st_mtime_nsec,
+            size: (st.st_size as u64) + 1,
+        })];
+        out.clear();
+        assert!(collect_one_dir_stats(
+            sub_idx,
+            tmp.path(),
+            &dir_tree,
+            &entries,
+            &bad_stamp,
+            &mut buf,
+            &mut out,
+        )
+        .is_err());
+
+        // Unexpected extra file triggers TOCTOU error.
+        fs::write(dir.join("intruder.txt"), "oops").unwrap();
+        out.clear();
+        assert!(collect_one_dir_stats(
+            sub_idx,
+            tmp.path(),
+            &dir_tree,
+            &entries,
+            &good_stamp,
+            &mut buf,
+            &mut out,
+        )
+        .is_err());
     }
 }
