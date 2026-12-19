@@ -163,11 +163,7 @@ pub(crate) static CWD_LOCK: Mutex<()> = Mutex::new(());
 
 /// Uncommitted changes (including untracked, excluding ignored/submodules)?
 pub fn is_dirty(path: &Path) -> Result<bool> {
-    let repo = git2::Repository::open(path)?;
-    let dirty = !repo
-        .statuses(Some(&mut crate::worktree::dirty_status_options()))?
-        .is_empty();
-    Ok(dirty)
+    crate::gitfast::status::is_dirty_fast(path)
 }
 
 #[cfg(test)]

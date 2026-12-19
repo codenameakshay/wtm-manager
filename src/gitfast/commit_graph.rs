@@ -160,8 +160,7 @@ impl CommitGraph {
         (raw & 0x0003_FFFF_FFFF) as i64
     }
 
-    /// Root tree OID from `CDAT` (reusable by binary-index `TREE` checks).
-    #[allow(dead_code)]
+    /// Root tree OID from `CDAT` (used for O(1) `HEAD == Index` verification).
     #[inline]
     pub(crate) fn root_tree_oid(&self, idx: u32) -> Oid20 {
         let off = self.cdat_start + (idx as usize) * CDAT_ENTRY_SIZE;

@@ -32,6 +32,7 @@ use crate::gitfast::commit_graph::{BaseAncestors, CommitGraph};
 use crate::gitfast::config::{RepoConfig, UpstreamConfig};
 use crate::gitfast::refs::RefTable;
 use crate::gitfast::registry::read_linked_entries;
+use crate::gitfast::status::{worktree_dirty_count, SharedStatusContext};
 use crate::gitfast::{from_git2_oid, to_git2_oid, Oid20};
 use crate::model::{WorktreeInfo, WorktreeStatus};
 use crate::repo::RepoContext;
@@ -76,11 +77,13 @@ pub fn list(ctx: &RepoContext, opts: &ListOptions) -> Result<Vec<WorktreeInfo>> 
     } else {
         None
     };
-    let (main_head, main_time) = main_oid.map_or((None, None), |oid| oid_cache.resolve(oid));
+    let (main_head, main_time, main_tree) =
+        main_oid.map_or((None, None, None), |oid| oid_cache.resolve(oid));
 
     let linked_entries = read_linked_entries(&ctx.git_dir);
     let mut infos = Vec::with_capacity(1 + linked_entries.len());
     let mut tip_oids: Vec<Option<Oid20>> = Vec::with_capacity(1 + linked_entries.len());
+    let mut head_trees: Vec<Option<Oid20>> = Vec::with_capacity(1 + linked_entries.len());
 
     infos.push(WorktreeInfo {
         name: "main".to_string(),
@@ -96,6 +99,7 @@ pub fn list(ctx: &RepoContext, opts: &ListOptions) -> Result<Vec<WorktreeInfo>> 
         status: None,
     });
     tip_oids.push(main_oid);
+    head_trees.push(main_tree);
 
     for entry in linked_entries {
         let (branch, oid) = if let Some(oid) = entry.pre_resolved_oid {
@@ -106,7 +110,7 @@ pub fn list(ctx: &RepoContext, opts: &ListOptions) -> Result<Vec<WorktreeInfo>> 
                 .as_deref()
                 .map_or((None, None), |c| refs.resolve_head_content(c))
         };
-        let (head, head_time) = oid.map_or((None, None), |o| oid_cache.resolve(o));
+        let (head, head_time, head_tree) = oid.map_or((None, None, None), |o| oid_cache.resolve(o));
         infos.push(WorktreeInfo {
             name: entry.name,
             path: entry.path,
@@ -121,6 +125,7 @@ pub fn list(ctx: &RepoContext, opts: &ListOptions) -> Result<Vec<WorktreeInfo>> 
             status: None,
         });
         tip_oids.push(oid);
+        head_trees.push(head_tree);
     }
 
     if !opts.with_status {
@@ -251,12 +256,23 @@ pub fn list(ctx: &RepoContext, opts: &ListOptions) -> Result<Vec<WorktreeInfo>> 
 
     drop(oid_cache);
 
+    let shared_status = SharedStatusContext::load(&ctx.git_dir, &repo_cfg);
+    let worktrees_dir = ctx.git_dir.join("worktrees");
+
     infos
         .par_iter_mut()
         .zip(graph_statuses.into_par_iter())
-        .for_each(|(info, gs)| {
+        .zip(head_trees.into_par_iter())
+        .for_each(|((info, gs), head_tree)| {
             if !info.is_missing {
-                if let Some((dirty, dirty_count)) = compute_dirty(&info.path) {
+                let index_path = if info.is_main {
+                    ctx.git_dir.join("index")
+                } else {
+                    worktrees_dir.join(&info.name).join("index")
+                };
+                if let Some((dirty, dirty_count)) =
+                    worktree_dirty_count(&info.path, &index_path, head_tree, &shared_status)
+                {
                     info.status = Some(WorktreeStatus {
                         dirty,
                         dirty_count,
@@ -309,13 +325,16 @@ struct GraphStatus {
     merged: bool,
 }
 
-/// Memoizes `(short_id, head_time)` per unique commit OID and lazily opens at
-/// most one bare `git2::Repository` handle for the common `.git` directory.
+type OidMeta = (Option<String>, Option<i64>, Option<Oid20>);
+
+/// Memoizes `(short_id, head_time, root_tree_oid)` per unique commit OID and
+/// lazily opens at most one bare `git2::Repository` handle for the common
+/// `.git` directory.
 struct OidMetaCache<'a> {
     git_dir: &'a Path,
     commit_graph: Option<&'a CommitGraph>,
     bare_repo: Option<git2::Repository>,
-    cache: HashMap<Oid20, (Option<String>, Option<i64>)>,
+    cache: HashMap<Oid20, OidMeta>,
 }
 
 impl<'a> OidMetaCache<'a> {
@@ -335,41 +354,45 @@ impl<'a> OidMetaCache<'a> {
         Ok(self.bare_repo.as_ref().expect("just initialized"))
     }
 
-    fn resolve(&mut self, oid: Oid20) -> (Option<String>, Option<i64>) {
+    fn resolve(&mut self, oid: Oid20) -> (Option<String>, Option<i64>, Option<Oid20>) {
         if let Some(cached) = self.cache.get(&oid) {
             return cached.clone();
         }
 
-        let cg_time = self
-            .commit_graph
-            .and_then(|cg| cg.lookup(&oid).map(|idx| cg.commit_time(idx)));
+        let cg_meta = self.commit_graph.and_then(|cg| {
+            cg.lookup(&oid)
+                .map(|idx| (cg.commit_time(idx), cg.root_tree_oid(idx)))
+        });
 
         let result = match self.bare_repo() {
             Ok(repo) => {
                 let g_oid = to_git2_oid(oid);
-                if let Some(ts) = cg_time {
-                    (short_id(repo, g_oid), Some(ts))
+                if let Some((ts, tree)) = cg_meta {
+                    (short_id(repo, g_oid), Some(ts), Some(tree))
                 } else if let Ok(commit) = repo.find_commit(g_oid) {
                     let short = commit
                         .as_object()
                         .short_id()
                         .ok()
                         .and_then(|b| b.as_str().ok().map(str::to_owned));
-                    (short, Some(commit.time().seconds()))
+                    (
+                        short,
+                        Some(commit.time().seconds()),
+                        from_git2_oid(commit.tree_id()),
+                    )
                 } else {
                     let obj = repo.find_object(g_oid, None).ok();
                     let short = obj
                         .as_ref()
                         .and_then(|o| o.short_id().ok())
                         .and_then(|b| b.as_str().ok().map(str::to_owned));
-                    let time = obj
-                        .as_ref()
-                        .and_then(|o| o.peel_to_commit().ok())
-                        .map(|c| c.time().seconds());
-                    (short, time)
+                    let peeled = obj.as_ref().and_then(|o| o.peel_to_commit().ok());
+                    let time = peeled.as_ref().map(|c| c.time().seconds());
+                    let tree = peeled.as_ref().and_then(|c| from_git2_oid(c.tree_id()));
+                    (short, time, tree)
                 }
             }
-            Err(_) => (None, cg_time),
+            Err(_) => (None, cg_meta.map(|m| m.0), cg_meta.map(|m| m.1)),
         };
 
         self.cache.insert(oid, result.clone());
@@ -406,12 +429,6 @@ fn compute_ahead_behind(
 
     cache.insert((local_oid, up_oid), res);
     res
-}
-
-fn compute_dirty(path: &Path) -> Option<(bool, usize)> {
-    let repo = git2::Repository::open(path).ok()?;
-    let dirty_count = repo.statuses(Some(&mut dirty_status_options())).ok()?.len();
-    Some((dirty_count > 0, dirty_count))
 }
 
 /// Minimal worktree identity resolved directly from `.git` metadata without

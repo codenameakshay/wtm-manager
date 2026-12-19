@@ -521,7 +521,9 @@ Interactive picker cancellation is a silent success. No other logic.
 - `list --no-status` reads registry metadata, refs, and commit metadata directly
   with OID memoization and no per-worktree repository opens.
 - Graph/upstream/merged status is computed once from shared config, ref table,
-  and commit-graph; per-worktree dirty checks run in parallel via rayon.
+  and commit-graph; per-worktree dirty checks run in parallel via rayon using
+  the native binary-index + `getattrlistbulk`/`fstatat` engine (with sound
+  `git2` fallback).
 - Keep startup lazy: config/template loading only for commands that need it.
 - The ignored release-mode gate builds 64 linked worktrees (65 including
   main), measures first-load latency against 1 second, and measures the median
