@@ -1268,7 +1268,7 @@ fn chmod_at_nofollow(dirfd: RawFd, name: &CStr, mode: libc::mode_t, expect_dir: 
         return;
     }
     let err = io::Error::last_os_error().raw_os_error();
-    if !matches!(err, Some(libc::ENOTSUP | libc::EOPNOTSUPP)) {
+    if !matches!(err, Some(e) if e == libc::ENOTSUP || e == libc::EOPNOTSUPP) {
         return;
     }
 
