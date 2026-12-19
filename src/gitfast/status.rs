@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::config::{RepoConfig, StatusConfig};
-use super::gitignore::{BaseIgnores, IgnoreFile, IgnoreStack};
+use super::gitignore::{BaseIgnores, IgnoreFile, IgnoreLoad, IgnoreStack};
 use super::index::{load_index, IndexEntry, IndexLoad, ParsedIndex, EMPTY_TREE_OID};
 use super::refs::RefTable;
 use super::Oid20;
@@ -34,7 +34,11 @@ pub(crate) struct SharedStatusContext {
 impl SharedStatusContext {
     pub(crate) fn load(git_dir: &Path, repo_cfg: &RepoConfig) -> Self {
         let status_cfg = repo_cfg.resolve_status_config(git_dir);
-        let base_ignores = BaseIgnores::load(git_dir, status_cfg.excludes_file.as_deref());
+        let base_ignores = BaseIgnores::load(
+            git_dir,
+            status_cfg.excludes_file.as_deref(),
+            status_cfg.ignorecase,
+        );
         let mut repo_has_attributes =
             attributes_file_has_rules(&git_dir.join("info").join("attributes"));
         if !repo_has_attributes {
@@ -47,6 +51,7 @@ impl SharedStatusContext {
         }
         let force_git2 = !status_cfg.symlinks
             || status_cfg.sparse_checkout
+            || base_ignores.needs_fallback
             || repo_cfg.worktree_config
             || repo_cfg.is_reftable
             || repo_cfg.is_sha256;
@@ -240,7 +245,7 @@ fn scan_worktree_native(
         index: &index,
         cfg: &shared.status_cfg,
         seen: vec![false; index.entries.len()],
-        ignores: IgnoreStack::new(&shared.base_ignores),
+        ignores: IgnoreStack::new(&shared.base_ignores, shared.status_cfg.ignorecase),
         has_gitattributes: shared.repo_has_attributes || index.has_gitattributes,
         used_sha1_check: false,
         short_circuit,
@@ -324,8 +329,19 @@ impl WalkState<'_> {
         }
 
         if gitignore_present {
-            if let Some(ig) = IgnoreFile::load(dir_rel.to_vec(), &dir_abs.join(".gitignore")) {
-                self.ignores.push(ig);
+            match IgnoreFile::load(dir_rel.to_vec(), &dir_abs.join(".gitignore")) {
+                IgnoreLoad::Loaded(ig) => {
+                    if self.cfg.ignorecase && ig.has_non_ascii() {
+                        self.ignores.truncate(saved_ignore_len);
+                        return WalkOutcome::Fallback;
+                    }
+                    self.ignores.push(ig);
+                }
+                IgnoreLoad::Empty => {}
+                IgnoreLoad::Fallback => {
+                    self.ignores.truncate(saved_ignore_len);
+                    return WalkOutcome::Fallback;
+                }
             }
         }
 
@@ -440,6 +456,11 @@ impl WalkState<'_> {
                     self.ignores.truncate(saved_ignore_len);
                     return WalkOutcome::Fallback;
                 }
+                // Match libgit2: skip sockets, FIFOs, and device nodes when
+                // enumerating untracked entries.
+                if entry.kind == EntryKind::Other {
+                    continue;
+                }
                 if !parent_ignored && !self.ignores.is_ignored(&rel_buf, false) {
                     self.dirty_count += 1;
                     if self.short_circuit {
@@ -480,8 +501,19 @@ impl WalkState<'_> {
         }
 
         if gitignore_present {
-            if let Some(ig) = IgnoreFile::load(dir_rel.to_vec(), &dir_abs.join(".gitignore")) {
-                self.ignores.push(ig);
+            match IgnoreFile::load(dir_rel.to_vec(), &dir_abs.join(".gitignore")) {
+                IgnoreLoad::Loaded(ig) => {
+                    if self.cfg.ignorecase && ig.has_non_ascii() {
+                        self.ignores.truncate(saved_len);
+                        return UntrackedDirResult::Fallback;
+                    }
+                    self.ignores.push(ig);
+                }
+                IgnoreLoad::Empty => {}
+                IgnoreLoad::Fallback => {
+                    self.ignores.truncate(saved_len);
+                    return UntrackedDirResult::Fallback;
+                }
             }
         }
 
@@ -498,7 +530,7 @@ impl WalkState<'_> {
                 if !self.ignores.is_ignored(&rel_buf, true) {
                     subdirs.push((join_bytes(dir_abs, &entry.name), rel_buf.clone()));
                 }
-            } else if !self.ignores.is_ignored(&rel_buf, false) {
+            } else if entry.kind != EntryKind::Other && !self.ignores.is_ignored(&rel_buf, false) {
                 self.ignores.truncate(saved_len);
                 return UntrackedDirResult::HasVisibleFile;
             }
@@ -588,7 +620,14 @@ impl WalkState<'_> {
 
         // Without text conversion or filters, a regular file with a different
         // byte length cannot match the Git blob SHA-1 (`blob <len>\0...`).
-        if disk.has_size && idx.file_size < u32::MAX && disk.size != u64::from(idx.file_size) {
+        // Guard `idx.file_size != 0` so smudged/size-0 index entries (racy-git,
+        // `read-tree`, `update-index --cacheinfo`) are hashed instead of falsely
+        // marked dirty.
+        if disk.has_size
+            && idx.file_size != 0
+            && idx.file_size < u32::MAX
+            && disk.size != u64::from(idx.file_size)
+        {
             return EntryCheck::Dirty;
         }
 
@@ -930,9 +969,19 @@ fn read_dir_entries(
 
     let mut out = Vec::new();
     loop {
+        // SAFETY: reset thread-local errno to 0 before `readdir` to distinguish
+        // EOF from an actual read error.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            *libc::__errno_location() = 0;
+        }
         // SAFETY: `guard.0` is a valid open DIR stream.
         let dent = unsafe { libc::readdir(guard.0) };
         if dent.is_null() {
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if err != 0 {
+                return Err(err);
+            }
             break;
         }
         // SAFETY: `d_name` is a NUL-terminated string inside `dent`.
@@ -953,7 +1002,11 @@ fn read_dir_entries(
             )
         };
         if rc != 0 {
-            continue;
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if err == libc::ENOENT {
+                continue;
+            }
+            return Err(err);
         }
 
         let kind = match st.st_mode & libc::S_IFMT {
@@ -1529,5 +1582,91 @@ mod tests {
             scan_worktree_native(&main, &wt_git.join("index"), Some(tree), &shared, false),
             NativeScan::Fallback
         ));
+    }
+
+    #[test]
+    fn ignorecase_gitignore_negation_matches_git2() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let main = tmp.path().join("main");
+        init_repo(&main);
+        git(&main, &["config", "core.ignorecase", "true"]);
+        fs::write(main.join(".gitignore"), "*.log\n!Keep.log\n").unwrap();
+        git(&main, &["add", ".gitignore"]);
+        git(&main, &["commit", "-m", "add gitignore"]);
+
+        fs::write(main.join("keep.log"), "must not be ignored\n").unwrap();
+        fs::write(main.join("drop.LOG"), "ignored\n").unwrap();
+
+        let (wt_git, common_git) = resolve_worktree_git_dirs(&main).unwrap();
+        let repo_cfg = RepoConfig::load(&common_git);
+        let shared = SharedStatusContext::load(&common_git, &repo_cfg);
+        let HeadTree::CommitTree(tree) = resolve_head_tree_oid(&wt_git, &common_git) else {
+            panic!("expected tree");
+        };
+
+        assert!(matches!(
+            scan_worktree_native(&main, &wt_git.join("index"), Some(tree), &shared, false),
+            NativeScan::Count(1)
+        ));
+        assert_eq!(compute_dirty_git2(&main), Some((true, 1)));
+        assert_matches_git2(&main, "ignorecase-negation");
+    }
+
+    #[test]
+    fn invalid_utf8_gitignore_triggers_fallback_with_git2_parity() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let main = tmp.path().join("main");
+        init_repo(&main);
+        // Invalid UTF-8 bytes in `.gitignore` followed by a real rule.
+        fs::write(main.join(".gitignore"), b"\xff\xfe\n*.ignored\n").unwrap();
+        git(&main, &["add", ".gitignore"]);
+        git(&main, &["commit", "-m", "non-utf8 gitignore"]);
+
+        fs::write(main.join("a.ignored"), "ignored\n").unwrap();
+
+        let (wt_git, common_git) = resolve_worktree_git_dirs(&main).unwrap();
+        let repo_cfg = RepoConfig::load(&common_git);
+        let shared = SharedStatusContext::load(&common_git, &repo_cfg);
+        let HeadTree::CommitTree(tree) = resolve_head_tree_oid(&wt_git, &common_git) else {
+            panic!("expected tree");
+        };
+
+        assert!(matches!(
+            scan_worktree_native(&main, &wt_git.join("index"), Some(tree), &shared, false),
+            NativeScan::Fallback
+        ));
+        assert_matches_git2(&main, "non-utf8-gitignore");
+    }
+
+    #[test]
+    fn fifos_are_skipped_matching_git2_clean() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let main = tmp.path().join("main");
+        init_repo(&main);
+
+        let root_fifo = main.join("pipe.fifo");
+        let sub_dir = main.join("only-fifo-dir");
+        fs::create_dir(&sub_dir).unwrap();
+        let sub_fifo = sub_dir.join("nested.fifo");
+
+        for p in [&root_fifo, &sub_fifo] {
+            let cpath = CString::new(p.as_os_str().as_bytes()).unwrap();
+            // SAFETY: valid NUL-terminated path in temp directory.
+            assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+        }
+
+        let (wt_git, common_git) = resolve_worktree_git_dirs(&main).unwrap();
+        let repo_cfg = RepoConfig::load(&common_git);
+        let shared = SharedStatusContext::load(&common_git, &repo_cfg);
+        let HeadTree::CommitTree(tree) = resolve_head_tree_oid(&wt_git, &common_git) else {
+            panic!("expected tree");
+        };
+
+        assert!(matches!(
+            scan_worktree_native(&main, &wt_git.join("index"), Some(tree), &shared, false),
+            NativeScan::Count(0)
+        ));
+        assert_eq!(compute_dirty_git2(&main), Some((false, 0)));
+        assert_matches_git2(&main, "fifo-skipped");
     }
 }

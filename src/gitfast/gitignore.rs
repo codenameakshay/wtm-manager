@@ -5,12 +5,23 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Result of loading a `.gitignore` / exclude file.
+#[derive(Debug, Clone)]
+pub(crate) enum IgnoreLoad {
+    Loaded(IgnoreFile),
+    Empty,
+    /// Unreadable (other than `NotFound`), non-UTF-8, or contains a pattern
+    /// feature that requires falling back to `git2`.
+    Fallback,
+}
+
 /// One compiled `.gitignore` / exclude file anchored at `base_dir` (empty for
 /// global, repo-info, and worktree-root ignores; `"a/b"` for `a/b/.gitignore`).
 #[derive(Debug, Clone)]
 pub(crate) struct IgnoreFile {
     base_dir: Vec<u8>,
     rules: Vec<IgnoreRule>,
+    has_non_ascii: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -31,25 +42,46 @@ enum PatternMatcher {
 
 impl IgnoreFile {
     /// Parse a `.gitignore` / exclude file rooted at `base_dir` (worktree-relative
-    /// without leading or trailing slash).
-    pub(crate) fn parse(base_dir: Vec<u8>, content: &str) -> Self {
+    /// without leading or trailing slash). Returns `None` if any rule uses a
+    /// pattern construct requiring `git2` fallback (POSIX character classes,
+    /// unclosed `[`, or >= 3 wildcard `*` runs).
+    pub(crate) fn parse(base_dir: Vec<u8>, content: &str) -> Option<Self> {
         let mut rules = Vec::new();
+        let mut has_non_ascii = base_dir.iter().any(|&b| b >= 0x80);
         for raw_line in content.lines() {
             let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-            if let Some(rule) = parse_ignore_line(line) {
-                rules.push(rule);
+            match parse_ignore_line(line) {
+                ParsedLine::Ignore => {}
+                ParsedLine::Rule(rule, non_ascii) => {
+                    has_non_ascii |= non_ascii;
+                    rules.push(rule);
+                }
+                ParsedLine::Fallback => return None,
             }
         }
-        Self { base_dir, rules }
+        Some(Self {
+            base_dir,
+            rules,
+            has_non_ascii,
+        })
     }
 
-    pub(crate) fn load(base_dir: Vec<u8>, path: &Path) -> Option<Self> {
-        let content = fs::read_to_string(path).ok()?;
-        let parsed = Self::parse(base_dir, &content);
+    pub(crate) fn load(base_dir: Vec<u8>, path: &Path) -> IgnoreLoad {
+        let bytes = match fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return IgnoreLoad::Empty,
+            Err(_) => return IgnoreLoad::Fallback,
+        };
+        let Ok(content) = std::str::from_utf8(&bytes) else {
+            return IgnoreLoad::Fallback;
+        };
+        let Some(parsed) = Self::parse(base_dir, content) else {
+            return IgnoreLoad::Fallback;
+        };
         if parsed.rules.is_empty() {
-            None
+            IgnoreLoad::Empty
         } else {
-            Some(parsed)
+            IgnoreLoad::Loaded(parsed)
         }
     }
 
@@ -57,14 +89,19 @@ impl IgnoreFile {
         self.rules.is_empty()
     }
 
+    pub(crate) fn has_non_ascii(&self) -> bool {
+        self.has_non_ascii
+    }
+
     /// Evaluate this ignore file from last rule to first rule. Returns
     /// `Some(true)` if ignored, `Some(false)` if explicitly un-ignored by `!`,
     /// or `None` if no rule in this file matched.
-    fn match_path(&self, rel_path: &[u8], is_dir: bool) -> Option<bool> {
+    fn match_path(&self, rel_path: &[u8], is_dir: bool, ignorecase: bool) -> Option<bool> {
         let sub_path = if self.base_dir.is_empty() {
             rel_path
-        } else if rel_path.starts_with(&self.base_dir)
-            && rel_path.get(self.base_dir.len()) == Some(&b'/')
+        } else if rel_path.len() > self.base_dir.len()
+            && rel_path[self.base_dir.len()] == b'/'
+            && bytes_eq(&rel_path[..self.base_dir.len()], &self.base_dir, ignorecase)
         {
             &rel_path[self.base_dir.len() + 1..]
         } else {
@@ -81,7 +118,7 @@ impl IgnoreFile {
                 continue;
             }
             let target = if rule.anchored { sub_path } else { basename };
-            if rule.matcher.matches(target) {
+            if rule.matcher.matches(target, ignorecase) {
                 return Some(!rule.negated);
             }
         }
@@ -94,20 +131,43 @@ impl IgnoreFile {
 #[derive(Debug, Default, Clone)]
 pub(crate) struct BaseIgnores {
     layers: Vec<IgnoreFile>,
+    pub(crate) needs_fallback: bool,
 }
 
 impl BaseIgnores {
-    pub(crate) fn load(git_dir: &Path, configured_excludes: Option<&Path>) -> Self {
+    pub(crate) fn load(
+        git_dir: &Path,
+        configured_excludes: Option<&Path>,
+        ignorecase: bool,
+    ) -> Self {
         let mut layers = Vec::with_capacity(2);
+        let mut needs_fallback = false;
         if let Some(global_path) = resolve_global_excludes_path(configured_excludes) {
-            if let Some(file) = IgnoreFile::load(Vec::new(), &global_path) {
-                layers.push(file);
+            match IgnoreFile::load(Vec::new(), &global_path) {
+                IgnoreLoad::Loaded(file) => {
+                    if ignorecase && file.has_non_ascii() {
+                        needs_fallback = true;
+                    }
+                    layers.push(file);
+                }
+                IgnoreLoad::Empty => {}
+                IgnoreLoad::Fallback => needs_fallback = true,
             }
         }
-        if let Some(file) = IgnoreFile::load(Vec::new(), &git_dir.join("info").join("exclude")) {
-            layers.push(file);
+        match IgnoreFile::load(Vec::new(), &git_dir.join("info").join("exclude")) {
+            IgnoreLoad::Loaded(file) => {
+                if ignorecase && file.has_non_ascii() {
+                    needs_fallback = true;
+                }
+                layers.push(file);
+            }
+            IgnoreLoad::Empty => {}
+            IgnoreLoad::Fallback => needs_fallback = true,
         }
-        Self { layers }
+        Self {
+            layers,
+            needs_fallback,
+        }
     }
 }
 
@@ -131,13 +191,15 @@ fn resolve_global_excludes_path(configured: Option<&Path>) -> Option<PathBuf> {
 pub(crate) struct IgnoreStack<'a> {
     base: &'a BaseIgnores,
     scoped: Vec<IgnoreFile>,
+    ignorecase: bool,
 }
 
 impl<'a> IgnoreStack<'a> {
-    pub(crate) fn new(base: &'a BaseIgnores) -> Self {
+    pub(crate) fn new(base: &'a BaseIgnores, ignorecase: bool) -> Self {
         Self {
             base,
             scoped: Vec::new(),
+            ignorecase,
         }
     }
 
@@ -159,12 +221,12 @@ impl<'a> IgnoreStack<'a> {
     /// `info/exclude` -> global excludes). Last matching rule wins.
     pub(crate) fn is_ignored(&self, rel_path: &[u8], is_dir: bool) -> bool {
         for layer in self.scoped.iter().rev() {
-            if let Some(matched) = layer.match_path(rel_path, is_dir) {
+            if let Some(matched) = layer.match_path(rel_path, is_dir, self.ignorecase) {
                 return matched;
             }
         }
         for layer in self.base.layers.iter().rev() {
-            if let Some(matched) = layer.match_path(rel_path, is_dir) {
+            if let Some(matched) = layer.match_path(rel_path, is_dir, self.ignorecase) {
                 return matched;
             }
         }
@@ -172,10 +234,16 @@ impl<'a> IgnoreStack<'a> {
     }
 }
 
-fn parse_ignore_line(line: &str) -> Option<IgnoreRule> {
+enum ParsedLine {
+    Ignore,
+    Rule(IgnoreRule, bool),
+    Fallback,
+}
+
+fn parse_ignore_line(line: &str) -> ParsedLine {
     let bytes = line.as_bytes();
     if bytes.is_empty() {
-        return None;
+        return ParsedLine::Ignore;
     }
 
     // Strip unescaped trailing spaces (Git preserves `\ `).
@@ -194,7 +262,7 @@ fn parse_ignore_line(line: &str) -> Option<IgnoreRule> {
     }
     let slice = &bytes[..end];
     if slice.is_empty() || slice[0] == b'#' {
-        return None;
+        return ParsedLine::Ignore;
     }
 
     let (negated, mut pat) = if slice[0] == b'!' {
@@ -203,7 +271,7 @@ fn parse_ignore_line(line: &str) -> Option<IgnoreRule> {
         (false, slice)
     };
     if pat.is_empty() {
-        return None;
+        return ParsedLine::Ignore;
     }
 
     let dir_only = if pat.ends_with(b"/") {
@@ -213,7 +281,7 @@ fn parse_ignore_line(line: &str) -> Option<IgnoreRule> {
         false
     };
     if pat.is_empty() {
-        return None;
+        return ParsedLine::Ignore;
     }
 
     let anchored = if let Some(stripped) = pat.strip_prefix(b"/") {
@@ -223,44 +291,138 @@ fn parse_ignore_line(line: &str) -> Option<IgnoreRule> {
         pat.contains(&b'/')
     };
     if pat.is_empty() {
-        return None;
+        return ParsedLine::Ignore;
     }
 
-    let matcher = compile_pattern(pat);
-    Some(IgnoreRule {
-        negated,
-        dir_only,
-        anchored,
-        matcher,
-    })
+    let non_ascii = pat.iter().any(|&b| b >= 0x80);
+    let Some(matcher) = compile_pattern(pat) else {
+        return ParsedLine::Fallback;
+    };
+    ParsedLine::Rule(
+        IgnoreRule {
+            negated,
+            dir_only,
+            anchored,
+            matcher,
+        },
+        non_ascii,
+    )
 }
 
-fn compile_pattern(pat: &[u8]) -> PatternMatcher {
+fn compile_pattern(pat: &[u8]) -> Option<PatternMatcher> {
     let has_meta = |s: &[u8]| s.iter().any(|&b| matches!(b, b'*' | b'?' | b'[' | b'\\'));
     if !has_meta(pat) {
-        return PatternMatcher::Literal(pat.to_vec());
+        return Some(PatternMatcher::Literal(pat.to_vec()));
     }
     if let Some(rest) = pat.strip_prefix(b"*") {
         if !rest.is_empty() && !has_meta(rest) && !rest.contains(&b'/') {
-            return PatternMatcher::Suffix(rest.to_vec());
+            return Some(PatternMatcher::Suffix(rest.to_vec()));
         }
     }
     if let Some(head) = pat.strip_suffix(b"*") {
         if !head.is_empty() && !has_meta(head) && !head.contains(&b'/') {
-            return PatternMatcher::Prefix(head.to_vec());
+            return Some(PatternMatcher::Prefix(head.to_vec()));
         }
     }
-    PatternMatcher::Glob(pat.to_vec())
+    if !is_safe_wildmatch_pattern(pat) {
+        return None;
+    }
+    Some(PatternMatcher::Glob(pat.to_vec()))
+}
+
+/// Reject patterns that could diverge from Git's `wildmatch` or cause
+/// exponential backtracking: POSIX character classes (`[:`), unclosed `[`,
+/// or `>= 3` wildcard `*` runs.
+fn is_safe_wildmatch_pattern(pat: &[u8]) -> bool {
+    let mut i = 0usize;
+    let mut star_runs = 0usize;
+    while i < pat.len() {
+        match pat[i] {
+            b'\\' => {
+                i += 2;
+            }
+            b'*' => {
+                star_runs += 1;
+                if star_runs >= 3 {
+                    return false;
+                }
+                while i < pat.len() && pat[i] == b'*' {
+                    i += 1;
+                }
+            }
+            b'[' => {
+                i += 1;
+                if i < pat.len() && (pat[i] == b'!' || pat[i] == b'^') {
+                    i += 1;
+                }
+                let mut first = true;
+                let mut closed = false;
+                while i < pat.len() {
+                    if pat[i] == b']' && !first {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    first = false;
+                    if pat[i] == b'[' && i + 1 < pat.len() && pat[i + 1] == b':' {
+                        return false;
+                    }
+                    if pat[i] == b'\\' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !closed {
+                    return false;
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    true
+}
+
+#[inline]
+fn byte_eq(a: u8, b: u8, ignorecase: bool) -> bool {
+    if ignorecase {
+        a.eq_ignore_ascii_case(&b)
+    } else {
+        a == b
+    }
+}
+
+#[inline]
+fn bytes_eq(a: &[u8], b: &[u8], ignorecase: bool) -> bool {
+    if ignorecase {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
 }
 
 impl PatternMatcher {
     #[inline]
-    fn matches(&self, target: &[u8]) -> bool {
+    fn matches(&self, target: &[u8], ignorecase: bool) -> bool {
         match self {
-            Self::Literal(lit) => target == lit.as_slice(),
-            Self::Suffix(suf) => !target.contains(&b'/') && target.ends_with(suf.as_slice()),
-            Self::Prefix(pre) => !target.contains(&b'/') && target.starts_with(pre.as_slice()),
-            Self::Glob(pat) => wildmatch(pat, target),
+            Self::Literal(lit) => bytes_eq(target, lit.as_slice(), ignorecase),
+            Self::Suffix(suf) => {
+                !target.contains(&b'/')
+                    && target.len() >= suf.len()
+                    && bytes_eq(
+                        &target[target.len() - suf.len()..],
+                        suf.as_slice(),
+                        ignorecase,
+                    )
+            }
+            Self::Prefix(pre) => {
+                !target.contains(&b'/')
+                    && target.len() >= pre.len()
+                    && bytes_eq(&target[..pre.len()], pre.as_slice(), ignorecase)
+            }
+            Self::Glob(pat) => wildmatch_case(pat, target, ignorecase),
         }
     }
 }
@@ -268,11 +430,16 @@ impl PatternMatcher {
 /// Git `wildmatch(WM_PATHNAME)` matcher supporting `*` (non-`/`), `?` (non-`/`),
 /// `**` (including `**/`, `/**`, `/**/`), `[...]` character classes (`!` / `^`
 /// negation, `a-z` ranges), and `\` escapes.
+#[allow(dead_code)]
 pub(crate) fn wildmatch(pat: &[u8], text: &[u8]) -> bool {
-    wildmatch_rec(pat, text)
+    wildmatch_rec(pat, text, false)
 }
 
-fn wildmatch_rec(pat: &[u8], text: &[u8]) -> bool {
+pub(crate) fn wildmatch_case(pat: &[u8], text: &[u8], ignorecase: bool) -> bool {
+    wildmatch_rec(pat, text, ignorecase)
+}
+
+fn wildmatch_rec(pat: &[u8], text: &[u8], ignorecase: bool) -> bool {
     let mut p = 0usize;
     let mut t = 0usize;
 
@@ -295,11 +462,13 @@ fn wildmatch_rec(pat: &[u8], text: &[u8]) -> bool {
                     if at_start && followed_by_slash {
                         let rest_pat = &pat[after + 1..];
                         // Match zero directories (skip `**/`) or any prefix ending in `/`.
-                        if wildmatch_rec(rest_pat, &text[t..]) {
+                        if wildmatch_rec(rest_pat, &text[t..], ignorecase) {
                             return true;
                         }
                         for i in t..text.len() {
-                            if text[i] == b'/' && wildmatch_rec(rest_pat, &text[i + 1..]) {
+                            if text[i] == b'/'
+                                && wildmatch_rec(rest_pat, &text[i + 1..], ignorecase)
+                            {
                                 return true;
                             }
                         }
@@ -316,7 +485,7 @@ fn wildmatch_rec(pat: &[u8], text: &[u8]) -> bool {
                 }
                 let mut cur = t;
                 loop {
-                    if wildmatch_rec(&pat[p..], &text[cur..]) {
+                    if wildmatch_rec(&pat[p..], &text[cur..], ignorecase) {
                         return true;
                     }
                     if cur >= text.len() || text[cur] == b'/' {
@@ -334,7 +503,7 @@ fn wildmatch_rec(pat: &[u8], text: &[u8]) -> bool {
             }
             b'\\' => {
                 p += 1;
-                if p >= pat.len() || t >= text.len() || pat[p] != text[t] {
+                if p >= pat.len() || t >= text.len() || !byte_eq(pat[p], text[t], ignorecase) {
                     return false;
                 }
                 p += 1;
@@ -344,7 +513,8 @@ fn wildmatch_rec(pat: &[u8], text: &[u8]) -> bool {
                 if t >= text.len() || text[t] == b'/' {
                     return false;
                 }
-                let Some((matched, next_p)) = match_char_class(pat, p + 1, text[t]) else {
+                let Some((matched, next_p)) = match_char_class(pat, p + 1, text[t], ignorecase)
+                else {
                     // Malformed `[`: treat literally.
                     if text[t] != b'[' {
                         return false;
@@ -360,7 +530,7 @@ fn wildmatch_rec(pat: &[u8], text: &[u8]) -> bool {
                 t += 1;
             }
             b => {
-                if t >= text.len() || text[t] != b {
+                if t >= text.len() || !byte_eq(b, text[t], ignorecase) {
                     return false;
                 }
                 p += 1;
@@ -372,7 +542,7 @@ fn wildmatch_rec(pat: &[u8], text: &[u8]) -> bool {
     t == text.len()
 }
 
-fn match_char_class(pat: &[u8], mut i: usize, ch: u8) -> Option<(bool, usize)> {
+fn match_char_class(pat: &[u8], mut i: usize, ch: u8, ignorecase: bool) -> Option<(bool, usize)> {
     if i >= pat.len() {
         return None;
     }
@@ -382,6 +552,11 @@ fn match_char_class(pat: &[u8], mut i: usize, ch: u8) -> Option<(bool, usize)> {
     }
     let mut matched = false;
     let mut first = true;
+    let folded_ch = if ignorecase {
+        ch.to_ascii_lowercase()
+    } else {
+        ch
+    };
 
     while i < pat.len() {
         if pat[i] == b']' && !first {
@@ -412,10 +587,15 @@ fn match_char_class(pat: &[u8], mut i: usize, ch: u8) -> Option<(bool, usize)> {
                 i += 1;
                 c
             };
-            if ch >= start_ch && ch <= end_ch {
+            let (lo, hi) = if ignorecase {
+                (start_ch.to_ascii_lowercase(), end_ch.to_ascii_lowercase())
+            } else {
+                (start_ch, end_ch)
+            };
+            if folded_ch >= lo && folded_ch <= hi {
                 matched = true;
             }
-        } else if ch == start_ch {
+        } else if byte_eq(ch, start_ch, ignorecase) {
             matched = true;
         }
     }
@@ -429,11 +609,14 @@ mod tests {
     #[test]
     fn gitignore_rules_negation_anchoring_and_globstar() {
         let base = BaseIgnores::default();
-        let mut stack = IgnoreStack::new(&base);
-        stack.push(IgnoreFile::parse(
-            Vec::new(),
-            "*.log\n!important.log\n/root-only.txt\ndir-only/\na/**/b.txt\n[a-c].tmp\n",
-        ));
+        let mut stack = IgnoreStack::new(&base, false);
+        stack.push(
+            IgnoreFile::parse(
+                Vec::new(),
+                "*.log\n!important.log\n/root-only.txt\ndir-only/\na/**/b.txt\n[a-c].tmp\n",
+            )
+            .unwrap(),
+        );
 
         assert!(stack.is_ignored(b"debug.log", false));
         assert!(stack.is_ignored(b"sub/debug.log", false));
@@ -454,11 +637,28 @@ mod tests {
         assert!(!stack.is_ignored(b"d.tmp", false));
 
         // Nested .gitignore overrides root .gitignore.
-        stack.push(IgnoreFile::parse(
-            b"sub".to_vec(),
-            "important.log\n!keep.log\n",
-        ));
+        stack.push(IgnoreFile::parse(b"sub".to_vec(), "important.log\n!keep.log\n").unwrap());
         assert!(stack.is_ignored(b"sub/important.log", false));
         assert!(!stack.is_ignored(b"sub/keep.log", false));
+    }
+
+    #[test]
+    fn gitignore_ignorecase_and_wildmatch_fallback_guards() {
+        let base = BaseIgnores::default();
+        let mut stack = IgnoreStack::new(&base, true);
+        stack.push(IgnoreFile::parse(Vec::new(), "*.LOG\n!Keep.log\nPre*\n[A-C]?.tmp\n").unwrap());
+        assert!(stack.is_ignored(b"debug.log", false));
+        assert!(!stack.is_ignored(b"keep.log", false));
+        assert!(stack.is_ignored(b"prefix.txt", false));
+        assert!(stack.is_ignored(b"b1.TMP", false));
+
+        // POSIX character class, unclosed bracket, and >= 3 wildcard runs fall back.
+        assert!(IgnoreFile::parse(Vec::new(), "[[:alpha:]].txt\n").is_none());
+        assert!(IgnoreFile::parse(Vec::new(), "[unclosed.txt\n").is_none());
+        assert!(IgnoreFile::parse(Vec::new(), "a*b*c*d\n").is_none());
+
+        // Non-ASCII rule sets has_non_ascii.
+        let non_ascii = IgnoreFile::parse(Vec::new(), "café.txt\n").unwrap();
+        assert!(non_ascii.has_non_ascii());
     }
 }
