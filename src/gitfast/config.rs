@@ -4,6 +4,9 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use super::cache::{get_or_load_status_config, repo_config_cache, FileStamp, StatusConfigStamp};
 
 /// Upstream tracking configuration for a single local branch.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -137,13 +140,19 @@ impl RawStatusSettings {
 }
 
 impl RepoConfig {
-    /// Parse `<git_dir>/config` in a single pass. Missing or unreadable config
-    /// files return an empty config.
-    pub(crate) fn load(git_dir: &Path) -> Self {
-        let Ok(content) = fs::read_to_string(git_dir.join("config")) else {
-            return Self::default();
-        };
-        Self::parse(&content)
+    /// Parse `<git_dir>/config` via the stat-validated in-process cache.
+    /// Missing or unreadable config files return an empty config.
+    pub(crate) fn load(git_dir: &Path) -> Arc<Self> {
+        let path = git_dir.join("config");
+        repo_config_cache().get_or_load(&path, |stamp| {
+            if stamp.is_none() {
+                return Arc::new(Self::default());
+            }
+            match fs::read_to_string(&path) {
+                Ok(content) => Arc::new(Self::parse(&content)),
+                Err(_) => Arc::new(Self::default()),
+            }
+        })
     }
 
     /// Whether the ref backend or object format requires falling back to `git2`.
@@ -289,31 +298,53 @@ impl RepoConfig {
         }
     }
     /// Resolve effective [`StatusConfig`] across system, global, and repo
-    /// config layers. Falls back to `git2::Config` only when `[include]` /
-    /// `[includeIf]` directives are present so conditional includes work even
-    /// on the fast dirty-status path.
-    pub(crate) fn resolve_status_config(&self, git_dir: &Path) -> StatusConfig {
-        let mut combined = RawStatusSettings::default();
-        let mut any_includes = self.has_includes;
+    /// config layers (cached and validated against every config file's stat
+    /// stamp + relevant environment variables). Falls back to `git2::Config`
+    /// only when `[include]` / `[includeIf]` directives are present.
+    pub(crate) fn resolve_status_config(&self, git_dir: &Path) -> Arc<StatusConfig> {
+        let mut paths = global_config_paths();
+        let repo_cfg_path = git_dir.join("config");
+        let files: Vec<(PathBuf, Option<FileStamp>)> = paths
+            .iter()
+            .chain(std::iter::once(&repo_cfg_path))
+            .map(|p| (p.clone(), FileStamp::of_path(p)))
+            .collect();
+        let env_sig = [
+            std::env::var("GIT_CONFIG_NOSYSTEM").ok(),
+            std::env::var("GIT_CONFIG_SYSTEM").ok(),
+            std::env::var("GIT_CONFIG_GLOBAL").ok(),
+            std::env::var("XDG_CONFIG_HOME").ok(),
+            std::env::var("HOME").ok(),
+        ];
+        let stamp = StatusConfigStamp { files, env_sig };
 
-        for path in global_config_paths() {
-            if let Ok(content) = fs::read_to_string(&path) {
-                let parsed = Self::parse(&content);
-                if parsed.has_includes {
-                    any_includes = true;
+        get_or_load_status_config(git_dir, stamp, || {
+            let mut combined = RawStatusSettings::default();
+            let mut any_includes = self.has_includes;
+
+            for path in paths.drain(..) {
+                if let Ok(content) = fs::read_to_string(&path) {
+                    let parsed = Self::parse(&content);
+                    if parsed.has_includes {
+                        any_includes = true;
+                    }
+                    combined.overlay(&parsed.raw_status);
                 }
-                combined.overlay(&parsed.raw_status);
             }
-        }
 
-        if any_includes {
-            if let Some(cfg) = status_config_via_git2(git_dir) {
-                return cfg;
+            if any_includes {
+                // Never cache `StatusConfig` when `[include]`/`[includeIf]` is
+                // present so edits to included files are observed immediately.
+                if let Some(cfg) = status_config_via_git2(git_dir) {
+                    return (cfg, false);
+                }
+                combined.overlay(&self.raw_status);
+                return (combined.into_status_config(), false);
             }
-        }
 
-        combined.overlay(&self.raw_status);
-        combined.into_status_config()
+            combined.overlay(&self.raw_status);
+            (combined.into_status_config(), true)
+        })
     }
 }
 
@@ -683,6 +714,32 @@ mod tests {
         assert_eq!(
             cfg.resolve_upstream_ref("main"),
             UpstreamConfig::Ref("refs/remotes/origin/first".to_string())
+        );
+    }
+
+    #[test]
+    fn status_config_does_not_cache_when_includes_are_present() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let main = tmp.path().join("main");
+        crate::testgit::init_repo(&main);
+
+        let inc_path = tmp.path().join("included.gitconfig");
+        fs::write(&inc_path, "[core]\n\tfilemode = false\n").unwrap();
+        crate::testgit::git(
+            &main,
+            &["config", "include.path", inc_path.to_str().unwrap()],
+        );
+
+        let git_dir = main.join(".git");
+        let cfg1 = RepoConfig::load(&git_dir).resolve_status_config(&git_dir);
+        assert!(!cfg1.filemode);
+
+        // Mutate ONLY the included file without touching `.git/config`.
+        fs::write(&inc_path, "[core]\n\tfilemode = true\n").unwrap();
+        let cfg2 = RepoConfig::load(&git_dir).resolve_status_config(&git_dir);
+        assert!(
+            cfg2.filemode,
+            "edits to included config files must be observed immediately"
         );
     }
 }

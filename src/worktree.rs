@@ -28,6 +28,9 @@ use std::path::{Path, PathBuf};
 use rayon::prelude::*;
 
 use crate::error::{Error, Result};
+use crate::gitfast::cache::{
+    get_commit_meta, get_short_id, put_commit_meta, put_short_id, BulkStamp, FileStamp,
+};
 use crate::gitfast::commit_graph::{BaseAncestors, CommitGraph};
 use crate::gitfast::config::{RepoConfig, UpstreamConfig};
 use crate::gitfast::refs::RefTable;
@@ -66,7 +69,7 @@ pub fn list(ctx: &RepoContext, opts: &ListOptions) -> Result<Vec<WorktreeInfo>> 
 
     let mut refs = RefTable::load(&ctx.git_dir);
     let commit_graph = CommitGraph::load(&ctx.git_dir);
-    let mut oid_cache = OidMetaCache::new(&ctx.git_dir, commit_graph.as_ref());
+    let mut oid_cache = OidMetaCache::new(&ctx.git_dir, commit_graph.as_deref());
 
     let main_head_content = fs::read_to_string(ctx.git_dir.join("HEAD")).ok();
     let (raw_main_branch, main_oid) = main_head_content
@@ -84,6 +87,8 @@ pub fn list(ctx: &RepoContext, opts: &ListOptions) -> Result<Vec<WorktreeInfo>> 
     let mut infos = Vec::with_capacity(1 + linked_entries.len());
     let mut tip_oids: Vec<Option<Oid20>> = Vec::with_capacity(1 + linked_entries.len());
     let mut head_trees: Vec<Option<Oid20>> = Vec::with_capacity(1 + linked_entries.len());
+    let mut index_stamps: Vec<Option<Option<BulkStamp>>> =
+        Vec::with_capacity(1 + linked_entries.len());
 
     infos.push(WorktreeInfo {
         name: "main".to_string(),
@@ -100,6 +105,7 @@ pub fn list(ctx: &RepoContext, opts: &ListOptions) -> Result<Vec<WorktreeInfo>> 
     });
     tip_oids.push(main_oid);
     head_trees.push(main_tree);
+    index_stamps.push(None);
 
     for entry in linked_entries {
         let (branch, oid) = if let Some(oid) = entry.pre_resolved_oid {
@@ -126,6 +132,7 @@ pub fn list(ctx: &RepoContext, opts: &ListOptions) -> Result<Vec<WorktreeInfo>> 
         });
         tip_oids.push(oid);
         head_trees.push(head_tree);
+        index_stamps.push(entry.index_stamp);
     }
 
     if !opts.with_status {
@@ -146,7 +153,7 @@ pub fn list(ctx: &RepoContext, opts: &ListOptions) -> Result<Vec<WorktreeInfo>> 
     };
 
     let mut base_ancestors = base.as_ref().and_then(|b| {
-        let cg = commit_graph.as_ref()?;
+        let cg = commit_graph.as_deref()?;
         let base_idx = cg.lookup(&b.oid20?)?;
         BaseAncestors::new(cg, base_idx)
     });
@@ -181,7 +188,7 @@ pub fn list(ctx: &RepoContext, opts: &ListOptions) -> Result<Vec<WorktreeInfo>> 
                                 if let Some((a, b)) = compute_ahead_behind(
                                     local_oid,
                                     up_oid,
-                                    commit_graph.as_ref(),
+                                    commit_graph.as_deref(),
                                     &mut ab_cache,
                                     &mut oid_cache,
                                 ) {
@@ -225,7 +232,7 @@ pub fn list(ctx: &RepoContext, opts: &ListOptions) -> Result<Vec<WorktreeInfo>> 
                 } else if let Some(&cached) = merged_cache.get(&tip) {
                     cached
                 } else {
-                    let from_cg = commit_graph.as_ref().and_then(|cg| {
+                    let from_cg = commit_graph.as_deref().and_then(|cg| {
                         let tip_idx = cg.lookup(&tip)?;
                         base_ancestors.as_mut()?.is_ancestor(tip_idx)
                     });
@@ -263,16 +270,21 @@ pub fn list(ctx: &RepoContext, opts: &ListOptions) -> Result<Vec<WorktreeInfo>> 
         .par_iter_mut()
         .zip(graph_statuses.into_par_iter())
         .zip(head_trees.into_par_iter())
-        .for_each(|((info, gs), head_tree)| {
+        .zip(index_stamps.into_par_iter())
+        .for_each(|(((info, gs), head_tree), idx_stamp)| {
             if !info.is_missing {
                 let index_path = if info.is_main {
                     ctx.git_dir.join("index")
                 } else {
                     worktrees_dir.join(&info.name).join("index")
                 };
-                if let Some((dirty, dirty_count)) =
-                    worktree_dirty_count(&info.path, &index_path, head_tree, &shared_status)
-                {
+                if let Some((dirty, dirty_count)) = worktree_dirty_count(
+                    &info.path,
+                    &index_path,
+                    idx_stamp,
+                    head_tree,
+                    &shared_status,
+                ) {
                     info.status = Some(WorktreeStatus {
                         dirty,
                         dirty_count,
@@ -327,12 +339,14 @@ struct GraphStatus {
 
 type OidMeta = (Option<String>, Option<i64>, Option<Oid20>);
 
-/// Memoizes `(short_id, head_time, root_tree_oid)` per unique commit OID and
-/// lazily opens at most one bare `git2::Repository` handle for the common
-/// `.git` directory.
+/// Memoizes `(short_id, head_time, root_tree_oid)` per unique commit OID,
+/// backed by the global immutable commit-metadata cache and pack/loose-dir
+/// validated `short_id` cache so warm calls avoid opening `git2::Repository`
+/// completely.
 struct OidMetaCache<'a> {
     git_dir: &'a Path,
     commit_graph: Option<&'a CommitGraph>,
+    pack_dir_stamp: Option<Option<FileStamp>>,
     bare_repo: Option<git2::Repository>,
     cache: HashMap<Oid20, OidMeta>,
 }
@@ -342,9 +356,16 @@ impl<'a> OidMetaCache<'a> {
         Self {
             git_dir,
             commit_graph,
+            pack_dir_stamp: None,
             bare_repo: None,
             cache: HashMap::new(),
         }
+    }
+
+    fn pack_stamp(&mut self) -> Option<FileStamp> {
+        *self
+            .pack_dir_stamp
+            .get_or_insert_with(|| FileStamp::of_path(&self.git_dir.join("objects").join("pack")))
     }
 
     fn bare_repo(&mut self) -> Result<&git2::Repository> {
@@ -359,40 +380,73 @@ impl<'a> OidMetaCache<'a> {
             return cached.clone();
         }
 
-        let cg_meta = self.commit_graph.and_then(|cg| {
-            cg.lookup(&oid)
-                .map(|idx| (cg.commit_time(idx), cg.root_tree_oid(idx)))
+        let immutable_meta = get_commit_meta(&oid).or_else(|| {
+            let cg = self.commit_graph?;
+            let idx = cg.lookup(&oid)?;
+            let meta = (cg.commit_time(idx), cg.root_tree_oid(idx));
+            put_commit_meta(oid, meta);
+            Some(meta)
         });
+        let pack_stamp = self.pack_stamp();
+        let cached_short = get_short_id(self.git_dir, pack_stamp, oid);
 
+        if let (Some(short), Some((ts, tree))) = (cached_short.clone(), immutable_meta) {
+            let res = (Some(short), Some(ts), Some(tree));
+            self.cache.insert(oid, res.clone());
+            return res;
+        }
+
+        let git_dir = self.git_dir;
         let result = match self.bare_repo() {
             Ok(repo) => {
                 let g_oid = to_git2_oid(oid);
-                if let Some((ts, tree)) = cg_meta {
-                    (short_id(repo, g_oid), Some(ts), Some(tree))
+                if let Some((ts, tree)) = immutable_meta {
+                    let short = cached_short.or_else(|| short_id(repo, g_oid));
+                    if let Some(s) = &short {
+                        put_short_id(git_dir, pack_stamp, oid, s.clone());
+                    }
+                    (short, Some(ts), Some(tree))
                 } else if let Ok(commit) = repo.find_commit(g_oid) {
-                    let short = commit
-                        .as_object()
-                        .short_id()
-                        .ok()
-                        .and_then(|b| b.as_str().ok().map(str::to_owned));
-                    (
-                        short,
-                        Some(commit.time().seconds()),
-                        from_git2_oid(commit.tree_id()),
-                    )
+                    let short = cached_short.or_else(|| {
+                        commit
+                            .as_object()
+                            .short_id()
+                            .ok()
+                            .and_then(|b| b.as_str().ok().map(str::to_owned))
+                    });
+                    let ts = commit.time().seconds();
+                    let tree = from_git2_oid(commit.tree_id());
+                    if let Some(t) = tree {
+                        put_commit_meta(oid, (ts, t));
+                    }
+                    if let Some(s) = &short {
+                        put_short_id(git_dir, pack_stamp, oid, s.clone());
+                    }
+                    (short, Some(ts), tree)
                 } else {
                     let obj = repo.find_object(g_oid, None).ok();
-                    let short = obj
-                        .as_ref()
-                        .and_then(|o| o.short_id().ok())
-                        .and_then(|b| b.as_str().ok().map(str::to_owned));
+                    let short = cached_short.or_else(|| {
+                        obj.as_ref()
+                            .and_then(|o| o.short_id().ok())
+                            .and_then(|b| b.as_str().ok().map(str::to_owned))
+                    });
                     let peeled = obj.as_ref().and_then(|o| o.peel_to_commit().ok());
                     let time = peeled.as_ref().map(|c| c.time().seconds());
                     let tree = peeled.as_ref().and_then(|c| from_git2_oid(c.tree_id()));
+                    if let (Some(ts), Some(t)) = (time, tree) {
+                        put_commit_meta(oid, (ts, t));
+                    }
+                    if let Some(s) = &short {
+                        put_short_id(git_dir, pack_stamp, oid, s.clone());
+                    }
                     (short, time, tree)
                 }
             }
-            Err(_) => (None, cg_meta.map(|m| m.0), cg_meta.map(|m| m.1)),
+            Err(_) => (
+                cached_short,
+                immutable_meta.map(|m| m.0),
+                immutable_meta.map(|m| m.1),
+            ),
         };
 
         self.cache.insert(oid, result.clone());
@@ -2128,5 +2182,104 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn stat_validated_caches_observe_every_mutation_immediately() {
+        let (tmp, ctx) = fixture();
+        let wt = tmp.path().join("wts").join("feat");
+        add_worktree(&ctx, &wt, "feat");
+        let opts = status_opts();
+
+        // Warm all caches (config, packed-refs, loose refs, admin, index, oid, gitignore).
+        let infos = list(&ctx, &opts).unwrap();
+        let initial_head = entry(&infos, "feat").head.clone().unwrap();
+        assert!(!entry(&infos, "feat").is_locked);
+        assert!(!entry(&infos, "feat").status.as_ref().unwrap().dirty);
+        assert_eq!(entry(&infos, "feat").status.as_ref().unwrap().ahead, None);
+
+        // 1. Worktree file edit immediately observed.
+        fs::write(wt.join("untracked.log"), "x").unwrap();
+        let infos = list(&ctx, &opts).unwrap();
+        assert!(entry(&infos, "feat").status.as_ref().unwrap().dirty);
+        assert_eq!(
+            entry(&infos, "feat").status.as_ref().unwrap().dirty_count,
+            1
+        );
+
+        // 2. `.gitignore` addition & modification immediately invalidates ignore cache.
+        fs::write(wt.join(".gitignore"), "*.log\n").unwrap();
+        git(&wt, &["add", ".gitignore"]);
+        git(&wt, &["commit", "-m", "ignore logs"]);
+        let infos = list(&ctx, &opts).unwrap();
+        assert!(!entry(&infos, "feat").status.as_ref().unwrap().dirty);
+        let head_after_commit = entry(&infos, "feat").head.clone().unwrap();
+        assert_ne!(head_after_commit, initial_head);
+
+        // Un-ignore via `.gitignore` edit: dirty immediately becomes true.
+        fs::write(wt.join(".gitignore"), "!untracked.log\n").unwrap();
+        let infos = list(&ctx, &opts).unwrap();
+        assert!(entry(&infos, "feat").status.as_ref().unwrap().dirty);
+        assert_eq!(
+            entry(&infos, "feat").status.as_ref().unwrap().dirty_count,
+            2
+        );
+        git(&wt, &["checkout", "--", ".gitignore"]);
+        fs::remove_file(wt.join("untracked.log")).unwrap();
+
+        // 3. `.git/config` mutation (setting upstream) immediately reflects ahead/behind.
+        git(&wt, &["branch", "--set-upstream-to=main", "feat"]);
+        let infos = list(&ctx, &opts).unwrap();
+        assert_eq!(
+            entry(&infos, "feat").status.as_ref().unwrap().ahead,
+            Some(1)
+        );
+        assert_eq!(
+            entry(&infos, "feat").status.as_ref().unwrap().behind,
+            Some(0)
+        );
+
+        // 4. `packed-refs` mutation immediately updates resolved HEAD.
+        git(&ctx.main_root, &["pack-refs", "--all"]);
+        let infos = list(&ctx, &opts).unwrap();
+        assert_eq!(
+            entry(&infos, "feat").head.as_deref(),
+            Some(head_after_commit.as_str())
+        );
+        commit_file(&wt, "packed-update.txt");
+        git(&ctx.main_root, &["pack-refs", "--all"]);
+        let infos = list(&ctx, &opts).unwrap();
+        let head_after_pack = entry(&infos, "feat").head.clone().unwrap();
+        assert_ne!(head_after_pack, head_after_commit);
+        assert_eq!(
+            entry(&infos, "feat").status.as_ref().unwrap().ahead,
+            Some(2)
+        );
+
+        // 5. Worktree lock & unlock immediately invalidates admin cache.
+        git(
+            &ctx.main_root,
+            &["worktree", "lock", wt.to_str().unwrap(), "--reason", "pin"],
+        );
+        let infos = list(&ctx, &opts).unwrap();
+        assert!(entry(&infos, "feat").is_locked);
+        assert_eq!(entry(&infos, "feat").lock_reason.as_deref(), Some("pin"));
+        git(
+            &ctx.main_root,
+            &["worktree", "unlock", wt.to_str().unwrap()],
+        );
+        let infos = list(&ctx, &opts).unwrap();
+        assert!(!entry(&infos, "feat").is_locked);
+        assert_eq!(entry(&infos, "feat").lock_reason, None);
+
+        // 6. `.git/index` mutation (staging a file) immediately reflects dirty count.
+        fs::write(wt.join("staged.txt"), "hi\n").unwrap();
+        git(&wt, &["add", "staged.txt"]);
+        let infos = list(&ctx, &opts).unwrap();
+        assert!(entry(&infos, "feat").status.as_ref().unwrap().dirty);
+        assert_eq!(
+            entry(&infos, "feat").status.as_ref().unwrap().dirty_count,
+            1
+        );
     }
 }

@@ -2,21 +2,27 @@
 //! - macOS `getattrlistbulk(2)` (1 kernel call per batch of entries with full
 //!   name/type/size/mtime/ctime/ino/mode, zero per-file `stat` calls);
 //! - Linux `openat` + `readdir` + `fstatat(AT_SYMLINK_NOFOLLOW)`;
+//! - zero-allocation thread-local scratch arena (`bulk_buf`, flat `names_arena`,
+//!   `entries_arena`, `rel_buf`, `seen`, `cstr_buf`) with `openat` fd recursion;
 //! - O(1) `HEAD == Index` proof via `.git/index` `TREE` cache-tree;
-//! - 4-layer `.gitignore` matching with O(log N) tracked-prefix directory pruning;
+//! - narrowed `[dir_lo..dir_hi]` binary search per directory;
+//! - stat-validated 4-layer `.gitignore` matching with tracked-prefix pruning;
 //! - pure-Rust SHA-1 verification for racily-clean/stat-dirty files when no
 //!   text conversion or filters apply;
 //! - sound per-worktree `git2` fallback for every edge case.
 
+use std::cell::RefCell;
 use std::ffi::CString;
 use std::fs;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use super::cache::{get_or_load_ignore_with_stamp, BulkStamp, CachedIgnore};
 use super::config::{RepoConfig, StatusConfig};
 use super::gitignore::{BaseIgnores, IgnoreFile, IgnoreLoad, IgnoreStack};
-use super::index::{load_index, IndexEntry, IndexLoad, ParsedIndex, EMPTY_TREE_OID};
+use super::index::{load_index_with_hint, IndexEntry, IndexLoad, ParsedIndex, EMPTY_TREE_OID};
 use super::refs::RefTable;
 use super::Oid20;
 use crate::error::Result;
@@ -25,7 +31,7 @@ use crate::worktree::dirty_status_options;
 /// Repo-wide status configuration and base ignore rules, computed ONCE per
 /// `worktree::list` call and shared read-only across rayon workers.
 pub(crate) struct SharedStatusContext {
-    pub(crate) status_cfg: StatusConfig,
+    pub(crate) status_cfg: Arc<StatusConfig>,
     pub(crate) base_ignores: BaseIgnores,
     pub(crate) repo_has_attributes: bool,
     pub(crate) force_git2: bool,
@@ -83,13 +89,21 @@ fn attributes_file_has_rules(path: &Path) -> bool {
 pub(crate) fn worktree_dirty_count(
     wt_path: &Path,
     index_path: &Path,
+    index_stamp_hint: Option<Option<BulkStamp>>,
     head_tree_oid: Option<Oid20>,
     shared: &SharedStatusContext,
 ) -> Option<(bool, usize)> {
     if shared.force_git2 {
         return compute_dirty_git2(wt_path);
     }
-    match scan_worktree_native(wt_path, index_path, head_tree_oid, shared, false) {
+    match scan_worktree_native(
+        wt_path,
+        index_path,
+        index_stamp_hint,
+        head_tree_oid,
+        shared,
+        false,
+    ) {
         NativeScan::Count(n) => Some((n > 0, n)),
         NativeScan::Fallback => compute_dirty_git2(wt_path),
         NativeScan::Unreadable => None,
@@ -116,7 +130,7 @@ pub(crate) fn is_dirty_fast(wt_path: &Path) -> Result<bool> {
     };
 
     let index_path = wt_git_dir.join("index");
-    match scan_worktree_native(wt_path, &index_path, head_tree_oid, &shared, true) {
+    match scan_worktree_native(wt_path, &index_path, None, head_tree_oid, &shared, true) {
         NativeScan::Count(n) => Ok(n > 0),
         NativeScan::Fallback | NativeScan::Unreadable => is_dirty_git2(wt_path),
     }
@@ -164,7 +178,6 @@ fn resolve_head_tree_oid(wt_git_dir: &Path, common_git_dir: &Path) -> HeadTree {
     let mut refs = RefTable::load(common_git_dir);
     let (_, head_oid) = refs.resolve_head_content(&head_content);
     let Some(oid) = head_oid else {
-        // Check if unborn branch vs unreadable HEAD.
         let line = head_content.lines().next().unwrap_or("").trim();
         if line.starts_with("ref:") {
             return HeadTree::Unborn;
@@ -172,9 +185,15 @@ fn resolve_head_tree_oid(wt_git_dir: &Path, common_git_dir: &Path) -> HeadTree {
         return HeadTree::Unknown;
     };
 
+    if let Some((_, tree)) = super::cache::get_commit_meta(&oid) {
+        return HeadTree::CommitTree(tree);
+    }
+
     if let Some(cg) = super::commit_graph::CommitGraph::load(common_git_dir) {
         if let Some(idx) = cg.lookup(&oid) {
-            return HeadTree::CommitTree(cg.root_tree_oid(idx));
+            let tree = cg.root_tree_oid(idx);
+            super::cache::put_commit_meta(oid, (cg.commit_time(idx), tree));
+            return HeadTree::CommitTree(tree);
         }
     }
 
@@ -185,7 +204,10 @@ fn resolve_head_tree_oid(wt_git_dir: &Path, common_git_dir: &Path) -> HeadTree {
         return HeadTree::Unknown;
     };
     match super::from_git2_oid(commit.tree_id()) {
-        Some(tree_oid) => HeadTree::CommitTree(tree_oid),
+        Some(tree_oid) => {
+            super::cache::put_commit_meta(oid, (commit.time().seconds(), tree_oid));
+            HeadTree::CommitTree(tree_oid)
+        }
         None => HeadTree::Unknown,
     }
 }
@@ -196,31 +218,92 @@ enum NativeScan {
     Unreadable,
 }
 
+// ---------------------------------------------------------------------------
+// Thread-local reusable scratch buffers (zero heap allocs per worktree/file!)
+// ---------------------------------------------------------------------------
+
+struct WalkScratch {
+    #[cfg(target_os = "macos")]
+    bulk_buf: Vec<u8>,
+    names_arena: Vec<u8>,
+    entries_arena: Vec<FlatDirEntry>,
+    rel_buf: Vec<u8>,
+    seen: Vec<bool>,
+    cstr_buf: Vec<u8>,
+}
+
+impl WalkScratch {
+    fn new() -> Self {
+        Self {
+            #[cfg(target_os = "macos")]
+            bulk_buf: vec![0u8; 64 * 1024],
+            names_arena: Vec::with_capacity(8 * 1024),
+            entries_arena: Vec::with_capacity(256),
+            rel_buf: Vec::with_capacity(256),
+            seen: Vec::new(),
+            cstr_buf: Vec::with_capacity(128),
+        }
+    }
+
+    fn reset(&mut self, entry_count: usize) {
+        self.names_arena.clear();
+        self.entries_arena.clear();
+        self.rel_buf.clear();
+        self.seen.clear();
+        self.seen.resize(entry_count, false);
+    }
+}
+
+thread_local! {
+    static WALK_SCRATCH: RefCell<WalkScratch> = RefCell::new(WalkScratch::new());
+}
+
+#[derive(Clone, Copy)]
+struct FlatDirEntry {
+    name_start: usize,
+    name_len: usize,
+    kind: EntryKind,
+    size: u64,
+    has_size: bool,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+    ino: u64,
+    mode: u32,
+}
+
+impl FlatDirEntry {
+    #[inline]
+    fn bulk_stamp(&self) -> BulkStamp {
+        BulkStamp {
+            ino: self.ino,
+            size: self.size,
+            mtime_sec: self.mtime_sec,
+            mtime_nsec: self.mtime_nsec,
+            ctime_sec: self.ctime_sec,
+            ctime_nsec: self.ctime_nsec,
+        }
+    }
+}
+
 fn scan_worktree_native(
     wt_path: &Path,
     index_path: &Path,
+    index_stamp_hint: Option<Option<BulkStamp>>,
     head_tree_oid: Option<Oid20>,
     shared: &SharedStatusContext,
     short_circuit: bool,
 ) -> NativeScan {
-    // Worktree root and its `.git` marker must exist and be readable; never
-    // report an unreadable or non-repository directory as clean.
-    if !wt_path.join(".git").exists() {
-        return NativeScan::Unreadable;
-    }
-
-    let index: Arc<ParsedIndex> = match load_index(index_path) {
+    let index: Arc<ParsedIndex> = match load_index_with_hint(index_path, index_stamp_hint) {
         IndexLoad::Parsed(idx) => {
             match head_tree_oid {
                 Some(ht) => {
                     if idx.root_tree_oid != Some(ht) {
-                        // Staged changes or invalidated/missing TREE cache-tree:
-                        // delegate to git2 for exact staged+unstaged deduplication.
                         return NativeScan::Fallback;
                     }
                 }
                 None => {
-                    // Unborn HEAD: safe only when index is empty.
                     if !idx.entries.is_empty() {
                         return NativeScan::Fallback;
                     }
@@ -241,37 +324,47 @@ fn scan_worktree_native(
         return NativeScan::Fallback;
     }
 
-    let mut state = WalkState {
-        index: &index,
-        cfg: &shared.status_cfg,
-        seen: vec![false; index.entries.len()],
-        ignores: IgnoreStack::new(&shared.base_ignores, shared.status_cfg.ignorecase),
-        has_gitattributes: shared.repo_has_attributes || index.has_gitattributes,
-        used_sha1_check: false,
-        short_circuit,
-        dirty_count: 0,
-        dir_buf: DirReadBuf::new(),
+    let Some(root_fd) = open_dir_path(wt_path) else {
+        return NativeScan::Unreadable;
     };
 
-    match state.walk_dir(wt_path, &[], false) {
-        WalkOutcome::Ok => {}
-        WalkOutcome::ShortCircuit => return NativeScan::Count(state.dirty_count.max(1)),
-        WalkOutcome::Fallback => return NativeScan::Fallback,
-        WalkOutcome::Unreadable => return NativeScan::Unreadable,
-    }
+    WALK_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.reset(index.entries.len());
 
-    // Any non-submodule, non-assume-valid tracked entry not visited on disk has
-    // been deleted from the working tree.
-    for (idx, entry) in index.entries.iter().enumerate() {
-        if !state.seen[idx] && !entry.assume_valid && !entry.is_submodule() {
-            state.dirty_count += 1;
-            if short_circuit {
-                return NativeScan::Count(1);
+        let mut state = WalkState {
+            wt_root: wt_path,
+            index: &index,
+            cfg: &shared.status_cfg,
+            ignores: IgnoreStack::new(&shared.base_ignores, shared.status_cfg.ignorecase),
+            has_gitattributes: shared.repo_has_attributes || index.has_gitattributes,
+            used_sha1_check: false,
+            short_circuit,
+            dirty_count: 0,
+            scratch: &mut scratch,
+        };
+
+        let total = index.entries.len();
+        match state.walk_dir(root_fd.as_raw_fd(), 0, total, false) {
+            WalkOutcome::Ok => {}
+            WalkOutcome::ShortCircuit => return NativeScan::Count(state.dirty_count.max(1)),
+            WalkOutcome::Fallback => return NativeScan::Fallback,
+            WalkOutcome::Unreadable => return NativeScan::Unreadable,
+        }
+
+        // Any non-submodule, non-assume-valid tracked entry not visited on disk
+        // has been deleted from the working tree.
+        for (idx, entry) in index.entries.iter().enumerate() {
+            if !state.scratch.seen[idx] && !entry.assume_valid && !entry.is_submodule() {
+                state.dirty_count += 1;
+                if short_circuit {
+                    return NativeScan::Count(1);
+                }
             }
         }
-    }
 
-    NativeScan::Count(state.dirty_count)
+        NativeScan::Count(state.dirty_count)
+    })
 }
 
 enum WalkOutcome {
@@ -282,144 +375,224 @@ enum WalkOutcome {
 }
 
 struct WalkState<'a> {
+    wt_root: &'a Path,
     index: &'a ParsedIndex,
     cfg: &'a StatusConfig,
-    seen: Vec<bool>,
     ignores: IgnoreStack<'a>,
     has_gitattributes: bool,
     used_sha1_check: bool,
     short_circuit: bool,
     dirty_count: usize,
-    dir_buf: DirReadBuf,
+    scratch: &'a mut WalkScratch,
 }
 
 impl WalkState<'_> {
-    fn walk_dir(&mut self, dir_abs: &Path, dir_rel: &[u8], parent_ignored: bool) -> WalkOutcome {
-        let entries = match read_dir_entries(dir_abs, &mut self.dir_buf) {
-            Ok(e) => e,
-            Err(e) => {
-                return if dir_rel.is_empty() || e == libc::EACCES || e == libc::EPERM {
-                    WalkOutcome::Unreadable
-                } else {
-                    WalkOutcome::Fallback
-                };
-            }
-        };
+    fn walk_dir(
+        &mut self,
+        dir_fd: RawFd,
+        dir_lo: usize,
+        dir_hi: usize,
+        parent_ignored: bool,
+    ) -> WalkOutcome {
+        let base_entries = self.scratch.entries_arena.len();
+        let base_names = self.scratch.names_arena.len();
+        let dir_rel_len = self.scratch.rel_buf.len();
+        let is_root = dir_rel_len == 0;
 
+        if let Err(e) = read_dir_entries_fd(dir_fd, self.scratch) {
+            self.scratch.entries_arena.truncate(base_entries);
+            self.scratch.names_arena.truncate(base_names);
+            return if is_root || e == libc::EACCES || e == libc::EPERM {
+                WalkOutcome::Unreadable
+            } else {
+                WalkOutcome::Fallback
+            };
+        }
+
+        let end_entries = self.scratch.entries_arena.len();
         let sensitive_non_ascii = self.cfg.ignorecase || self.cfg.precomposeunicode;
         let saved_ignore_len = self.ignores.len();
 
-        // Pass 1: detect `.gitignore`, `.gitattributes`, non-ASCII, and nested `.git`.
-        let mut gitignore_present = false;
-        for entry in &entries {
-            if sensitive_non_ascii && entry.name.iter().any(|&b| b >= 0x80) {
+        // Pass 1: detect `.git` (required at root, fallback in subdirs),
+        // `.gitignore`, `.gitattributes`, and non-ASCII names.
+        let mut saw_root_dot_git = !is_root;
+        let mut gitignore_entry: Option<FlatDirEntry> = None;
+
+        for i in base_entries..end_entries {
+            let entry = self.scratch.entries_arena[i];
+            let name =
+                &self.scratch.names_arena[entry.name_start..entry.name_start + entry.name_len];
+            if sensitive_non_ascii && name.iter().any(|&b| b >= 0x80) {
+                self.scratch.entries_arena.truncate(base_entries);
+                self.scratch.names_arena.truncate(base_names);
                 return WalkOutcome::Fallback;
             }
-            if entry.name.as_slice() == b".git" && !dir_rel.is_empty() {
-                return WalkOutcome::Fallback;
-            }
-            if entry.name.as_slice() == b".gitignore" {
-                gitignore_present = true;
-            } else if entry.name.as_slice() == b".gitattributes" {
+            if name == b".git" {
+                if is_root {
+                    saw_root_dot_git = true;
+                } else {
+                    self.scratch.entries_arena.truncate(base_entries);
+                    self.scratch.names_arena.truncate(base_names);
+                    return WalkOutcome::Fallback;
+                }
+            } else if name == b".gitignore" {
+                gitignore_entry = Some(entry);
+            } else if name == b".gitattributes" {
                 self.has_gitattributes = true;
                 if self.used_sha1_check {
+                    self.scratch.entries_arena.truncate(base_entries);
+                    self.scratch.names_arena.truncate(base_names);
                     return WalkOutcome::Fallback;
                 }
             }
         }
 
-        if gitignore_present {
-            match IgnoreFile::load(dir_rel.to_vec(), &dir_abs.join(".gitignore")) {
-                IgnoreLoad::Loaded(ig) => {
+        if !saw_root_dot_git {
+            self.scratch.entries_arena.truncate(base_entries);
+            self.scratch.names_arena.truncate(base_names);
+            return WalkOutcome::Unreadable;
+        }
+
+        if let Some(gi) = gitignore_entry {
+            match self.load_gitignore_at(dir_fd, gi) {
+                CachedIgnore::Loaded(ig) => {
                     if self.cfg.ignorecase && ig.has_non_ascii() {
                         self.ignores.truncate(saved_ignore_len);
+                        self.scratch.entries_arena.truncate(base_entries);
+                        self.scratch.names_arena.truncate(base_names);
                         return WalkOutcome::Fallback;
                     }
                     self.ignores.push(ig);
                 }
-                IgnoreLoad::Empty => {}
-                IgnoreLoad::Fallback => {
+                CachedIgnore::Empty => {}
+                CachedIgnore::Fallback => {
                     self.ignores.truncate(saved_ignore_len);
+                    self.scratch.entries_arena.truncate(base_entries);
+                    self.scratch.names_arena.truncate(base_names);
                     return WalkOutcome::Fallback;
                 }
             }
         }
 
-        let mut rel_buf = Vec::with_capacity(dir_rel.len() + 64);
+        let prefix_len = if is_root { 0 } else { dir_rel_len + 1 };
 
-        // Pass 2: evaluate every directory entry against the index and ignore stack.
-        for entry in entries {
-            if dir_rel.is_empty() && entry.name.as_slice() == b".git" {
+        // Pass 2: evaluate every directory entry against the narrowed index
+        // slice `[dir_lo..dir_hi]` and ignore stack.
+        for i in base_entries..end_entries {
+            let entry = self.scratch.entries_arena[i];
+            let name_start = entry.name_start;
+            let name_end = name_start + entry.name_len;
+
+            if is_root && &self.scratch.names_arena[name_start..name_end] == b".git" {
                 continue;
             }
 
-            rel_buf.clear();
-            if !dir_rel.is_empty() {
-                rel_buf.extend_from_slice(dir_rel);
-                rel_buf.push(b'/');
+            // Push `entry.name` onto reusable `rel_buf`.
+            if !is_root {
+                self.scratch.rel_buf.push(b'/');
             }
-            rel_buf.extend_from_slice(&entry.name);
+            self.scratch
+                .rel_buf
+                .extend_from_slice(&self.scratch.names_arena[name_start..name_end]);
 
             if entry.kind == EntryKind::Dir {
-                // Check if this directory corresponds to a tracked submodule
-                // (`0o160000`) or a typechanged file in the index.
-                if let Some(idx) = self.index.find_exact(&rel_buf) {
-                    self.seen[idx] = true;
+                let name_slice = &self.scratch.names_arena[name_start..name_end];
+                if let Some(idx) = self
+                    .index
+                    .find_exact_in_range(dir_lo, dir_hi, prefix_len, name_slice)
+                {
+                    self.scratch.seen[idx] = true;
                     let idx_entry = &self.index.entries[idx];
                     if idx_entry.is_submodule() || idx_entry.assume_valid {
+                        self.scratch.rel_buf.truncate(dir_rel_len);
                         continue;
                     }
                     // Tracked regular file/symlink replaced by a directory -> dirty!
                     self.dirty_count += 1;
+                    self.scratch.rel_buf.truncate(dir_rel_len);
                     if self.short_circuit {
                         self.ignores.truncate(saved_ignore_len);
+                        self.scratch.entries_arena.truncate(base_entries);
+                        self.scratch.names_arena.truncate(base_names);
                         return WalkOutcome::ShortCircuit;
                     }
                     continue;
                 }
 
-                let has_tracked = self.index.has_tracked_under_dir(&rel_buf);
-                if !has_tracked {
+                let (sub_lo, sub_hi) =
+                    self.index
+                        .subdir_range(dir_lo, dir_hi, &self.scratch.rel_buf);
+                if sub_lo == sub_hi {
+                    // Untracked directory (zero tracked entries under prefix).
+                    let name_slice = &self.scratch.names_arena[name_start..name_end];
                     if self.cfg.ignorecase
-                        && self
-                            .index
-                            .has_case_insensitive_collision(dir_rel, &entry.name)
+                        && self.index.has_case_insensitive_collision_in_range(
+                            dir_lo, dir_hi, prefix_len, name_slice,
+                        )
                     {
+                        self.scratch.rel_buf.truncate(dir_rel_len);
                         self.ignores.truncate(saved_ignore_len);
+                        self.scratch.entries_arena.truncate(base_entries);
+                        self.scratch.names_arena.truncate(base_names);
                         return WalkOutcome::Fallback;
                     }
-                    if parent_ignored || self.ignores.is_ignored(&rel_buf, true) {
-                        // Pruned: ignored directory with zero tracked entries!
+                    if parent_ignored || self.ignores.is_ignored(&self.scratch.rel_buf, true) {
+                        self.scratch.rel_buf.truncate(dir_rel_len);
                         continue;
                     }
-                    // Untracked non-ignored directory: contributes +1 iff it
-                    // contains at least 1 non-ignored file (recurse_untracked_dirs = false).
-                    let sub_abs = join_bytes(dir_abs, &entry.name);
-                    match self.untracked_dir_has_visible_file(&sub_abs, &rel_buf) {
+                    let Some(sub_fd) =
+                        open_child_dir_at(dir_fd, self.scratch, name_start, name_end)
+                    else {
+                        self.scratch.rel_buf.truncate(dir_rel_len);
+                        self.ignores.truncate(saved_ignore_len);
+                        self.scratch.entries_arena.truncate(base_entries);
+                        self.scratch.names_arena.truncate(base_names);
+                        return WalkOutcome::Fallback;
+                    };
+                    match self.untracked_dir_has_visible_file(sub_fd.as_raw_fd()) {
                         UntrackedDirResult::HasVisibleFile => {
                             self.dirty_count += 1;
                             if self.short_circuit {
+                                self.scratch.rel_buf.truncate(dir_rel_len);
                                 self.ignores.truncate(saved_ignore_len);
+                                self.scratch.entries_arena.truncate(base_entries);
+                                self.scratch.names_arena.truncate(base_names);
                                 return WalkOutcome::ShortCircuit;
                             }
                         }
                         UntrackedDirResult::EmptyOrAllIgnored => {}
                         UntrackedDirResult::Fallback => {
+                            self.scratch.rel_buf.truncate(dir_rel_len);
                             self.ignores.truncate(saved_ignore_len);
+                            self.scratch.entries_arena.truncate(base_entries);
+                            self.scratch.names_arena.truncate(base_names);
                             return WalkOutcome::Fallback;
                         }
                     }
+                    self.scratch.rel_buf.truncate(dir_rel_len);
                     continue;
                 }
 
-                // Directory has tracked entries: recurse even if ignored (so
-                // force-added tracked files inside ignored dirs are still checked).
-                let child_ignored = parent_ignored || self.ignores.is_ignored(&rel_buf, true);
-                let sub_abs = join_bytes(dir_abs, &entry.name);
-                match self.walk_dir(&sub_abs, &rel_buf, child_ignored) {
+                // Tracked directory: recurse with narrowed `[sub_lo..sub_hi]`
+                // via `openat(dir_fd, name)`.
+                let child_ignored =
+                    parent_ignored || self.ignores.is_ignored(&self.scratch.rel_buf, true);
+                let Some(sub_fd) = open_child_dir_at(dir_fd, self.scratch, name_start, name_end)
+                else {
+                    self.scratch.rel_buf.truncate(dir_rel_len);
+                    self.ignores.truncate(saved_ignore_len);
+                    self.scratch.entries_arena.truncate(base_entries);
+                    self.scratch.names_arena.truncate(base_names);
+                    return WalkOutcome::Fallback;
+                };
+                let outcome = self.walk_dir(sub_fd.as_raw_fd(), sub_lo, sub_hi, child_ignored);
+                self.scratch.rel_buf.truncate(dir_rel_len);
+                match outcome {
                     WalkOutcome::Ok => {}
                     other => {
                         self.ignores.truncate(saved_ignore_len);
+                        self.scratch.entries_arena.truncate(base_entries);
+                        self.scratch.names_arena.truncate(base_names);
                         return other;
                     }
                 }
@@ -427,123 +600,217 @@ impl WalkState<'_> {
             }
 
             // Regular file, symlink, or special entry.
-            if let Some(idx) = self.index.find_exact(&rel_buf) {
-                self.seen[idx] = true;
+            let name_slice = &self.scratch.names_arena[name_start..name_end];
+            if let Some(idx) = self
+                .index
+                .find_exact_in_range(dir_lo, dir_hi, prefix_len, name_slice)
+            {
+                self.scratch.seen[idx] = true;
                 let idx_entry = &self.index.entries[idx];
-                if idx_entry.assume_valid || idx_entry.is_submodule() {
-                    continue;
-                }
-                match self.check_tracked_entry(idx_entry, &entry, dir_abs) {
-                    EntryCheck::Clean => {}
-                    EntryCheck::Dirty => {
-                        self.dirty_count += 1;
-                        if self.short_circuit {
-                            self.ignores.truncate(saved_ignore_len);
-                            return WalkOutcome::ShortCircuit;
+                if !idx_entry.assume_valid && !idx_entry.is_submodule() {
+                    match self.check_tracked_entry(idx_entry, &entry, dir_fd) {
+                        EntryCheck::Clean => {}
+                        EntryCheck::Dirty => {
+                            self.dirty_count += 1;
+                            if self.short_circuit {
+                                self.scratch.rel_buf.truncate(dir_rel_len);
+                                self.ignores.truncate(saved_ignore_len);
+                                self.scratch.entries_arena.truncate(base_entries);
+                                self.scratch.names_arena.truncate(base_names);
+                                return WalkOutcome::ShortCircuit;
+                            }
                         }
-                    }
-                    EntryCheck::Fallback => {
-                        self.ignores.truncate(saved_ignore_len);
-                        return WalkOutcome::Fallback;
+                        EntryCheck::Fallback => {
+                            self.scratch.rel_buf.truncate(dir_rel_len);
+                            self.ignores.truncate(saved_ignore_len);
+                            self.scratch.entries_arena.truncate(base_entries);
+                            self.scratch.names_arena.truncate(base_names);
+                            return WalkOutcome::Fallback;
+                        }
                     }
                 }
             } else {
                 if self.cfg.ignorecase
-                    && self
-                        .index
-                        .has_case_insensitive_collision(dir_rel, &entry.name)
+                    && self.index.has_case_insensitive_collision_in_range(
+                        dir_lo, dir_hi, prefix_len, name_slice,
+                    )
                 {
+                    self.scratch.rel_buf.truncate(dir_rel_len);
                     self.ignores.truncate(saved_ignore_len);
+                    self.scratch.entries_arena.truncate(base_entries);
+                    self.scratch.names_arena.truncate(base_names);
                     return WalkOutcome::Fallback;
                 }
                 // Match libgit2: skip sockets, FIFOs, and device nodes when
                 // enumerating untracked entries.
                 if entry.kind == EntryKind::Other {
+                    self.scratch.rel_buf.truncate(dir_rel_len);
                     continue;
                 }
-                if !parent_ignored && !self.ignores.is_ignored(&rel_buf, false) {
+                if !parent_ignored && !self.ignores.is_ignored(&self.scratch.rel_buf, false) {
                     self.dirty_count += 1;
                     if self.short_circuit {
+                        self.scratch.rel_buf.truncate(dir_rel_len);
                         self.ignores.truncate(saved_ignore_len);
+                        self.scratch.entries_arena.truncate(base_entries);
+                        self.scratch.names_arena.truncate(base_names);
                         return WalkOutcome::ShortCircuit;
                     }
                 }
             }
+
+            self.scratch.rel_buf.truncate(dir_rel_len);
         }
 
         self.ignores.truncate(saved_ignore_len);
+        self.scratch.entries_arena.truncate(base_entries);
+        self.scratch.names_arena.truncate(base_names);
         WalkOutcome::Ok
     }
 
-    fn untracked_dir_has_visible_file(
-        &mut self,
-        dir_abs: &Path,
-        dir_rel: &[u8],
-    ) -> UntrackedDirResult {
-        let Ok(entries) = read_dir_entries(dir_abs, &mut self.dir_buf) else {
-            return UntrackedDirResult::Fallback;
+    fn load_gitignore_at(&mut self, dir_fd: RawFd, entry: FlatDirEntry) -> CachedIgnore {
+        // Compute cache path `<wt_root>/<rel_buf>/.gitignore` (only runs when a
+        // `.gitignore` file actually exists in this directory).
+        let gi_path = if self.scratch.rel_buf.is_empty() {
+            self.wt_root.join(".gitignore")
+        } else {
+            use std::ffi::OsStr;
+            self.wt_root
+                .join(OsStr::from_bytes(&self.scratch.rel_buf))
+                .join(".gitignore")
         };
+        let stamp = entry.bulk_stamp();
+        let base_dir = self.scratch.rel_buf.as_slice();
+        get_or_load_ignore_with_stamp(&gi_path, base_dir, stamp, || {
+            let content = match read_file_at_to_string(dir_fd, c".gitignore") {
+                Ok(c) => c,
+                Err(ReadFileAtError::NotFound) => return IgnoreLoad::Empty,
+                Err(ReadFileAtError::Fallback) => return IgnoreLoad::Fallback,
+            };
+            let Some(parsed) = IgnoreFile::parse(base_dir.to_vec(), &content) else {
+                return IgnoreLoad::Fallback;
+            };
+            if parsed.is_empty() {
+                IgnoreLoad::Empty
+            } else {
+                IgnoreLoad::Loaded(parsed)
+            }
+        })
+    }
 
+    fn untracked_dir_has_visible_file(&mut self, dir_fd: RawFd) -> UntrackedDirResult {
+        let base_entries = self.scratch.entries_arena.len();
+        let base_names = self.scratch.names_arena.len();
+        let dir_rel_len = self.scratch.rel_buf.len();
+
+        if read_dir_entries_fd(dir_fd, self.scratch).is_err() {
+            self.scratch.entries_arena.truncate(base_entries);
+            self.scratch.names_arena.truncate(base_names);
+            return UntrackedDirResult::Fallback;
+        }
+
+        let end_entries = self.scratch.entries_arena.len();
         let sensitive_non_ascii = self.cfg.ignorecase || self.cfg.precomposeunicode;
         let saved_len = self.ignores.len();
 
-        let mut gitignore_present = false;
-        for entry in &entries {
-            if sensitive_non_ascii && entry.name.iter().any(|&b| b >= 0x80) {
+        let mut gitignore_entry: Option<FlatDirEntry> = None;
+        for i in base_entries..end_entries {
+            let entry = self.scratch.entries_arena[i];
+            let name =
+                &self.scratch.names_arena[entry.name_start..entry.name_start + entry.name_len];
+            if sensitive_non_ascii && name.iter().any(|&b| b >= 0x80) {
+                self.scratch.entries_arena.truncate(base_entries);
+                self.scratch.names_arena.truncate(base_names);
                 return UntrackedDirResult::Fallback;
             }
-            if entry.name.as_slice() == b".git" {
+            if name == b".git" {
+                self.scratch.entries_arena.truncate(base_entries);
+                self.scratch.names_arena.truncate(base_names);
                 return UntrackedDirResult::Fallback;
             }
-            if entry.name.as_slice() == b".gitignore" {
-                gitignore_present = true;
+            if name == b".gitignore" {
+                gitignore_entry = Some(entry);
             }
         }
 
-        if gitignore_present {
-            match IgnoreFile::load(dir_rel.to_vec(), &dir_abs.join(".gitignore")) {
-                IgnoreLoad::Loaded(ig) => {
+        if let Some(gi) = gitignore_entry {
+            match self.load_gitignore_at(dir_fd, gi) {
+                CachedIgnore::Loaded(ig) => {
                     if self.cfg.ignorecase && ig.has_non_ascii() {
                         self.ignores.truncate(saved_len);
+                        self.scratch.entries_arena.truncate(base_entries);
+                        self.scratch.names_arena.truncate(base_names);
                         return UntrackedDirResult::Fallback;
                     }
                     self.ignores.push(ig);
                 }
-                IgnoreLoad::Empty => {}
-                IgnoreLoad::Fallback => {
+                CachedIgnore::Empty => {}
+                CachedIgnore::Fallback => {
                     self.ignores.truncate(saved_len);
+                    self.scratch.entries_arena.truncate(base_entries);
+                    self.scratch.names_arena.truncate(base_names);
                     return UntrackedDirResult::Fallback;
                 }
             }
         }
 
-        let mut rel_buf = Vec::with_capacity(dir_rel.len() + 64);
-        let mut subdirs: Vec<(PathBuf, Vec<u8>)> = Vec::new();
-
-        for entry in entries {
-            rel_buf.clear();
-            rel_buf.extend_from_slice(dir_rel);
-            rel_buf.push(b'/');
-            rel_buf.extend_from_slice(&entry.name);
-
-            if entry.kind == EntryKind::Dir {
-                if !self.ignores.is_ignored(&rel_buf, true) {
-                    subdirs.push((join_bytes(dir_abs, &entry.name), rel_buf.clone()));
-                }
-            } else if entry.kind != EntryKind::Other && !self.ignores.is_ignored(&rel_buf, false) {
+        // First scan files so we can return immediately without opening subdirs.
+        for i in base_entries..end_entries {
+            let entry = self.scratch.entries_arena[i];
+            if entry.kind == EntryKind::Dir || entry.kind == EntryKind::Other {
+                continue;
+            }
+            self.scratch.rel_buf.push(b'/');
+            self.scratch.rel_buf.extend_from_slice(
+                &self.scratch.names_arena[entry.name_start..entry.name_start + entry.name_len],
+            );
+            let visible = !self.ignores.is_ignored(&self.scratch.rel_buf, false);
+            self.scratch.rel_buf.truncate(dir_rel_len);
+            if visible {
                 self.ignores.truncate(saved_len);
+                self.scratch.entries_arena.truncate(base_entries);
+                self.scratch.names_arena.truncate(base_names);
                 return UntrackedDirResult::HasVisibleFile;
             }
         }
 
-        for (sub_abs, sub_rel) in subdirs {
-            match self.untracked_dir_has_visible_file(&sub_abs, &sub_rel) {
+        // Recurse into non-ignored subdirectories.
+        for i in base_entries..end_entries {
+            let entry = self.scratch.entries_arena[i];
+            if entry.kind != EntryKind::Dir {
+                continue;
+            }
+            let name_start = entry.name_start;
+            let name_end = name_start + entry.name_len;
+            self.scratch.rel_buf.push(b'/');
+            self.scratch
+                .rel_buf
+                .extend_from_slice(&self.scratch.names_arena[name_start..name_end]);
+            let ignored = self.ignores.is_ignored(&self.scratch.rel_buf, true);
+            if ignored {
+                self.scratch.rel_buf.truncate(dir_rel_len);
+                continue;
+            }
+            let Some(sub_fd) = open_child_dir_at(dir_fd, self.scratch, name_start, name_end) else {
+                self.scratch.rel_buf.truncate(dir_rel_len);
+                self.ignores.truncate(saved_len);
+                self.scratch.entries_arena.truncate(base_entries);
+                self.scratch.names_arena.truncate(base_names);
+                return UntrackedDirResult::Fallback;
+            };
+            let res = self.untracked_dir_has_visible_file(sub_fd.as_raw_fd());
+            self.scratch.rel_buf.truncate(dir_rel_len);
+            match res {
                 UntrackedDirResult::HasVisibleFile => {
                     self.ignores.truncate(saved_len);
+                    self.scratch.entries_arena.truncate(base_entries);
+                    self.scratch.names_arena.truncate(base_names);
                     return UntrackedDirResult::HasVisibleFile;
                 }
                 UntrackedDirResult::Fallback => {
                     self.ignores.truncate(saved_len);
+                    self.scratch.entries_arena.truncate(base_entries);
+                    self.scratch.names_arena.truncate(base_names);
                     return UntrackedDirResult::Fallback;
                 }
                 UntrackedDirResult::EmptyOrAllIgnored => {}
@@ -551,16 +818,17 @@ impl WalkState<'_> {
         }
 
         self.ignores.truncate(saved_len);
+        self.scratch.entries_arena.truncate(base_entries);
+        self.scratch.names_arena.truncate(base_names);
         UntrackedDirResult::EmptyOrAllIgnored
     }
 
     fn check_tracked_entry(
         &mut self,
         idx: &IndexEntry,
-        disk: &DirEntryMeta,
-        dir_abs: &Path,
+        disk: &FlatDirEntry,
+        dir_fd: RawFd,
     ) -> EntryCheck {
-        // File type check.
         if idx.is_symlink() {
             if disk.kind != EntryKind::Symlink {
                 return EntryCheck::Dirty;
@@ -569,7 +837,6 @@ impl WalkState<'_> {
             return EntryCheck::Dirty;
         }
 
-        // Executable bit check for regular files when `core.filemode = true`.
         if !idx.is_symlink() && self.cfg.filemode {
             let want_exec = (idx.mode & 0o111) != 0;
             let have_exec = (disk.mode & 0o100) != 0;
@@ -578,7 +845,6 @@ impl WalkState<'_> {
             }
         }
 
-        // Racily-clean check against `.git/index`'s own mtime.
         let is_racy = disk.mtime_sec == 0
             || disk.mtime_sec > self.index.index_mtime_sec
             || (disk.mtime_sec == self.index.index_mtime_sec
@@ -604,12 +870,13 @@ impl WalkState<'_> {
             return EntryCheck::Fallback;
         }
 
-        let full_path = join_bytes(dir_abs, &disk.name);
+        let name_start = disk.name_start;
+        let name_end = name_start + disk.name_len;
+
         if idx.is_symlink() {
-            let Ok(target) = fs::read_link(&full_path) else {
+            let Some(oid) = sha1_symlink_at(dir_fd, self.scratch, name_start, name_end) else {
                 return EntryCheck::Fallback;
             };
-            let oid = sha1_git_blob(target.as_os_str().as_bytes());
             self.used_sha1_check = true;
             return if oid == idx.oid {
                 EntryCheck::Clean
@@ -631,11 +898,13 @@ impl WalkState<'_> {
             return EntryCheck::Dirty;
         }
 
-        let Ok(bytes) = fs::read(&full_path) else {
+        let expected_size = disk.has_size.then_some(disk.size);
+        let Some(oid) = sha1_file_at(dir_fd, self.scratch, name_start, name_end, expected_size)
+        else {
             return EntryCheck::Fallback;
         };
         self.used_sha1_check = true;
-        if sha1_git_blob(&bytes) == idx.oid {
+        if oid == idx.oid {
             EntryCheck::Clean
         } else {
             EntryCheck::Dirty
@@ -663,22 +932,224 @@ enum EntryKind {
     Other,
 }
 
-struct DirEntryMeta {
-    name: Vec<u8>,
-    kind: EntryKind,
-    size: u64,
-    has_size: bool,
-    mtime_sec: i64,
-    mtime_nsec: i64,
-    ctime_sec: i64,
-    ctime_nsec: i64,
-    ino: u64,
-    mode: u32,
+// ---------------------------------------------------------------------------
+// Directory-fd open/read/readlink helpers
+// ---------------------------------------------------------------------------
+
+fn open_dir_path(path: &Path) -> Option<OwnedFd> {
+    let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `cpath` is NUL-terminated.
+    let fd = unsafe {
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        None
+    } else {
+        // SAFETY: `fd` is owned exclusively here.
+        Some(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
 }
 
-fn join_bytes(dir: &Path, name: &[u8]) -> PathBuf {
-    use std::ffi::OsStr;
-    dir.join(OsStr::from_bytes(name))
+fn open_child_dir_at(
+    dir_fd: RawFd,
+    scratch: &mut WalkScratch,
+    name_start: usize,
+    name_end: usize,
+) -> Option<OwnedFd> {
+    // Copy name into cstr_buf without overlapping borrow.
+    scratch.cstr_buf.clear();
+    scratch
+        .cstr_buf
+        .extend_from_slice(&scratch.names_arena[name_start..name_end]);
+    if scratch.cstr_buf.contains(&0) {
+        return None;
+    }
+    scratch.cstr_buf.push(0);
+    // SAFETY: `dir_fd` is valid and `cstr_buf` is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            dir_fd,
+            scratch.cstr_buf.as_ptr().cast::<libc::c_char>(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+    };
+    if fd < 0 {
+        None
+    } else {
+        // SAFETY: `fd` is owned exclusively here.
+        Some(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+}
+
+enum ReadFileAtError {
+    NotFound,
+    Fallback,
+}
+
+fn read_file_at_to_string(
+    dir_fd: RawFd,
+    name: &std::ffi::CStr,
+) -> std::result::Result<String, ReadFileAtError> {
+    // SAFETY: `dir_fd` is valid and `name` is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            dir_fd,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        return if err == libc::ENOENT {
+            Err(ReadFileAtError::NotFound)
+        } else {
+            Err(ReadFileAtError::Fallback)
+        };
+    }
+    // SAFETY: `fd` is owned exclusively here.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(owned.as_raw_fd(), &mut st) } != 0
+        || (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+    {
+        return Err(ReadFileAtError::Fallback);
+    }
+
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = unsafe {
+            libc::read(
+                owned.as_raw_fd(),
+                chunk.as_mut_ptr().cast::<libc::c_void>(),
+                chunk.len(),
+            )
+        };
+        if n < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(ReadFileAtError::Fallback);
+        }
+        if n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..n as usize]);
+    }
+    String::from_utf8(bytes).map_err(|_| ReadFileAtError::Fallback)
+}
+
+fn sha1_symlink_at(
+    dir_fd: RawFd,
+    scratch: &mut WalkScratch,
+    name_start: usize,
+    name_end: usize,
+) -> Option<Oid20> {
+    scratch.cstr_buf.clear();
+    scratch
+        .cstr_buf
+        .extend_from_slice(&scratch.names_arena[name_start..name_end]);
+    if scratch.cstr_buf.contains(&0) {
+        return None;
+    }
+    scratch.cstr_buf.push(0);
+
+    let mut link_buf = [0u8; 4096];
+    // SAFETY: `dir_fd` is valid, `cstr_buf` is NUL-terminated, `link_buf` is writable.
+    let n = unsafe {
+        libc::readlinkat(
+            dir_fd,
+            scratch.cstr_buf.as_ptr().cast::<libc::c_char>(),
+            link_buf.as_mut_ptr().cast::<libc::c_char>(),
+            link_buf.len(),
+        )
+    };
+    if n < 0 || (n as usize) >= link_buf.len() {
+        return None;
+    }
+    Some(sha1_git_blob(&link_buf[..n as usize]))
+}
+
+fn sha1_file_at(
+    dir_fd: RawFd,
+    scratch: &mut WalkScratch,
+    name_start: usize,
+    name_end: usize,
+    expected_size: Option<u64>,
+) -> Option<Oid20> {
+    scratch.cstr_buf.clear();
+    scratch
+        .cstr_buf
+        .extend_from_slice(&scratch.names_arena[name_start..name_end]);
+    if scratch.cstr_buf.contains(&0) {
+        return None;
+    }
+    scratch.cstr_buf.push(0);
+
+    // SAFETY: `dir_fd` is valid and `cstr_buf` is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            dir_fd,
+            scratch.cstr_buf.as_ptr().cast::<libc::c_char>(),
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: `fd` is owned exclusively here.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(owned.as_raw_fd(), &mut st) } != 0
+        || (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+    {
+        return None;
+    }
+    let stat_size = u64::try_from(st.st_size).ok()?;
+    let blob_len = match expected_size {
+        Some(sz) if sz == stat_size => sz,
+        Some(_) => return None,
+        None => stat_size,
+    };
+
+    let header = format!("blob {blob_len}\0");
+    let mut hasher = Sha1::new();
+    hasher.update(header.as_bytes());
+
+    let mut total_read = 0u64;
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        let n = unsafe {
+            libc::read(
+                owned.as_raw_fd(),
+                chunk.as_mut_ptr().cast::<libc::c_void>(),
+                chunk.len(),
+            )
+        };
+        if n < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return None;
+        }
+        if n == 0 {
+            break;
+        }
+        total_read = total_read.checked_add(n as u64)?;
+        if total_read > blob_len {
+            return None;
+        }
+        hasher.update(&chunk[..n as usize]);
+    }
+    if total_read != blob_len {
+        return None;
+    }
+    Some(hasher.finalize())
 }
 
 // ---------------------------------------------------------------------------
@@ -686,36 +1157,7 @@ fn join_bytes(dir: &Path, name: &[u8]) -> PathBuf {
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "macos")]
-struct DirReadBuf {
-    buf: Vec<u8>,
-}
-
-#[cfg(target_os = "macos")]
-impl DirReadBuf {
-    fn new() -> Self {
-        Self {
-            buf: vec![0u8; 64 * 1024],
-        }
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-struct DirReadBuf;
-
-#[cfg(not(target_os = "macos"))]
-impl DirReadBuf {
-    fn new() -> Self {
-        Self
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn read_dir_entries(
-    dir_path: &Path,
-    read_buf: &mut DirReadBuf,
-) -> std::result::Result<Vec<DirEntryMeta>, i32> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-
+fn read_dir_entries_fd(dir_fd: RawFd, scratch: &mut WalkScratch) -> std::result::Result<(), i32> {
     const ATTR_BIT_MAP_COUNT: u16 = 5;
     const ATTR_CMN_NAME: u32 = 0x0000_0001;
     const ATTR_CMN_OBJTYPE: u32 = 0x0000_0008;
@@ -752,20 +1194,6 @@ fn read_dir_entries(
         ) -> libc::c_int;
     }
 
-    let cpath = CString::new(dir_path.as_os_str().as_bytes()).map_err(|_| libc::EINVAL)?;
-    // SAFETY: `cpath` is NUL-terminated.
-    let raw_fd = unsafe {
-        libc::open(
-            cpath.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    if raw_fd < 0 {
-        return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
-    }
-    // SAFETY: `raw_fd` is newly opened and owned exclusively here.
-    let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-
     let mut alist = AttrList {
         bitmapcount: ATTR_BIT_MAP_COUNT,
         reserved: 0,
@@ -782,14 +1210,15 @@ fn read_dir_entries(
         forkattr: 0,
     };
 
-    let mut out = Vec::new();
-    let buf = &mut read_buf.buf;
+    let buf = &mut scratch.bulk_buf;
+    let names_arena = &mut scratch.names_arena;
+    let entries_arena = &mut scratch.entries_arena;
 
     loop {
         // SAFETY: `dir_fd` is valid, `alist` is properly initialized, `buf` is writable.
         let count = unsafe {
             getattrlistbulk(
-                dir_fd.as_raw_fd(),
+                dir_fd,
                 &mut alist,
                 buf.as_mut_ptr().cast::<libc::c_void>(),
                 buf.len(),
@@ -823,7 +1252,7 @@ fn read_dir_entries(
             let ret_file = u32::from_ne_bytes(buf[cur + 12..cur + 16].try_into().unwrap());
             cur += 20;
 
-            let mut name = Vec::new();
+            let mut name_slice: &[u8] = &[];
             if (ret_common & ATTR_CMN_NAME) != 0 {
                 if cur + 8 > rec_end {
                     return Err(libc::EIO);
@@ -840,7 +1269,7 @@ fn read_dir_entries(
                 while slice.last() == Some(&0) {
                     slice = &slice[..slice.len() - 1];
                 }
-                name = slice.to_vec();
+                name_slice = slice;
                 cur += 8;
             }
 
@@ -912,9 +1341,12 @@ fn read_dir_entries(
                 }
             }
 
-            if !name.is_empty() && name.as_slice() != b"." && name.as_slice() != b".." {
-                out.push(DirEntryMeta {
-                    name,
+            if !name_slice.is_empty() && name_slice != b"." && name_slice != b".." {
+                let ns = names_arena.len();
+                names_arena.extend_from_slice(name_slice);
+                entries_arena.push(FlatDirEntry {
+                    name_start: ns,
+                    name_len: name_slice.len(),
                     kind,
                     size,
                     has_size,
@@ -931,30 +1363,23 @@ fn read_dir_entries(
         }
     }
 
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(not(target_os = "macos"))]
-fn read_dir_entries(
-    dir_path: &Path,
-    _read_buf: &mut DirReadBuf,
-) -> std::result::Result<Vec<DirEntryMeta>, i32> {
-    let cpath = CString::new(dir_path.as_os_str().as_bytes()).map_err(|_| libc::EINVAL)?;
-    // SAFETY: `cpath` is NUL-terminated.
-    let raw_fd = unsafe {
-        libc::open(
-            cpath.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    if raw_fd < 0 {
+fn read_dir_entries_fd(dir_fd: RawFd, scratch: &mut WalkScratch) -> std::result::Result<(), i32> {
+    // Duplicate `dir_fd` so `fdopendir`/`closedir` does not close the caller's
+    // descriptor (which remains open for `openat` child directory recursion).
+    // SAFETY: `dir_fd` is a valid open directory descriptor.
+    let dup_fd = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
         return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
     }
-    // SAFETY: `fdopendir` takes ownership of `raw_fd` on success.
-    let dirp = unsafe { libc::fdopendir(raw_fd) };
+    // SAFETY: `fdopendir` takes ownership of `dup_fd` on success.
+    let dirp = unsafe { libc::fdopendir(dup_fd) };
     if dirp.is_null() {
         let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        unsafe { libc::close(raw_fd) };
+        unsafe { libc::close(dup_fd) };
         return Err(err);
     }
 
@@ -965,9 +1390,7 @@ fn read_dir_entries(
         }
     }
     let guard = DirGuard(dirp);
-    let dir_fd = unsafe { libc::dirfd(guard.0) };
 
-    let mut out = Vec::new();
     loop {
         // SAFETY: reset thread-local errno to 0 before `readdir` to distinguish
         // EOF from an actual read error.
@@ -1016,9 +1439,12 @@ fn read_dir_entries(
             _ => EntryKind::Other,
         };
 
+        let ns = scratch.names_arena.len();
+        scratch.names_arena.extend_from_slice(name_bytes);
         #[allow(clippy::unnecessary_cast)]
-        out.push(DirEntryMeta {
-            name: name_bytes.to_vec(),
+        scratch.entries_arena.push(FlatDirEntry {
+            name_start: ns,
+            name_len: name_bytes.len(),
             kind,
             size: u64::try_from(st.st_size).unwrap_or(0),
             has_size: true,
@@ -1031,7 +1457,7 @@ fn read_dir_entries(
         });
     }
 
-    Ok(out)
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1174,7 +1600,8 @@ mod tests {
             HeadTree::Unborn => None,
             HeadTree::Unknown => panic!("{label}: unknown head tree"),
         };
-        let native_res = worktree_dirty_count(wt_path, &wt_git.join("index"), head_tree, &shared);
+        let native_res =
+            worktree_dirty_count(wt_path, &wt_git.join("index"), None, head_tree, &shared);
         if native_res != git2_res {
             let repo = git2::Repository::open(wt_path).unwrap();
             let sts = repo.statuses(Some(&mut dirty_status_options())).unwrap();
@@ -1197,10 +1624,8 @@ mod tests {
 
     #[test]
     fn sha1_git_blob_matches_git_hash_object() {
-        // Known git blob SHA-1 for "hello\n" = ce013625030ba8dba906f756967f9e9ca394464a
         let expected = parse_hex_oid("ce013625030ba8dba906f756967f9e9ca394464a").unwrap();
         assert_eq!(sha1_git_blob(b"hello\n"), expected);
-        // Empty blob = e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
         let empty = parse_hex_oid("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391").unwrap();
         assert_eq!(sha1_git_blob(b""), empty);
     }
@@ -1347,7 +1772,6 @@ mod tests {
             ],
         );
         git(&main, &["commit", "-m", "add submodule"]);
-        // Dirty the submodule worktree — must still be excluded!
         fs::write(main.join("deps/submod/dirty-sub.txt"), "x").unwrap();
         assert_matches_git2(&main, "dirty-submodule-excluded");
 
@@ -1398,7 +1822,8 @@ mod tests {
         let repo_cfg = RepoConfig::load(&main.join(".git"));
         let shared = SharedStatusContext::load(&main.join(".git"), &repo_cfg);
         assert!(
-            worktree_dirty_count(&non_repo, &non_repo.join(".git/index"), None, &shared).is_none()
+            worktree_dirty_count(&non_repo, &non_repo.join(".git/index"), None, None, &shared)
+                .is_none()
         );
         assert!(is_dirty_fast(&non_repo).is_err());
 
@@ -1429,7 +1854,6 @@ mod tests {
         git(&main, &["init", "-b", "main"]);
         git(&main, &["commit", "--allow-empty", "-m", "empty"]);
 
-        // Empty-tree repo (no .git/index) must hit native fast path, NOT fallback.
         let (wt_git, common_git) = resolve_worktree_git_dirs(&main).unwrap();
         let repo_cfg = RepoConfig::load(&common_git);
         let shared = SharedStatusContext::load(&common_git, &repo_cfg);
@@ -1440,6 +1864,7 @@ mod tests {
             scan_worktree_native(
                 &main,
                 &wt_git.join("index"),
+                None,
                 Some(empty_tree),
                 &shared,
                 false
@@ -1447,27 +1872,46 @@ mod tests {
             NativeScan::Count(0)
         ));
 
-        // Normal repo with tracked files + untracked dir must hit native fast path.
         fs::create_dir_all(main.join("src")).unwrap();
         commit_file(&main, "src/lib.rs");
         let HeadTree::CommitTree(tree2) = resolve_head_tree_oid(&wt_git, &common_git) else {
             panic!("expected tree");
         };
         assert!(matches!(
-            scan_worktree_native(&main, &wt_git.join("index"), Some(tree2), &shared, false),
+            scan_worktree_native(
+                &main,
+                &wt_git.join("index"),
+                None,
+                Some(tree2),
+                &shared,
+                false
+            ),
             NativeScan::Count(0)
         ));
 
         fs::write(main.join("src/lib.rs"), "edited\n").unwrap();
         assert!(matches!(
-            scan_worktree_native(&main, &wt_git.join("index"), Some(tree2), &shared, false),
+            scan_worktree_native(
+                &main,
+                &wt_git.join("index"),
+                None,
+                Some(tree2),
+                &shared,
+                false
+            ),
             NativeScan::Count(1)
         ));
 
-        // Staged changes (HEAD != TREE) must cleanly fall back to git2.
         git(&main, &["add", "src/lib.rs"]);
         assert!(matches!(
-            scan_worktree_native(&main, &wt_git.join("index"), Some(tree2), &shared, false),
+            scan_worktree_native(
+                &main,
+                &wt_git.join("index"),
+                None,
+                Some(tree2),
+                &shared,
+                false
+            ),
             NativeScan::Fallback
         ));
     }
@@ -1530,7 +1974,14 @@ mod tests {
         let shared = SharedStatusContext::load(&common_git, &repo_cfg);
         assert!(
             matches!(
-                scan_worktree_native(&main, &wt_git.join("index"), Some(tree), &shared, false),
+                scan_worktree_native(
+                    &main,
+                    &wt_git.join("index"),
+                    None,
+                    Some(tree),
+                    &shared,
+                    false
+                ),
                 NativeScan::Count(1)
             ),
             "inert global [filter \"lfs\"] without attributes must not force fallback"
@@ -1540,7 +1991,14 @@ mod tests {
         fs::write(main.join(".gitattributes"), "* filter=lfs\n").unwrap();
         assert!(
             matches!(
-                scan_worktree_native(&main, &wt_git.join("index"), Some(tree), &shared, false),
+                scan_worktree_native(
+                    &main,
+                    &wt_git.join("index"),
+                    None,
+                    Some(tree),
+                    &shared,
+                    false
+                ),
                 NativeScan::Fallback
             ),
             "worktree .gitattributes with filter=lfs must fall back to git2"
@@ -1562,14 +2020,28 @@ mod tests {
         let repo_cfg = RepoConfig::load(&common_git);
         let shared = SharedStatusContext::load(&common_git, &repo_cfg);
         assert!(matches!(
-            scan_worktree_native(&main, &wt_git.join("index"), Some(tree), &shared, false),
+            scan_worktree_native(
+                &main,
+                &wt_git.join("index"),
+                None,
+                Some(tree),
+                &shared,
+                false
+            ),
             NativeScan::Count(1)
         ));
 
         fs::write(&custom_attrs, "*.rs filter=lfs\n").unwrap();
         let shared = SharedStatusContext::load(&common_git, &repo_cfg);
         assert!(matches!(
-            scan_worktree_native(&main, &wt_git.join("index"), Some(tree), &shared, false),
+            scan_worktree_native(
+                &main,
+                &wt_git.join("index"),
+                None,
+                Some(tree),
+                &shared,
+                false
+            ),
             NativeScan::Fallback
         ));
 
@@ -1579,7 +2051,14 @@ mod tests {
         let repo_cfg = RepoConfig::load(&common_git);
         let shared = SharedStatusContext::load(&common_git, &repo_cfg);
         assert!(matches!(
-            scan_worktree_native(&main, &wt_git.join("index"), Some(tree), &shared, false),
+            scan_worktree_native(
+                &main,
+                &wt_git.join("index"),
+                None,
+                Some(tree),
+                &shared,
+                false
+            ),
             NativeScan::Fallback
         ));
     }
@@ -1605,7 +2084,14 @@ mod tests {
         };
 
         assert!(matches!(
-            scan_worktree_native(&main, &wt_git.join("index"), Some(tree), &shared, false),
+            scan_worktree_native(
+                &main,
+                &wt_git.join("index"),
+                None,
+                Some(tree),
+                &shared,
+                false
+            ),
             NativeScan::Count(1)
         ));
         assert_eq!(compute_dirty_git2(&main), Some((true, 1)));
@@ -1632,7 +2118,14 @@ mod tests {
         };
 
         assert!(matches!(
-            scan_worktree_native(&main, &wt_git.join("index"), Some(tree), &shared, false),
+            scan_worktree_native(
+                &main,
+                &wt_git.join("index"),
+                None,
+                Some(tree),
+                &shared,
+                false
+            ),
             NativeScan::Fallback
         ));
         assert_matches_git2(&main, "non-utf8-gitignore");
@@ -1663,10 +2156,61 @@ mod tests {
         };
 
         assert!(matches!(
-            scan_worktree_native(&main, &wt_git.join("index"), Some(tree), &shared, false),
+            scan_worktree_native(
+                &main,
+                &wt_git.join("index"),
+                None,
+                Some(tree),
+                &shared,
+                false
+            ),
             NativeScan::Count(0)
         ));
         assert_eq!(compute_dirty_git2(&main), Some((false, 0)));
         assert_matches_git2(&main, "fifo-skipped");
+    }
+
+    #[test]
+    fn fifo_gitignore_does_not_block_and_streaming_sha1_hashes_large_files() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let main = tmp.path().join("main");
+        init_repo(&main);
+
+        // Multi-chunk (> 32 KiB) file tested via streaming SHA-1 (racily clean + edited).
+        let big = vec![b'A'; 40 * 1024];
+        fs::write(main.join("big.bin"), &big).unwrap();
+        git(&main, &["add", "big.bin"]);
+        git(&main, &["commit", "-m", "add big"]);
+        assert_matches_git2(&main, "streaming-sha1-clean");
+        let mut big2 = big.clone();
+        big2[35 * 1024] = b'B';
+        fs::write(main.join("big.bin"), &big2).unwrap();
+        assert_matches_git2(&main, "streaming-sha1-same-size-dirty");
+        fs::write(main.join("big.bin"), &big).unwrap();
+        assert_matches_git2(&main, "streaming-sha1-reverted-clean");
+
+        // A FIFO named `.gitignore` must never block `scan_worktree_native`.
+        let gi_fifo = main.join(".gitignore");
+        let cpath = CString::new(gi_fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: valid NUL-terminated path in temp directory.
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+
+        let (wt_git, common_git) = resolve_worktree_git_dirs(&main).unwrap();
+        let repo_cfg = RepoConfig::load(&common_git);
+        let shared = SharedStatusContext::load(&common_git, &repo_cfg);
+        let HeadTree::CommitTree(tree) = resolve_head_tree_oid(&wt_git, &common_git) else {
+            panic!("expected tree");
+        };
+        assert!(matches!(
+            scan_worktree_native(
+                &main,
+                &wt_git.join("index"),
+                None,
+                Some(tree),
+                &shared,
+                false
+            ),
+            NativeScan::Fallback
+        ));
     }
 }

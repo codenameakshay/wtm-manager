@@ -4,7 +4,12 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use super::cache::{
+    get_loose_ref_with_stamp, packed_refs_cache, put_loose_ref_with_stamp, BulkStamp,
+    CachedLooseRef, FileStamp, PackedRefsData,
+};
 use super::{parse_hex_oid, Oid20};
 
 const MAX_SYMREF_DEPTH: usize = 8;
@@ -19,46 +24,49 @@ enum LooseRef {
 /// Shared reference lookup table for one repository operation.
 pub(crate) struct RefTable {
     git_dir: PathBuf,
-    packed: HashMap<String, Oid20>,
-    peeled: HashMap<String, Oid20>,
+    packed_data: Arc<PackedRefsData>,
     loose_cache: HashMap<String, LooseRef>,
 }
 
 impl RefTable {
-    /// Load `<git_dir>/packed-refs` once (an absent file is normal and yields
-    /// an empty packed map).
+    /// Load `<git_dir>/packed-refs` via the stat-validated in-process cache
+    /// (an absent file is normal and yields an empty packed map).
     pub(crate) fn load(git_dir: &Path) -> Self {
-        let mut packed = HashMap::new();
-        let mut peeled = HashMap::new();
-
-        if let Ok(content) = fs::read_to_string(git_dir.join("packed-refs")) {
-            let mut last_ref: Option<String> = None;
-            for line in content.lines() {
-                if line.is_empty() || line.starts_with('#') {
-                    continue;
-                }
-                if let Some(peeled_hex) = line.strip_prefix('^') {
-                    if let (Some(prev), Some(oid)) =
-                        (last_ref.as_ref(), parse_hex_oid(peeled_hex.trim()))
-                    {
-                        peeled.insert(prev.clone(), oid);
-                    }
-                    continue;
-                }
-                if let Some((hex, refname)) = line.split_once(' ') {
-                    if let Some(oid) = parse_hex_oid(hex) {
-                        let name = refname.trim().to_string();
-                        packed.insert(name.clone(), oid);
-                        last_ref = Some(name);
+        let packed_path = git_dir.join("packed-refs");
+        let packed_data = packed_refs_cache().get_or_load(&packed_path, |stamp| {
+            let mut packed = HashMap::new();
+            let mut peeled = HashMap::new();
+            if stamp.is_some() {
+                if let Ok(content) = fs::read_to_string(&packed_path) {
+                    let mut last_ref: Option<String> = None;
+                    for line in content.lines() {
+                        if line.is_empty() || line.starts_with('#') {
+                            continue;
+                        }
+                        if let Some(peeled_hex) = line.strip_prefix('^') {
+                            if let (Some(prev), Some(oid)) =
+                                (last_ref.as_ref(), parse_hex_oid(peeled_hex.trim()))
+                            {
+                                peeled.insert(prev.clone(), oid);
+                            }
+                            continue;
+                        }
+                        if let Some((hex, refname)) = line.split_once(' ') {
+                            if let Some(oid) = parse_hex_oid(hex) {
+                                let name = refname.trim().to_string();
+                                packed.insert(name.clone(), oid);
+                                last_ref = Some(name);
+                            }
+                        }
                     }
                 }
             }
-        }
+            Arc::new(PackedRefsData { packed, peeled })
+        });
 
         Self {
             git_dir: git_dir.to_path_buf(),
-            packed,
-            peeled,
+            packed_data,
             loose_cache: HashMap::new(),
         }
     }
@@ -86,11 +94,11 @@ impl RefTable {
                 }
                 LooseRef::Missing => {
                     if use_peeled {
-                        if let Some(&p) = self.peeled.get(&current) {
+                        if let Some(&p) = self.packed_data.peeled.get(&current) {
                             return Some(p);
                         }
                     }
-                    return self.packed.get(&current).copied();
+                    return self.packed_data.packed.get(&current).copied();
                 }
             }
         }
@@ -143,19 +151,39 @@ fn read_loose_file(git_dir: &Path, refname: &str) -> LooseRef {
     if !is_safe_ref_path(refname) {
         return LooseRef::Missing;
     }
-    let Ok(content) = fs::read_to_string(git_dir.join(refname)) else {
+    let path = git_dir.join(refname);
+    let Some(stamp) = FileStamp::of_path(&path).map(BulkStamp::from) else {
+        return LooseRef::Missing;
+    };
+    if let Some(cached) = get_loose_ref_with_stamp(&path, stamp) {
+        return match cached {
+            CachedLooseRef::Oid(oid) => LooseRef::Oid(oid),
+            CachedLooseRef::SymRef(target) => LooseRef::SymRef(target),
+            CachedLooseRef::Invalid => LooseRef::Missing,
+        };
+    }
+    let Ok(content) = fs::read_to_string(&path) else {
         return LooseRef::Missing;
     };
     let line = content.lines().next().unwrap_or("").trim();
-    if let Some(rest) = line.strip_prefix("ref:") {
+    let parsed = if let Some(rest) = line.strip_prefix("ref:") {
         let target = rest.trim();
         if !target.is_empty() {
-            return LooseRef::SymRef(target.to_string());
+            CachedLooseRef::SymRef(target.to_string())
+        } else {
+            CachedLooseRef::Invalid
         }
     } else if let Some(oid) = parse_hex_oid(line) {
-        return LooseRef::Oid(oid);
+        CachedLooseRef::Oid(oid)
+    } else {
+        CachedLooseRef::Invalid
+    };
+    put_loose_ref_with_stamp(path, stamp, parsed.clone());
+    match parsed {
+        CachedLooseRef::Oid(oid) => LooseRef::Oid(oid),
+        CachedLooseRef::SymRef(target) => LooseRef::SymRef(target),
+        CachedLooseRef::Invalid => LooseRef::Missing,
     }
-    LooseRef::Missing
 }
 
 fn is_safe_ref_path(refname: &str) -> bool {
