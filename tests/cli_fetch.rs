@@ -91,3 +91,44 @@ fn fetch_works_with_dash_c_from_outside_the_repo() {
         .success()
         .stdout(predicate::str::contains("fetched origin ("));
 }
+
+#[test]
+fn fetch_skips_unused_wtm_config_loading() {
+    let repo = TestRepo::new();
+    add_origin(&repo);
+    // An invalid `.worktree.toml` should not block `wtm fetch`, which does not
+    // consume wtm config.
+    repo.write_repo_config("not valid toml [[[");
+
+    repo.wtm()
+        .args(["fetch"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("fetched origin ("));
+}
+
+#[test]
+fn fetch_without_origin_picks_first_remote_alphabetically() {
+    let repo = TestRepo::new();
+    let alpha = repo.base().join("alpha-remote");
+    let zeta = repo.base().join("zeta-remote");
+    for dir in [&alpha, &zeta] {
+        std::fs::create_dir_all(dir).unwrap();
+        repo.git(dir, &["init", "-b", "main"]);
+        repo.commit_file_in(dir, "seed.txt", "seed\n");
+    }
+    repo.git(
+        repo.root(),
+        &["remote", "add", "zeta", zeta.to_str().unwrap()],
+    );
+    repo.git(
+        repo.root(),
+        &["remote", "add", "alpha", alpha.to_str().unwrap()],
+    );
+
+    repo.wtm()
+        .args(["fetch"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("fetched alpha ("));
+}

@@ -495,3 +495,351 @@ fn host_ssh_ignores_configured_port_forwards() {
     let dash_dash = args.iter().position(|a| *a == "--").unwrap();
     assert_eq!(&args[dash_dash + 1..], ["ubuntu@example.com", "sh -s"]);
 }
+
+#[test]
+fn host_rm_targeted_uses_one_ssh_call_and_handles_detached_missing_and_override() {
+    let repo = TestRepo::new();
+    let count_file = repo.base().join("ssh-count");
+    let ssh = repo.base().join("fake-ssh-count");
+    common::write_executable_script(
+        &ssh,
+        &format!(
+            "#!/bin/sh\necho 1 >> '{}'\nexec sh -s\n",
+            count_file.display()
+        ),
+    );
+
+    // Plant an unrelated broken repo in the same host root: a full-VPS scan
+    // would fail parsing its `.worktree.toml`, proving targeted `host rm`
+    // never scans unrelated repos.
+    let broken_repo = repo.base().join("other-broken");
+    fs::create_dir_all(&broken_repo).unwrap();
+    repo.git(&broken_repo, &["init", "-b", "main"]);
+    repo.commit_file_in(&broken_repo, "a.txt", "a\n");
+    fs::write(broken_repo.join(".worktree.toml"), "not valid toml [[[").unwrap();
+
+    repo.wtm().args(["add", "feat-1"]).assert().success();
+    repo.wtm()
+        .args(["add", "--detach", "det-1"])
+        .assert()
+        .success();
+    let feat_path = repo.default_worktree_path("feat-1");
+    let det_path = repo.default_worktree_path("det-1");
+
+    host_add(&repo, &ssh, "ubuntu@example.com", &[repo.base()]).success();
+
+    // 1) Targeted removal with --with-branch on repo without .worktree.toml -> 1 SSH RTT
+    let assert = repo
+        .wtm()
+        .env("WTM_SSH", &ssh)
+        .args(["host", "rm", "vps"])
+        .arg(&feat_path)
+        .args(["--with-branch", "--json"])
+        .assert()
+        .success();
+    let v: serde_json::Value = serde_json::from_str(&stdout_str(&assert)).expect("valid JSON");
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["branch"], "feat-1");
+    assert_eq!(v["branch_deleted"], true);
+    let calls = fs::read_to_string(&count_file).unwrap().lines().count();
+    assert_eq!(
+        calls, 1,
+        "targeted host rm must use 1 SSH call, got {calls}"
+    );
+    assert!(!feat_path.exists());
+
+    // 2) Targeted removal of detached worktree with --with-branch -> 1 SSH RTT
+    fs::remove_file(&count_file).unwrap();
+    let assert = repo
+        .wtm()
+        .env("WTM_SSH", &ssh)
+        .args(["host", "rm", "vps"])
+        .arg(&det_path)
+        .args(["--with-branch", "--json"])
+        .assert()
+        .success();
+    let v: serde_json::Value = serde_json::from_str(&stdout_str(&assert)).expect("valid JSON");
+    assert_eq!(v["ok"], true);
+    assert!(v["branch"].is_null(), "{v}");
+    assert_eq!(v["branch_deleted"], false);
+    assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 1);
+    assert!(!det_path.exists());
+
+    // 3) Repo `.worktree.toml` that unprotects `develop` (overriding global defaults)
+    repo.wtm().args(["add", "develop"]).assert().success();
+    let dev_path = repo.default_worktree_path("develop");
+    repo.write_repo_config("[prune]\nprotected_branches = [\"main\"]\n");
+    let assert = repo
+        .wtm()
+        .env("WTM_SSH", &ssh)
+        .args(["host", "rm", "vps"])
+        .arg(&dev_path)
+        .args(["--with-branch", "--json"])
+        .assert()
+        .success();
+    let v: serde_json::Value = serde_json::from_str(&stdout_str(&assert)).expect("valid JSON");
+    assert_eq!(v["branch_deleted"], true);
+    assert!(!dev_path.exists());
+
+    // 4) Missing directory fallback (remove broken repo first so light scan of root succeeds)
+    fs::remove_dir_all(&broken_repo).unwrap();
+    repo.wtm().args(["add", "vanished"]).assert().success();
+    let vanished_path = repo.default_worktree_path("vanished");
+    fs::remove_dir_all(&vanished_path).unwrap();
+    let assert = repo
+        .wtm()
+        .env("WTM_SSH", &ssh)
+        .args(["host", "rm", "vps"])
+        .arg(&vanished_path)
+        .args(["--with-branch", "--json"])
+        .assert()
+        .success();
+    let v: serde_json::Value = serde_json::from_str(&stdout_str(&assert)).expect("valid JSON");
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["branch_deleted"], true);
+}
+
+#[test]
+fn host_prune_in_repo_scans_only_that_repo() {
+    let repo = TestRepo::new();
+    let ssh = common::write_fake_ssh(repo.base());
+    repo.wtm().args(["add", "merged-br"]).assert().success();
+    let merged_path = repo.default_worktree_path("merged-br");
+
+    // Another repo under the same host root has broken config; `--in` must ignore it.
+    let other = repo.base().join("other-repo");
+    fs::create_dir_all(&other).unwrap();
+    repo.git(&other, &["init", "-b", "main"]);
+    repo.commit_file_in(&other, "a.txt", "a\n");
+    fs::write(other.join(".worktree.toml"), "broken [[[").unwrap();
+
+    host_add(&repo, &ssh, "ubuntu@example.com", &[repo.base()]).success();
+
+    let assert = repo
+        .wtm()
+        .env("WTM_SSH", &ssh)
+        .args(["host", "prune", "vps", "--in"])
+        .arg(repo.root())
+        .args(["--merged", "--json"])
+        .assert()
+        .success();
+    let v: serde_json::Value = serde_json::from_str(&stdout_str(&assert)).expect("valid JSON");
+    assert_eq!(v["removed"], 1, "{v}");
+    assert!(!merged_path.exists());
+
+    // Unknown repo path reports clearly
+    repo.wtm()
+        .env("WTM_SSH", &ssh)
+        .args(["host", "prune", "vps", "--in"])
+        .arg(repo.base().join("nope"))
+        .arg("--merged")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no repository at"));
+}
+
+#[test]
+fn host_prune_multi_repo_batches_removal_into_one_ssh_round_trip() {
+    let repo = TestRepo::new();
+    let count_file = repo.base().join("ssh-count");
+    let ssh = repo.base().join("fake-ssh-count");
+    common::write_executable_script(
+        &ssh,
+        &format!(
+            "#!/bin/sh\necho 1 >> '{}'\nexec sh -s\n",
+            count_file.display()
+        ),
+    );
+
+    let root = repo.base().join("vps-root");
+    fs::create_dir_all(&root).unwrap();
+    let mut merged_paths = Vec::new();
+    let mut kept_paths = Vec::new();
+    for i in 0..3 {
+        let r = root.join(format!("repo-{i}"));
+        fs::create_dir_all(&r).unwrap();
+        repo.git(&r, &["init", "-b", "main"]);
+        repo.commit_file_in(&r, "seed.txt", "seed\n");
+        let m1 = root.join(format!("repo-{i}-m1"));
+        let m2 = root.join(format!("repo-{i}-m2"));
+        let wip = root.join(format!("repo-{i}-wip"));
+        repo.git(
+            &r,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                &format!("m1-{i}"),
+                m1.to_str().unwrap(),
+            ],
+        );
+        repo.git(
+            &r,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                &format!("m2-{i}"),
+                m2.to_str().unwrap(),
+            ],
+        );
+        repo.git(
+            &r,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                &format!("wip-{i}"),
+                wip.to_str().unwrap(),
+            ],
+        );
+        repo.commit_file_in(&wip, "wip.txt", "wip\n");
+        merged_paths.push(m1);
+        merged_paths.push(m2);
+        kept_paths.push(wip);
+    }
+
+    host_add(&repo, &ssh, "ubuntu@example.com", &[&root]).success();
+
+    let assert = repo
+        .wtm()
+        .env("WTM_SSH", &ssh)
+        .args(["host", "prune", "vps", "--merged", "--json"])
+        .assert()
+        .success();
+    let v: serde_json::Value = serde_json::from_str(&stdout_str(&assert)).expect("valid JSON");
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["removed"], 6, "{v}");
+
+    // 1 scan + 1 single-RTT batch removal across all 3 repos = 2 SSH calls total
+    let calls = fs::read_to_string(&count_file).unwrap().lines().count();
+    assert_eq!(
+        calls, 2,
+        "expected 2 SSH calls (scan + batch rm), got {calls}"
+    );
+
+    for p in &merged_paths {
+        assert!(!p.exists(), "expected {} removed", p.display());
+    }
+    for p in &kept_paths {
+        assert!(p.exists(), "expected {} kept", p.display());
+    }
+}
+
+#[test]
+fn host_ssh_mux_falls_back_to_private_tmp_dir_on_long_home() {
+    let repo = TestRepo::new();
+    let args_file = repo.base().join("ssh-mux-args");
+    let ssh = repo.base().join("fake-ssh-mux");
+    common::write_executable_script(
+        &ssh,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexec sh -s\n",
+            args_file.display()
+        ),
+    );
+    host_add(&repo, &ssh, "ubuntu@example.com", &[repo.base()]).success();
+
+    // TestRepo sets HOME to a tempdir without `.ssh` (and typically long path);
+    // verify ControlMaster falls back to `/tmp/wtm-ssh-<euid>/%C` while keeping
+    // all required security flags intact.
+    repo.wtm()
+        .env("WTM_SSH", &ssh)
+        .args(["host", "scan", "vps", "--no-size", "--json"])
+        .assert()
+        .success();
+
+    let raw = fs::read_to_string(&args_file).unwrap();
+    let args: Vec<&str> = raw.lines().collect();
+    assert!(args.contains(&"ControlMaster=auto"), "{args:?}");
+    assert!(args.contains(&"ClearAllForwardings=yes"), "{args:?}");
+    assert!(args.contains(&"-a") && args.contains(&"-x"), "{args:?}");
+    assert!(
+        args.iter()
+            .any(|a| a.starts_with("ControlPath=/tmp/wtm-ssh-") && a.ends_with("/%C")),
+        "expected private /tmp ControlPath fallback, got {args:?}"
+    );
+    let dash_dash = args.iter().position(|a| *a == "--").unwrap();
+    assert_eq!(&args[dash_dash + 1..], ["ubuntu@example.com", "sh -s"]);
+}
+
+#[test]
+fn host_prune_fails_cleanly_without_deleting_worktrees_when_remote_mktemp_fails() {
+    let repo = TestRepo::new();
+    let count_file = repo.base().join("ssh-mktemp-count");
+    let ssh = repo.base().join("fake-ssh-mktemp-fail");
+    // Call 1 is `scan` (runs normally); call 2 is `remove_worktrees_batch`,
+    // where TMPDIR=/nonexistent forces `mktemp -d` to fail on the host.
+    common::write_executable_script(
+        &ssh,
+        &format!(
+            "#!/bin/sh\necho 1 >> '{0}'\ncalls=$(wc -l < '{0}')\nif [ \"$((calls))\" -ge 2 ]; then\n  TMPDIR=/nonexistent exec sh -s\nfi\nexec sh -s\n",
+            count_file.display()
+        ),
+    );
+
+    repo.wtm().args(["add", "merged-safe"]).assert().success();
+    let wt_path = repo.default_worktree_path("merged-safe");
+    host_add(&repo, &ssh, "ubuntu@example.com", &[repo.base()]).success();
+
+    let assert = repo
+        .wtm()
+        .env("WTM_SSH", &ssh)
+        .args(["host", "prune", "vps", "--merged", "--json"])
+        .assert()
+        .failure();
+    let v: serde_json::Value = serde_json::from_str(&stdout_str(&assert)).expect("valid JSON");
+    assert_eq!(v["ok"], false, "{v}");
+    assert_eq!(v["removed"], 0, "{v}");
+    let failures = v["failures"].as_array().expect("failures array");
+    assert!(
+        failures.iter().any(|f| f
+            .as_str()
+            .unwrap_or("")
+            .contains("cannot create a temp directory on the host")),
+        "expected mktemp failure message, got {v}"
+    );
+    assert!(
+        wt_path.exists(),
+        "worktree must not be deleted on mktemp failure"
+    );
+    assert!(repo
+        .git(repo.root(), &["branch", "--list", "merged-safe"])
+        .contains("merged-safe"));
+}
+
+#[test]
+fn host_rm_rejects_relative_path_without_invoking_ssh() {
+    let repo = TestRepo::new();
+    let count_file = repo.base().join("ssh-rel-count");
+    let ssh = repo.base().join("fake-ssh-rel");
+    common::write_executable_script(
+        &ssh,
+        &format!(
+            "#!/bin/sh\necho 1 >> '{}'\nexec sh -s\n",
+            count_file.display()
+        ),
+    );
+
+    // Create a worktree at `<fake-HOME>/wt` so a relative `wt` would resolve
+    // to a real worktree if passed unchecked to remote `sh -s` in `$HOME`.
+    let home_wt = repo.base().join("home").join("wt");
+    repo.git(
+        repo.root(),
+        &["worktree", "add", "-b", "rel-wt", home_wt.to_str().unwrap()],
+    );
+    host_add(&repo, &ssh, "ubuntu@example.com", &[repo.base()]).success();
+
+    repo.wtm()
+        .env("WTM_SSH", &ssh)
+        .args(["host", "rm", "vps", "wt", "--with-branch"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("absolute path"));
+
+    assert!(!count_file.exists(), "must reject relative path before ssh");
+    assert!(home_wt.exists(), "worktree in $HOME must remain untouched");
+    assert!(repo
+        .git(repo.root(), &["branch", "--list", "rel-wt"])
+        .contains("rel-wt"));
+}
