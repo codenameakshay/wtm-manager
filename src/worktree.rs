@@ -151,19 +151,25 @@ pub fn find_light(ctx: &RepoContext, name: &str) -> Result<LightWorktree> {
         }
     }
 
+    let mut exact_branch_match: Option<Candidate> = None;
     let mut substring_matches: Vec<Candidate> = Vec::new();
 
     let main_branch = read_head_branch(&ctx.git_dir.join("HEAD"));
     if main_branch.as_deref() == Some(name) {
-        return Ok(light_main_with_branch(ctx, main_branch));
-    }
-    let main_display = main_branch.as_deref().unwrap_or("main");
-    if main_display.contains(name) {
-        substring_matches.push(Candidate {
+        exact_branch_match = Some(Candidate {
             is_main: true,
             name: "main".to_string(),
             branch: main_branch,
         });
+    } else {
+        let main_display = main_branch.as_deref().unwrap_or("main");
+        if main_display.contains(name) {
+            substring_matches.push(Candidate {
+                is_main: true,
+                name: "main".to_string(),
+                branch: main_branch,
+            });
+        }
     }
 
     let worktrees_dir = ctx.git_dir.join("worktrees");
@@ -177,7 +183,10 @@ pub fn find_light(ctx: &RepoContext, name: &str) -> Result<LightWorktree> {
                 continue;
             };
             let is_dir = file_type.is_dir() || (file_type.is_symlink() && entry_path.is_dir());
-            if !is_dir {
+            if !is_dir
+                || !entry_path.join("gitdir").is_file()
+                || !entry_path.join("commondir").is_file()
+            {
                 continue;
             }
 
@@ -186,18 +195,23 @@ pub fn find_light(ctx: &RepoContext, name: &str) -> Result<LightWorktree> {
             };
             let branch = parse_head_branch(&head_content);
 
-            // Handle the rare case where a symlinked registry entry skipped the
-            // Tier 1 direct probe above.
-            if entry_name == name && entry_path.join("gitdir").is_file() {
+            // Tier 1 (exact registry name) always beats Tier 2 (branch match),
+            // even for symlinked registry entries regardless of `read_dir` order.
+            if entry_name == name {
                 return Ok(light_linked_with_branch(ctx, &entry_name, branch));
             }
 
-            if branch.as_deref() == Some(name) && entry_path.join("gitdir").is_file() {
-                return Ok(light_linked_with_branch(ctx, &entry_name, branch));
+            if exact_branch_match.is_none() && branch.as_deref() == Some(name) {
+                exact_branch_match = Some(Candidate {
+                    is_main: false,
+                    name: entry_name,
+                    branch,
+                });
+                continue;
             }
 
             let display = branch.as_deref().unwrap_or(&entry_name);
-            if display.contains(name) && entry_path.join("gitdir").is_file() {
+            if display.contains(name) {
                 substring_matches.push(Candidate {
                     is_main: false,
                     name: entry_name,
@@ -205,6 +219,14 @@ pub fn find_light(ctx: &RepoContext, name: &str) -> Result<LightWorktree> {
                 });
             }
         }
+    }
+
+    if let Some(matched) = exact_branch_match {
+        return if matched.is_main {
+            Ok(light_main_with_branch(ctx, matched.branch))
+        } else {
+            Ok(light_linked_with_branch(ctx, &matched.name, matched.branch))
+        };
     }
 
     match substring_matches.as_slice() {
@@ -429,7 +451,10 @@ fn is_safe_worktree_entry_name(name: &str) -> bool {
 }
 
 fn is_valid_worktree_dir(entry_dir: &Path) -> bool {
-    entry_dir.is_dir() && entry_dir.join("gitdir").is_file() && entry_dir.join("HEAD").is_file()
+    entry_dir.is_dir()
+        && entry_dir.join("gitdir").is_file()
+        && entry_dir.join("HEAD").is_file()
+        && entry_dir.join("commondir").is_file()
 }
 
 /// Guard against case-insensitive filesystems (e.g. macOS APFS) matching
@@ -1554,5 +1579,37 @@ mod tests {
             Some(fs::canonicalize(&dest).unwrap())
         );
         assert_eq!(find_branch_checked_out(&ctx, "unattached").unwrap(), None);
+    }
+
+    #[test]
+    fn find_light_symlink_registry_beats_branch_and_requires_commondir() {
+        let (tmp, ctx) = fixture();
+        // Create worktree "alpha" on branch "sym-target".
+        add_worktree(&ctx, &tmp.path().join("wts").join("alpha"), "sym-target");
+        // Create another real worktree "real-wt" on branch "other".
+        add_worktree(&ctx, &tmp.path().join("wts").join("real-wt"), "other");
+
+        // Symlink `<git_dir>/worktrees/sym-target` -> `real-wt`.
+        let wt_reg = ctx.git_dir.join("worktrees");
+        std::os::unix::fs::symlink(wt_reg.join("real-wt"), wt_reg.join("sym-target")).unwrap();
+
+        // Exact registry name ("sym-target") must win over branch "sym-target" on "alpha".
+        let found = find_light(&ctx, "sym-target").unwrap();
+        assert_eq!(found.name, "sym-target");
+        assert_eq!(found.branch.as_deref(), Some("other"));
+
+        // Invalid registry entry missing `commondir` must be ignored by `find_light`.
+        let bogus = wt_reg.join("bogus-no-common");
+        fs::create_dir(&bogus).unwrap();
+        fs::write(bogus.join("HEAD"), "ref: refs/heads/bogus-branch\n").unwrap();
+        fs::write(bogus.join("gitdir"), "/nonexistent/.git\n").unwrap();
+        assert!(matches!(
+            find_light(&ctx, "bogus-no-common").unwrap_err(),
+            Error::WorktreeNotFound(_)
+        ));
+        assert!(matches!(
+            find_light(&ctx, "bogus-branch").unwrap_err(),
+            Error::WorktreeNotFound(_)
+        ));
     }
 }

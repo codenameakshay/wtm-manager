@@ -55,11 +55,25 @@ pub(crate) fn discover_with_current_root(
         return discover_via_git2(&start_path);
     }
 
-    let Ok(canon_start) = std::fs::canonicalize(&start_path) else {
-        return discover_via_git2(&start_path);
+    match discover_fast_path(&start_path, current_euid()) {
+        FastDiscover::Found(ctx, cur) => Ok((ctx, cur)),
+        FastDiscover::NotFound => Err(Error::RepoNotFound(start_path)),
+        FastDiscover::Fallback => discover_via_git2(&start_path),
+    }
+}
+
+enum FastDiscover {
+    Found(RepoContext, Option<PathBuf>),
+    NotFound,
+    Fallback,
+}
+
+fn discover_fast_path(start_path: &Path, expected_uid: u32) -> FastDiscover {
+    let Ok(canon_start) = std::fs::canonicalize(start_path) else {
+        return FastDiscover::Fallback;
     };
     if !canon_start.is_dir() {
-        return discover_via_git2(&start_path);
+        return FastDiscover::Fallback;
     }
 
     for dir in canon_start.ancestors() {
@@ -76,17 +90,27 @@ pub(crate) fn discover_with_current_root(
                 if meta.is_dir() {
                     if dot_git.join("HEAD").is_file() {
                         if dot_git.join("commondir").is_file() {
-                            return discover_via_git2(&start_path);
+                            return FastDiscover::Fallback;
                         }
-                        if dot_git.join("objects").is_dir() {
+                        if dot_git.join("objects").is_dir() && dot_git.join("refs").is_dir() {
                             let git_dir = if is_symlink {
                                 canonicalize_lossy(&dot_git)
                             } else {
-                                dot_git
+                                dot_git.clone()
                             };
+                            if !check_owner_uid(dir, expected_uid)
+                                || !check_owner_uid(&dot_git, expected_uid)
+                                || !check_owner_uid(&git_dir, expected_uid)
+                                || has_core_worktree_config(&git_dir)
+                            {
+                                return FastDiscover::Fallback;
+                            }
                             let main_root = dir.to_path_buf();
                             let current_root = Some(main_root.clone());
-                            return Ok((build_context(main_root, git_dir), current_root));
+                            return FastDiscover::Found(
+                                build_context(main_root, git_dir),
+                                current_root,
+                            );
                         }
                     }
                 } else if meta.is_file() {
@@ -94,18 +118,34 @@ pub(crate) fn discover_with_current_root(
                         if let Some(common_path) = read_commondir(&gitdir_path) {
                             if gitdir_path.join("HEAD").is_file() {
                                 let git_dir = canonicalize_lossy(&common_path);
-                                if git_dir.join("HEAD").is_file() {
-                                    let main_root =
-                                        git_dir.parent().ok_or(Error::BareRepo)?.to_path_buf();
+                                if git_dir.join("HEAD").is_file()
+                                    && git_dir.join("objects").is_dir()
+                                    && git_dir.join("refs").is_dir()
+                                {
+                                    if !check_owner_uid(dir, expected_uid)
+                                        || !check_owner_uid(&dot_git, expected_uid)
+                                        || !check_owner_uid(&gitdir_path, expected_uid)
+                                        || !check_owner_uid(&git_dir, expected_uid)
+                                        || has_core_worktree_config(&git_dir)
+                                    {
+                                        return FastDiscover::Fallback;
+                                    }
+                                    let Some(main_root) = git_dir.parent().map(Path::to_path_buf)
+                                    else {
+                                        return FastDiscover::Fallback;
+                                    };
                                     let current_root = Some(dir.to_path_buf());
-                                    return Ok((build_context(main_root, git_dir), current_root));
+                                    return FastDiscover::Found(
+                                        build_context(main_root, git_dir),
+                                        current_root,
+                                    );
                                 }
                             }
                         }
                     }
                     // Submodule, `--separate-git-dir`, or broken `.git` file:
                     // delegate to libgit2 for exact compatibility.
-                    return discover_via_git2(&start_path);
+                    return FastDiscover::Fallback;
                 }
             }
         }
@@ -115,11 +155,107 @@ pub(crate) fn discover_with_current_root(
         if dir.join("HEAD").is_file()
             && (dir.join("objects").is_dir() || dir.join("commondir").is_file())
         {
-            return discover_via_git2(&start_path);
+            return FastDiscover::Fallback;
         }
     }
 
-    Err(Error::RepoNotFound(start_path))
+    FastDiscover::NotFound
+}
+
+#[cfg(unix)]
+fn current_euid() -> u32 {
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(not(unix))]
+fn current_euid() -> u32 {
+    0
+}
+
+/// Verify that `path` (and its target when a symlink) is owned by `expected_uid`
+/// (CVE-2022-24765). Returns `false` on mismatch or metadata failure so callers
+/// fall back to `libgit2`, which enforces `safe.directory`.
+#[cfg(unix)]
+pub(crate) fn check_owner_uid(path: &Path, expected_uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(sym_meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if sym_meta.uid() != expected_uid {
+        return false;
+    }
+    if sym_meta.file_type().is_symlink() {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        if meta.uid() != expected_uid {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(not(unix))]
+pub(crate) fn check_owner_uid(_path: &Path, _expected_uid: u32) -> bool {
+    false
+}
+
+/// Return `true` if `<git_dir>/config` sets `core.worktree` (or cannot be read),
+/// signaling the caller to fall back to `libgit2`.
+fn has_core_worktree_config(git_dir: &Path) -> bool {
+    let bytes = match std::fs::read(git_dir.join("config")) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+
+    let mut in_core = false;
+    for raw_line in bytes.split(|&b| b == b'\n') {
+        let mut line = trim_ascii_bytes(raw_line);
+        if line.is_empty() || line[0] == b'#' || line[0] == b';' {
+            continue;
+        }
+        if line[0] == b'[' {
+            let Some(close) = line.iter().position(|&b| b == b']') else {
+                continue;
+            };
+            let header = trim_ascii_bytes(&line[1..close]);
+            in_core = header.eq_ignore_ascii_case(b"core");
+            line = trim_ascii_bytes(&line[close + 1..]);
+            if line.is_empty() || line[0] == b'#' || line[0] == b';' {
+                continue;
+            }
+        }
+        if in_core {
+            let key = match line.iter().position(|&b| b == b'=') {
+                Some(eq) => trim_ascii_bytes(&line[..eq]),
+                None => trim_ascii_bytes(line),
+            };
+            if key.eq_ignore_ascii_case(b"worktree") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn trim_ascii_bytes(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = bytes.split_last() {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
 }
 
 fn has_git_discovery_env() -> bool {
@@ -349,5 +485,73 @@ mod tests {
         // Non-existent start path yields Error::RepoNotFound.
         let err = discover(Some(&tmp.path().join("does-not-exist"))).unwrap_err();
         assert!(matches!(err, Error::RepoNotFound(_)), "got: {err}");
+    }
+
+    #[test]
+    fn fast_path_rejects_uid_mismatch_and_triggers_fallback() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let main = tmp.path().join("main");
+        init_repo(&main);
+
+        let euid = current_euid();
+        let wrong_uid = euid.wrapping_add(1);
+
+        assert!(check_owner_uid(&main, euid));
+        assert!(!check_owner_uid(&main, wrong_uid));
+        assert!(!check_owner_uid(&main.join(".git"), wrong_uid));
+
+        // Normal repo with mismatched UID must fall back to git2.
+        assert!(matches!(
+            discover_fast_path(&main, wrong_uid),
+            FastDiscover::Fallback
+        ));
+        assert!(matches!(
+            discover_fast_path(&main, euid),
+            FastDiscover::Found(_, _)
+        ));
+
+        // Linked worktree with mismatched UID must also fall back to git2.
+        let wt = tmp.path().join("wts").join("feat");
+        git(
+            &main,
+            &["worktree", "add", "-b", "feat", wt.to_str().unwrap()],
+        );
+        assert!(matches!(
+            discover_fast_path(&wt, wrong_uid),
+            FastDiscover::Fallback
+        ));
+        assert!(matches!(
+            discover_fast_path(&wt, euid),
+            FastDiscover::Found(_, _)
+        ));
+    }
+
+    #[test]
+    fn fast_path_requires_refs_dir_and_falls_back_on_core_worktree() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let fake = tmp.path().join("fake");
+        fs::create_dir_all(fake.join(".git").join("objects")).unwrap();
+        fs::write(fake.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        // Without `refs/`, `.git` is not a valid git directory.
+        assert!(matches!(
+            discover_fast_path(&fake, current_euid()),
+            FastDiscover::NotFound
+        ));
+
+        // Adding `core.worktree` to a real repo forces fallback to libgit2.
+        let main = tmp.path().join("main");
+        init_repo(&main);
+        let alt_wt = tmp.path().join("alt-wt");
+        fs::create_dir_all(&alt_wt).unwrap();
+        git(
+            &main,
+            &["config", "core.worktree", alt_wt.to_str().unwrap()],
+        );
+        assert!(has_core_worktree_config(&main.join(".git")));
+        assert!(matches!(
+            discover_fast_path(&main, current_euid()),
+            FastDiscover::Fallback
+        ));
     }
 }
