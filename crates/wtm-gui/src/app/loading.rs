@@ -657,6 +657,8 @@ impl WtmApp {
             self.selected_file_diff = SelectedFileDiff::Unselected;
             self.selected_file_diff_key = None;
             self.changes = ChangesState::Loading;
+            self.changes_rows.clear();
+            self.collapsed_diffs.clear();
             self.changes_path = None;
             return;
         };
@@ -679,7 +681,11 @@ impl WtmApp {
             }
         }
 
+        if self.changes_path.as_ref() != Some(&path) {
+            self.collapsed_diffs.clear();
+        }
         self.changes = ChangesState::Loading;
+        self.changes_rows.clear();
         self.changes_path = Some(path.clone());
         self.spawn_changes_load(path, generation, cx);
     }
@@ -775,7 +781,7 @@ impl WtmApp {
             return;
         }
         self.selected_file_diff = match result {
-            Ok(Some(diff)) => SelectedFileDiff::Changed(diff),
+            Ok(Some(diff)) => SelectedFileDiff::Changed(diff_view::flatten_diff(&diff)),
             Ok(None) => SelectedFileDiff::NoChanges,
             Err(e) => SelectedFileDiff::Error(e),
         };
@@ -812,10 +818,30 @@ impl WtmApp {
         if self.changes_path.as_ref() != Some(&worktree) {
             return;
         }
-        self.changes = match result {
-            Ok(diffs) => ChangesState::Loaded(diffs),
-            Err(e) => ChangesState::Error(e),
-        };
+        match result {
+            Ok(diffs) => {
+                self.collapsed_diffs
+                    .retain(|path| diffs.iter().any(|d| &d.path == path));
+                self.changes_rows = diff_view::flatten_diffs(&diffs, &self.collapsed_diffs);
+                self.changes = ChangesState::Loaded(diffs);
+            }
+            Err(e) => {
+                self.changes_rows.clear();
+                self.changes = ChangesState::Error(e);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Collapse or expand a file's hunks in the Changes tab and rebuild the
+    /// flattened virtualized row list.
+    pub(super) fn toggle_diff_collapsed(&mut self, path: String, cx: &mut Context<Self>) {
+        if !self.collapsed_diffs.remove(&path) {
+            self.collapsed_diffs.insert(path);
+        }
+        if let ChangesState::Loaded(diffs) = &self.changes {
+            self.changes_rows = diff_view::flatten_diffs(diffs, &self.collapsed_diffs);
+        }
         cx.notify();
     }
 

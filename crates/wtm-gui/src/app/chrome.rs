@@ -1193,7 +1193,7 @@ impl WtmApp {
                 detail_panel::render_details(info, self.details.as_ref(), &theme).into_any_element()
             }
             DetailTab::Files => self.render_files_tab(&worktree_path, &theme, cx),
-            DetailTab::Changes => self.render_changes_tab(&theme),
+            DetailTab::Changes => self.render_changes_tab(&theme, cx),
         };
         // `motion::fade_quick` keyed by the tab itself (not a fixed id) is
         // what makes this replay on every switch rather than only once — a
@@ -1215,7 +1215,13 @@ impl WtmApp {
         let content_id = SharedString::from(format!("detail-tab-content-{tab_key}"));
         let content = motion::fade_quick(
             content_id,
-            div().flex_1().min_h_0().min_w_0().child(content),
+            div()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(content),
             cx,
         )
         .into_any_element();
@@ -1395,24 +1401,26 @@ impl WtmApp {
         }
     }
 
-    /// The Files tab: a fixed-width, independently scrolling tree column,
-    /// then the selected file's diff filling the rest of the panel.
+    /// The Files tab: a fixed-width, independently scrolling virtualized tree
+    /// column, then the selected file's virtualized diff filling the rest of
+    /// the panel.
     fn render_files_tab(
         &self,
         worktree_path: &Path,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let tree = self.file_trees.get(worktree_path);
-        let tree_panel = self.render_file_tree(tree, theme, cx);
-        let diff_panel = self.render_selected_file_diff(theme);
+        let tree_panel = self.render_file_tree(worktree_path, theme, cx);
+        let diff_panel = self.render_selected_file_diff(theme, cx);
+        let tree_handle = self.files_tree_scroll.0.borrow().base_handle.clone();
+        let diff_handle = self.files_diff_scroll.0.borrow().base_handle.clone();
 
         div()
             .flex_1()
             .min_h_0()
             .flex()
             .child(
-                // `.relative()` wrapper, sibling of the scrolling div — see
+                // `.relative()` wrapper, sibling of the scrolling list — see
                 // `render_changes_tab`'s identical reasoning.
                 div()
                     .relative()
@@ -1424,22 +1432,8 @@ impl WtmApp {
                     .flex_col()
                     .border_r_1()
                     .border_color(theme.border)
-                    .child(
-                        div()
-                            .id("file-tree-scroll")
-                            .flex_1()
-                            .min_h_0()
-                            .flex()
-                            .flex_col()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.files_tree_scroll)
-                            .py(px(6.0))
-                            .child(tree_panel),
-                    )
-                    .child(ui::scrollbar(
-                        "file-tree-scrollbar",
-                        &self.files_tree_scroll,
-                    )),
+                    .child(tree_panel)
+                    .child(ui::scrollbar("file-tree-scrollbar", &tree_handle)),
             )
             .child(
                 div()
@@ -1450,39 +1444,22 @@ impl WtmApp {
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .child(
-                        div()
-                            .id("file-diff-scroll")
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .flex()
-                            .flex_col()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.files_diff_scroll)
-                            .p(px(14.0))
-                            .child(diff_panel),
-                    )
-                    .child(ui::scrollbar(
-                        "file-diff-scrollbar",
-                        &self.files_diff_scroll,
-                    )),
+                    .child(diff_panel)
+                    .child(ui::scrollbar("file-diff-scrollbar", &diff_handle)),
             )
             .into_any_element()
     }
 
     /// The tree column's content: a loading/error/empty state for the root
-    /// listing, or every currently visible row (`file_browser::visible_rows`)
-    /// with click handling wired here — expanding/collapsing a directory
-    /// row, selecting a file row — since that needs `Context<WtmApp>`,
-    /// which `file_browser` itself never touches (see its module doc).
+    /// listing, or a virtualized `uniform_list` over the cached flattened tree
+    /// (`FileBrowserState::flat_rows`) with click handling wired here.
     fn render_file_tree(
         &self,
-        tree: Option<&FileBrowserState>,
+        worktree_path: &Path,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(tree) = tree else {
+        let Some(tree) = self.file_trees.get(worktree_path) else {
             return ui::empty_hint("Loading files…", theme).into_any_element();
         };
         match tree.dir_state(Path::new("")) {
@@ -1496,31 +1473,46 @@ impl WtmApp {
                 ui::empty_hint("This worktree has no files.", theme).into_any_element()
             }
             Some(file_browser::DirState::Loaded(_)) => {
-                let selected = tree.selected_file();
-                let rows = file_browser::visible_rows(tree);
-                div()
-                    .flex()
-                    .flex_col()
-                    .min_w_0()
-                    .children(rows.into_iter().map(|row| {
-                        let rel_path = row.rel_path.to_path_buf();
-                        let is_dir = row.is_dir;
-                        file_browser::render_row(&row, selected, theme, cx).on_click(cx.listener(
-                            move |this, _, _window, cx| {
-                                if is_dir {
-                                    this.toggle_file_dir(rel_path.clone(), cx);
-                                } else {
-                                    this.select_tree_file(rel_path.clone(), cx);
-                                }
-                            },
-                        ))
-                    }))
-                    .into_any_element()
+                let row_count = tree.flat_rows().len();
+                let wt_path = worktree_path.to_path_buf();
+                uniform_list(
+                    "file-tree-scroll",
+                    row_count,
+                    cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                        let Some(tree) = this.file_trees.get(&wt_path) else {
+                            return Vec::new();
+                        };
+                        let theme = this.chrome_theme(cx);
+                        let selected = tree.selected_file();
+                        let rows = tree.flat_rows();
+                        range
+                            .filter_map(|ix| {
+                                let row = rows.get(ix)?;
+                                let rel_path = row.rel_path.clone();
+                                let is_dir = row.is_dir;
+                                Some(
+                                    file_browser::render_flat_row(row, selected, &theme, cx)
+                                        .on_click(cx.listener(move |this, _, _window, cx| {
+                                            if is_dir {
+                                                this.toggle_file_dir(rel_path.clone(), cx);
+                                            } else {
+                                                this.select_tree_file(rel_path.clone(), cx);
+                                            }
+                                        })),
+                                )
+                            })
+                            .collect()
+                    }),
+                )
+                .track_scroll(self.files_tree_scroll.clone())
+                .flex_1()
+                .py(px(6.0))
+                .into_any_element()
             }
         }
     }
 
-    fn render_selected_file_diff(&self, theme: &Theme) -> AnyElement {
+    fn render_selected_file_diff(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         match &self.selected_file_diff {
             SelectedFileDiff::Unselected => {
                 ui::empty_hint("Select a file to see its changes.", theme).into_any_element()
@@ -1532,28 +1524,88 @@ impl WtmApp {
             SelectedFileDiff::Error(e) => {
                 ui::empty_hint_error(format!("Could not load diff: {e}"), theme).into_any_element()
             }
-            SelectedFileDiff::Changed(diff) => diff_view::render_diff(diff, theme),
+            SelectedFileDiff::Changed(rows) => {
+                let row_count = rows.len();
+                uniform_list(
+                    "file-diff-scroll",
+                    row_count,
+                    cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                        let SelectedFileDiff::Changed(rows) = &this.selected_file_diff else {
+                            return Vec::new();
+                        };
+                        let theme = this.chrome_theme(cx);
+                        range
+                            .filter_map(|ix| {
+                                let row = rows.get(ix)?;
+                                Some(diff_view::render_display_row(ix, row, &theme))
+                            })
+                            .collect()
+                    }),
+                )
+                .track_scroll(self.files_diff_scroll.clone())
+                .flex_1()
+                .p(px(14.0))
+                .into_any_element()
+            }
         }
     }
 
     /// The Changes tab: every uncommitted file's diff for the selected
-    /// worktree, in one scrolling column.
-    fn render_changes_tab(&self, theme: &Theme) -> AnyElement {
-        let content: AnyElement = match &self.changes {
+    /// worktree, virtualized over `self.changes_rows`.
+    fn render_changes_tab(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let changes_handle = self.changes_scroll.0.borrow().base_handle.clone();
+        let body: AnyElement = match &self.changes {
             ChangesState::Loading => ui::empty_hint("Computing changes…", theme).into_any_element(),
             ChangesState::Error(e) => {
                 ui::empty_hint_error(format!("Could not compute changes: {e}"), theme)
                     .into_any_element()
             }
-            ChangesState::Loaded(diffs) => diff_view::render_changes(diffs, theme),
+            ChangesState::Loaded(diffs) if diffs.is_empty() => {
+                diff_view::empty_note("No uncommitted changes", theme)
+            }
+            ChangesState::Loaded(_) => {
+                let row_count = self.changes_rows.len();
+                uniform_list(
+                    "changes-scroll",
+                    row_count,
+                    cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                        let theme = this.chrome_theme(cx);
+                        range
+                            .filter_map(|ix| {
+                                let row = this.changes_rows.get(ix)?;
+                                match row {
+                                    diff_view::DiffDisplayRow::FileHeader {
+                                        path,
+                                        status,
+                                        collapsed,
+                                        collapsible: true,
+                                    } => {
+                                        let toggle_path = path.to_string();
+                                        Some(
+                                            diff_view::render_file_header(
+                                                ix, path, *status, *collapsed, true, &theme,
+                                            )
+                                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                                this.toggle_diff_collapsed(toggle_path.clone(), cx);
+                                            }))
+                                            .into_any_element(),
+                                        )
+                                    }
+                                    _ => Some(diff_view::render_display_row(ix, row, &theme)),
+                                }
+                            })
+                            .collect()
+                    }),
+                )
+                .track_scroll(self.changes_scroll.clone())
+                .flex_1()
+                .p(px(14.0))
+                .into_any_element()
+            }
         };
-        // Task 2 ("the changes panel has no scrollbar, check that"): this
-        // region already scrolled (`.overflow_y_scroll()` below), gpui
-        // 0.2.2 just never painted anything to show it. `.relative()`
-        // wrapper + sibling overlay, same reasoning as `render_list`'s.
         let edges = ui::scroll_edges(
-            f32::from(self.changes_scroll.offset().y),
-            f32::from(self.changes_scroll.max_offset().height),
+            f32::from(changes_handle.offset().y),
+            f32::from(changes_handle.max_offset().height),
         );
         div()
             .relative()
@@ -1562,26 +1614,14 @@ impl WtmApp {
             .min_h_0()
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .id("changes-scroll")
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.changes_scroll)
-                    .p(px(14.0))
-                    .child(content),
-            )
+            .child(body)
             .when(edges.leading, |this| {
                 this.child(ui::scroll_fade_top(theme.surface, theme::SPACE_24))
             })
             .when(edges.trailing, |this| {
                 this.child(ui::scroll_fade_bottom(theme.surface, theme::SPACE_24))
             })
-            .child(ui::scrollbar("changes-scrollbar", &self.changes_scroll))
+            .child(ui::scrollbar("changes-scrollbar", &changes_handle))
             .into_any_element()
     }
 }

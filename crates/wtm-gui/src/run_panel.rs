@@ -17,7 +17,8 @@
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, AnyElement, Context, Entity, ScrollHandle, SharedString, Subscription, Window,
+    div, px, uniform_list, AnyElement, Context, Entity, ScrollStrategy, SharedString, Subscription,
+    UniformListScrollHandle, Window,
 };
 
 use wtm::model::WorktreeInfo;
@@ -42,6 +43,9 @@ pub const MAX_RECENT_SUGGESTIONS: usize = 8;
 /// How many recent commands are remembered per repository, persisted in
 /// `gui.json` (`Prefs::recent_commands`).
 pub const MAX_RECENT_STORED: usize = 20;
+
+/// Fixed row height of each virtualized log line in the Run Command output well.
+pub const LOG_ROW_HEIGHT: f32 = 16.0;
 
 const WIDTH: f32 = 480.0;
 
@@ -80,7 +84,7 @@ pub struct RunProgressState {
     /// How many output lines arrived beyond [`MAX_OUTPUT_LINES`] and were
     /// therefore not retained.
     pub dropped: usize,
-    pub scroll: ScrollHandle,
+    pub scroll: UniformListScrollHandle,
     pub outcome: Option<RunOutcome>,
 }
 
@@ -102,9 +106,15 @@ impl RunProgressState {
             command,
             log: Vec::new(),
             dropped: 0,
-            scroll: ScrollHandle::new(),
+            scroll: UniformListScrollHandle::new(),
             outcome: None,
         }
+    }
+
+    /// Total number of rows in the virtualized output `uniform_list`: every
+    /// retained log line plus the optional trailing "dropped lines" notice.
+    pub fn total_display_rows(&self) -> usize {
+        self.log.len() + usize::from(self.dropped > 0)
     }
 
     /// Append one output line, capped at [`MAX_OUTPUT_LINES`] retained
@@ -116,7 +126,11 @@ impl RunProgressState {
         } else {
             self.dropped += 1;
         }
-        self.scroll.scroll_to_item(self.log.len().saturating_sub(1));
+        let total = self.total_display_rows();
+        if total > 0 {
+            self.scroll
+                .scroll_to_item(total - 1, ScrollStrategy::Bottom);
+        }
     }
 }
 
@@ -345,43 +359,51 @@ fn render_progress(
                 .font(ui::mono_font())
                 .child(format!("$ {}", progress.command)),
         )
-        .child(
-            // Mono on `surface_inset`, newest line pinned in view
-            // (`track_scroll` + each push scrolling to the last item — see
-            // `RunProgressState::push_line`).
+        .child({
+            // Virtualized mono log well on `surface_inset`: renders only the
+            // ~15 visible 16px lines even when streaming up to 4,000 lines,
+            // with newest line pinned via `RunProgressState::push_line`.
+            let row_count = progress.total_display_rows();
+            let log_handle = progress.scroll.0.borrow().base_handle.clone();
             div()
-                .id("run-command-log")
-                .flex()
-                .flex_col()
+                .relative()
                 .h(px(240.0))
-                .overflow_y_scroll()
-                .track_scroll(&progress.scroll)
-                .px(px(SPACE_8))
-                .py(px(SPACE_8))
                 .rounded(px(RADIUS_CONTROL))
                 .bg(theme.surface_inset)
-                .font(ui::mono_font())
-                .children(
-                    progress
-                        .log
-                        .iter()
-                        .map(|line| render_output_line(line, theme)),
-                )
-                .when(progress.dropped > 0, |this| {
-                    this.child(
-                        div()
-                            .pt(px(SPACE_4))
-                            .text_size(px(TEXT_XS))
-                            .text_color(theme.text_ghost)
-                            .child(format!(
-                                "…{} more line{} not shown (output capped at {} lines)",
-                                progress.dropped,
-                                if progress.dropped == 1 { "" } else { "s" },
-                                MAX_OUTPUT_LINES,
-                            )),
+                .flex()
+                .flex_col()
+                .child(
+                    uniform_list(
+                        "run-command-log",
+                        row_count,
+                        cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                            let Some(progress) = this.run_command_progress() else {
+                                return Vec::new();
+                            };
+                            let theme = Theme::of(cx);
+                            range
+                                .filter_map(|ix| {
+                                    if let Some(line) = progress.log.get(ix) {
+                                        Some(render_output_line(line, &theme).into_any_element())
+                                    } else if ix == progress.log.len() && progress.dropped > 0 {
+                                        Some(
+                                            render_dropped_notice(progress.dropped, &theme)
+                                                .into_any_element(),
+                                        )
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect()
+                        }),
                     )
-                }),
-        )
+                    .track_scroll(progress.scroll.clone())
+                    .flex_1()
+                    .px(px(SPACE_8))
+                    .py(px(SPACE_8)),
+                )
+                .child(ui::scrollbar("run-command-log-scrollbar", &log_handle))
+        })
         .when_some(progress.outcome.as_ref(), |this, outcome| {
             this.child(render_outcome_banner(outcome, theme))
         })
@@ -390,10 +412,31 @@ fn render_progress(
 
 fn render_output_line(text: &str, theme: &Theme) -> impl IntoElement {
     div()
+        .h(px(LOG_ROW_HEIGHT))
+        .w_full()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .font(ui::mono_font())
         .text_size(px(TEXT_XS))
-        .line_height(px(16.0))
+        .line_height(px(LOG_ROW_HEIGHT))
         .text_color(theme.text_muted)
         .child(ui::non_empty_or_space(text).to_string())
+}
+
+fn render_dropped_notice(dropped: usize, theme: &Theme) -> impl IntoElement {
+    div()
+        .h(px(LOG_ROW_HEIGHT))
+        .w_full()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .font(ui::mono_font())
+        .text_size(px(TEXT_XS))
+        .line_height(px(LOG_ROW_HEIGHT))
+        .text_color(theme.text_ghost)
+        .child(format!(
+            "…{dropped} more line{} not shown (output capped at {MAX_OUTPUT_LINES} lines)",
+            if dropped == 1 { "" } else { "s" },
+        ))
 }
 
 /// The finished/failed banner: `theme.success` for a clean exit,
@@ -502,6 +545,27 @@ mod tests {
         assert_eq!(
             state.dropped, 7,
             "every line past the cap is counted, not silently lost"
+        );
+        assert_eq!(
+            state.total_display_rows(),
+            MAX_OUTPUT_LINES + 1,
+            "dropped notice adds one virtualized trailing row"
+        );
+    }
+
+    #[test]
+    fn push_4000_lines_stress_keeps_display_count_and_tail_scroll() {
+        let start = std::time::Instant::now();
+        let mut state = RunProgressState::new("cargo test".to_string());
+        for i in 0..MAX_OUTPUT_LINES {
+            state.push_line(format!("test module::case_{i} ... ok"));
+        }
+        let elapsed = start.elapsed();
+        assert_eq!(state.total_display_rows(), MAX_OUTPUT_LINES);
+        assert_eq!(state.dropped, 0);
+        assert!(
+            elapsed < std::time::Duration::from_millis(250),
+            "pushing 4,000 log lines took {elapsed:?}"
         );
     }
 

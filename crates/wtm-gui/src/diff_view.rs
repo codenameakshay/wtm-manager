@@ -5,30 +5,39 @@
 //! Everything here is pure rendering over already-loaded data — no git, no
 //! background spawn, no `Context<WtmApp>` — in the same spirit as
 //! [`crate::detail_panel`] and [`crate::file_browser`]'s tree rendering.
-//! Nothing in a diff is clickable today, so unlike `file_browser::render_row`
-//! there is no click handler for a caller to attach; `render_diff`/
-//! `render_changes` are ready to drop straight into an element tree.
+//! Pre-flattened [`DiffDisplayRow`] items are rendered at fixed
+//! [`DIFF_ROW_HEIGHT`] by [`render_display_row`] (and [`render_file_header`]
+//! when a caller attaches click-to-collapse) inside a caller-owned
+//! `gpui::uniform_list`.
 //!
 //! ## Long lines
 //!
-//! A diff line is rendered `whitespace_nowrap()` with no `min_w_0()`/
-//! `truncate()` — unlike nearly every other row in this app — so its
-//! intrinsic content width can exceed its row's flex-computed width. Rows
-//! sit inside a `.overflow_x_scroll()` container, so a long line scrolls
-//! into view horizontally instead of wrapping (which would make the gutter's
-//! line numbers stop lining up with their own line) or getting silently
-//! clipped (which would hide real content). Vertical scrolling is left to
-//! the caller (`crate::app::chrome`), which wraps the whole tab in one
-//! `.overflow_y_scroll()` — the Changes tab needs that to span every file's
-//! diff, not just one.
+//! Each diff code line renders at fixed [`DIFF_ROW_HEIGHT`] with its text
+//! column set to `.flex_1().min_w_0().overflow_x_scroll().whitespace_nowrap()`
+//! and `restrict_scroll_to_axis = Some(true)` (see
+//! [`restrict_scroll_to_horizontal_axis`]). That keeps every row a uniform
+//! height for `uniform_list` virtualization while letting long lines scroll
+//! horizontally in place instead of wrapping (which would break fixed-height
+//! virtualization and misalign the line-number gutter) or silently clipping,
+//! and ensures vertical wheel input always bubbles to the enclosing
+//! `uniform_list`.
+
+use std::collections::HashSet;
 
 use gpui::prelude::*;
-use gpui::{div, px, AnyElement, Hsla, SharedString};
+use gpui::{div, px, svg, AnyElement, Div, Hsla, SharedString, Stateful};
 
-use crate::data::{DiffHunk, DiffLine, DiffLineKind, FileDiff};
+use crate::assets::icons;
+use crate::data::{DiffLineKind, FileDiff, FileStatus};
 use crate::file_browser::{status_color, status_label};
-use crate::theme::{Theme, RADIUS_CONTROL, SPACE_16, SPACE_24, SPACE_4, SPACE_8};
+use crate::theme::{Theme, RADIUS_CONTROL, SPACE_16, SPACE_24, SPACE_4, SPACE_6, SPACE_8};
 use crate::ui;
+
+/// Fixed height of every row in a virtualized diff [`gpui::uniform_list`].
+/// Every display row kind (file header, hunk header, code line, notice banner,
+/// inter-file spacer) renders at this exact height so virtual scroll geometry
+/// stays exact across thousands of lines.
+pub const DIFF_ROW_HEIGHT: f32 = 24.0;
 
 /// Horizontal padding inside a gutter column, both sides combined.
 const GUTTER_PADDING: f32 = 10.0;
@@ -129,29 +138,120 @@ fn marker_color(kind: DiffLineKind, theme: &Theme) -> Hsla {
     }
 }
 
-/// One file's diff: a header (path, status pill, binary/truncated notices)
-/// followed by its hunks, or an honest explanation in place of hunks when
-/// there is nothing to show (binary content, or a change with no textual
-/// hunks at all — e.g. a bare mode change).
-pub fn render_diff(diff: &FileDiff, theme: &Theme) -> AnyElement {
-    let body: AnyElement = if diff.binary {
-        empty_note("Binary file, no preview", theme)
-    } else if diff.hunks.is_empty() {
-        empty_note("No line changes to show for this file", theme)
-    } else {
-        render_hunks(diff, theme)
-    };
+/// One pre-flattened, fixed-height row rendered by a virtualized diff
+/// `uniform_list`. Building this vector once when diffs arrive (or when a file
+/// is collapsed/expanded) moves per-file `gutter_digits` scans and hunk
+/// traversal out of `render()`, so scrolling a 10,000+ line diff mounts only
+/// the ~30 visible rows per frame.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DiffDisplayRow {
+    /// Blank 24px separator between consecutive files in the Changes tab.
+    FileSpacer,
+    FileHeader {
+        path: SharedString,
+        status: FileStatus,
+        collapsed: bool,
+        collapsible: bool,
+    },
+    TruncatedBanner,
+    EmptyNote(&'static str),
+    HunkHeader {
+        header: SharedString,
+        /// First row inside this file's bordered diff body.
+        is_first: bool,
+        /// Last row inside this file's bordered diff body.
+        is_last: bool,
+    },
+    Line {
+        kind: DiffLineKind,
+        old_lineno: Option<u32>,
+        new_lineno: Option<u32>,
+        /// Precomputed pixel width of each line-number gutter column for this
+        /// file so scrolling never rescans hunks to measure gutter digits.
+        gutter_px: f32,
+        text: SharedString,
+        /// Last row inside this file's bordered diff body.
+        is_last: bool,
+    },
+}
 
-    div()
-        .flex()
-        .flex_col()
-        .min_w_0()
-        .gap(px(SPACE_8))
-        .w_full()
-        .child(render_header(diff, theme))
-        .when(diff.truncated, |d| d.child(truncated_banner(theme)))
-        .child(body)
-        .into_any_element()
+/// Flatten a single [`FileDiff`] (used by the Files tab's selected-file diff
+/// pane) into fixed-height [`DiffDisplayRow`]s.
+pub fn flatten_diff(diff: &FileDiff) -> Vec<DiffDisplayRow> {
+    let mut out = Vec::new();
+    push_flattened_file(diff, false, false, &mut out);
+    out
+}
+
+/// Flatten every [`FileDiff`] in the Changes tab into one contiguous
+/// [`Vec<DiffDisplayRow>`], omitting body rows for any file path present in
+/// `collapsed` and inserting a [`DiffDisplayRow::FileSpacer`] between files.
+pub fn flatten_diffs(diffs: &[FileDiff], collapsed: &HashSet<String>) -> Vec<DiffDisplayRow> {
+    let mut out = Vec::new();
+    for (file_ix, diff) in diffs.iter().enumerate() {
+        if file_ix > 0 {
+            out.push(DiffDisplayRow::FileSpacer);
+        }
+        let is_collapsed = collapsed.contains(&diff.path);
+        push_flattened_file(diff, true, is_collapsed, &mut out);
+    }
+    out
+}
+
+fn push_flattened_file(
+    diff: &FileDiff,
+    collapsible: bool,
+    collapsed: bool,
+    out: &mut Vec<DiffDisplayRow>,
+) {
+    out.push(DiffDisplayRow::FileHeader {
+        path: SharedString::from(diff.path.clone()),
+        status: diff.status,
+        collapsed,
+        collapsible,
+    });
+    if collapsed {
+        return;
+    }
+    if diff.truncated {
+        out.push(DiffDisplayRow::TruncatedBanner);
+    }
+    if diff.binary {
+        out.push(DiffDisplayRow::EmptyNote("Binary file, no preview"));
+        return;
+    }
+    if diff.hunks.is_empty() {
+        out.push(DiffDisplayRow::EmptyNote(
+            "No line changes to show for this file",
+        ));
+        return;
+    }
+
+    let gutter_px = gutter_width(gutter_digits(diff));
+    let total_body_rows: usize = diff.hunks.iter().map(|h| 1 + h.lines.len()).sum();
+    let mut body_ix = 0usize;
+    for hunk in &diff.hunks {
+        let is_first = body_ix == 0;
+        let is_last = body_ix + 1 == total_body_rows;
+        out.push(DiffDisplayRow::HunkHeader {
+            header: SharedString::from(hunk.header.clone()),
+            is_first,
+            is_last,
+        });
+        body_ix += 1;
+        for line in &hunk.lines {
+            let is_last = body_ix + 1 == total_body_rows;
+            out.push(DiffDisplayRow::Line {
+                kind: line.kind,
+                old_lineno: line.old_lineno,
+                new_lineno: line.new_lineno,
+                gutter_px,
+                text: SharedString::from(ui::non_empty_or_space(&line.text).to_string()),
+                is_last,
+            });
+            body_ix += 1;
+        }
+    }
 }
 
 /// The Changes tab's data, loaded in the background by `crate::app::loading`
@@ -163,61 +263,123 @@ pub enum ChangesState {
     Error(String),
 }
 
-/// The Changes tab: every changed file's diff stacked in one column, or "No
-/// uncommitted changes" in place of a blank panel when the worktree is
-/// clean — an empty list is a fact worth stating, not a rendering no-op.
-pub fn render_changes(diffs: &[FileDiff], theme: &Theme) -> AnyElement {
-    if diffs.is_empty() {
-        return empty_note("No uncommitted changes", theme);
+/// Render a single pre-flattened [`DiffDisplayRow`] at fixed
+/// [`DIFF_ROW_HEIGHT`] for a virtualized `uniform_list`.
+///
+/// For collapsible [`DiffDisplayRow::FileHeader`] rows, callers that want
+/// click-to-collapse should inspect the row or call [`render_file_header`]
+/// directly to attach their `.on_click(..)` handler (since `diff_view` owns
+/// no `Context<WtmApp>`).
+pub fn render_display_row(row_ix: usize, row: &DiffDisplayRow, theme: &Theme) -> AnyElement {
+    match row {
+        DiffDisplayRow::FileSpacer => div().h(px(DIFF_ROW_HEIGHT)).w_full().into_any_element(),
+        DiffDisplayRow::FileHeader {
+            path,
+            status,
+            collapsed,
+            collapsible,
+        } => render_file_header(row_ix, path, *status, *collapsed, *collapsible, theme)
+            .into_any_element(),
+        DiffDisplayRow::TruncatedBanner => truncated_banner(theme).into_any_element(),
+        DiffDisplayRow::EmptyNote(text) => inline_empty_note(text, theme).into_any_element(),
+        DiffDisplayRow::HunkHeader {
+            header,
+            is_first,
+            is_last,
+        } => render_hunk_header(header.clone(), *is_first, *is_last, theme).into_any_element(),
+        DiffDisplayRow::Line {
+            kind,
+            old_lineno,
+            new_lineno,
+            gutter_px,
+            text,
+            is_last,
+        } => render_flat_line(
+            row_ix,
+            *kind,
+            *old_lineno,
+            *new_lineno,
+            *gutter_px,
+            text.clone(),
+            *is_last,
+            theme,
+        )
+        .into_any_element(),
     }
-    // Between-file gap (`SPACE_24`) vs. a header/hunks within-file gap of
-    // `SPACE_8` — a `better-layout` §1 group-vs-within ratio, same as
-    // `detail_panel::render_details`.
-    div()
-        .flex()
-        .flex_col()
-        .min_w_0()
-        .gap(px(SPACE_24))
-        .w_full()
-        .children(diffs.iter().map(|diff| render_diff(diff, theme)))
-        .into_any_element()
 }
 
-fn render_header(diff: &FileDiff, theme: &Theme) -> impl IntoElement {
+/// Render a file header row as a `Stateful<Div>` so callers (like the Changes
+/// tab's `uniform_list`) can attach an `.on_click(..)` collapse toggle.
+pub fn render_file_header(
+    row_ix: usize,
+    path: &SharedString,
+    status: FileStatus,
+    collapsed: bool,
+    collapsible: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let chevron = collapsible.then(|| {
+        let icon = svg()
+            .path(icons::CHEVRON_RIGHT)
+            .size(px(10.0))
+            .flex_none()
+            .text_color(theme.text_ghost);
+        if collapsed {
+            icon
+        } else {
+            icon.with_transformation(gpui::Transformation::rotate(gpui::radians(
+                std::f32::consts::FRAC_PI_2,
+            )))
+        }
+    });
+
     div()
+        .id(("diff-file-header", row_ix))
+        .h(px(DIFF_ROW_HEIGHT))
+        .w_full()
         .flex()
         .min_w_0()
         .items_center()
         .justify_between()
         .gap(px(SPACE_8))
+        .when(collapsible, |d| {
+            d.cursor_default()
+                .rounded(px(RADIUS_CONTROL))
+                .hover(|s| s.bg(theme.element_hover))
+        })
         .child(
-            // `.id(..)` (keyed on the file's own path, unique per diff) so
-            // `.tooltip(..)` — `StatefulInteractiveElement`-only in gpui
-            // 0.2.2 — is available on this div.
             div()
-                .id(SharedString::from(format!(
-                    "diff-header-path:{}",
-                    diff.path
-                )))
                 .flex_1()
                 .min_w_0()
-                .truncate()
-                .text_size(px(ui::TEXT_SM))
-                .text_color(theme.text)
-                .child(diff.path.clone())
-                .tooltip(ui::tooltip(diff.path.clone())),
+                .flex()
+                .items_center()
+                .gap(px(SPACE_6))
+                .when_some(chevron, |d, c| d.child(c))
+                .child(
+                    // `.id(..)` (keyed on the file's own path, unique per diff) so
+                    // `.tooltip(..)` — `StatefulInteractiveElement`-only in gpui
+                    // 0.2.2 — is available on this div.
+                    div()
+                        .id(SharedString::from(format!("diff-header-path:{path}")))
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(ui::TEXT_SM))
+                        .text_color(theme.text)
+                        .child(path.clone())
+                        .tooltip(ui::tooltip(path.clone())),
+                ),
         )
-        .child(ui::pill(
-            status_label(diff.status),
-            status_color(diff.status, theme),
-        ))
+        .child(ui::pill(status_label(status), status_color(status, theme)))
 }
 
 fn truncated_banner(theme: &Theme) -> impl IntoElement {
     div()
+        .h(px(DIFF_ROW_HEIGHT))
         .w_full()
+        .flex()
+        .items_center()
         .px(px(SPACE_8))
-        .py(px(SPACE_4))
         .rounded(px(RADIUS_CONTROL))
         // No general-purpose "warning wash" token exists in `theme.rs` yet
         // (only the diff-specific `diff_add_wash`/`diff_del_wash`) — this
@@ -231,7 +393,8 @@ fn truncated_banner(theme: &Theme) -> impl IntoElement {
         .child("Diff truncated at 2,000 lines for this file — later changes in it aren't shown.")
 }
 
-fn empty_note(text: &'static str, theme: &Theme) -> AnyElement {
+/// Centered empty-state note used when the Changes tab itself has no diffs.
+pub fn empty_note(text: &'static str, theme: &Theme) -> AnyElement {
     div()
         .w_full()
         .py(px(SPACE_24))
@@ -244,56 +407,44 @@ fn empty_note(text: &'static str, theme: &Theme) -> AnyElement {
         .into_any_element()
 }
 
-fn render_hunks(diff: &FileDiff, theme: &Theme) -> AnyElement {
-    let gutter_px = gutter_width(gutter_digits(diff));
-    // Scoped to this file's own path: the Changes tab stacks one of these
-    // per changed file, and each needs a distinct element id to scroll
-    // independently of the others.
-    let id = SharedString::from(format!("diff-body:{}", diff.path));
-    restrict_scroll_to_horizontal_axis(
-        div()
-            .id(id)
-            // The diff body is a self-contained bordered block at
-            // `RADIUS_CONTROL`.
-            .rounded(px(RADIUS_CONTROL))
-            .flex()
-            .flex_col()
-            .w_full()
-            .border_1()
-            .border_color(theme.border)
-            .overflow_x_scroll()
-            .font(ui::mono_font()),
-    )
-    .children(
-        diff.hunks
-            .iter()
-            .map(|hunk| render_hunk(hunk, gutter_px, theme)),
-    )
-    .into_any_element()
+/// Fixed-height variant of [`empty_note`] used inside a virtualized diff list
+/// (e.g. "Binary file, no preview").
+fn inline_empty_note(text: &'static str, theme: &Theme) -> impl IntoElement {
+    div()
+        .h(px(DIFF_ROW_HEIGHT))
+        .w_full()
+        .flex()
+        .items_center()
+        .px(px(SPACE_8))
+        .text_size(px(ui::TEXT_SM))
+        .text_color(theme.text_faint)
+        .child(text)
 }
 
-fn render_hunk(hunk: &DiffHunk, gutter_px: f32, theme: &Theme) -> impl IntoElement {
+fn render_hunk_header(
+    header: SharedString,
+    is_first: bool,
+    is_last: bool,
+    theme: &Theme,
+) -> impl IntoElement {
     div()
+        .h(px(DIFF_ROW_HEIGHT))
+        .w_full()
         .flex()
-        .flex_col()
-        .child(
-            // Hunk headers get `diff_hunk_bg`, a dedicated token, not a
-            // generic hover wash.
-            div()
-                .w_full()
-                .px(px(SPACE_8))
-                .py(px(SPACE_4))
-                .bg(theme.diff_hunk_bg)
-                .whitespace_nowrap()
-                .text_size(px(ui::TEXT_XS))
-                .text_color(theme.text_faint)
-                .child(hunk.header.clone()),
-        )
-        .children(
-            hunk.lines
-                .iter()
-                .map(|line| render_line(line, gutter_px, theme)),
-        )
+        .items_center()
+        .px(px(SPACE_8))
+        .bg(theme.diff_hunk_bg)
+        .border_l_1()
+        .border_r_1()
+        .when(is_first, |d| d.border_t_1().rounded_t(px(RADIUS_CONTROL)))
+        .when(is_last, |d| d.border_b_1().rounded_b(px(RADIUS_CONTROL)))
+        .border_color(theme.border)
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .font(ui::mono_font())
+        .text_size(px(ui::TEXT_XS))
+        .text_color(theme.text_faint)
+        .child(header)
 }
 
 /// Fixed width of the `+`/`-`/` ` marker column — sized for one monospace
@@ -301,39 +452,56 @@ fn render_hunk(hunk: &DiffHunk, gutter_px: f32, theme: &Theme) -> impl IntoEleme
 /// fit the `SPACE_*` scale.
 const MARKER_COLUMN_WIDTH: f32 = 14.0;
 
-fn render_line(line: &DiffLine, gutter_px: f32, theme: &Theme) -> impl IntoElement {
+#[allow(clippy::too_many_arguments)]
+fn render_flat_line(
+    row_ix: usize,
+    kind: DiffLineKind,
+    old_lineno: Option<u32>,
+    new_lineno: Option<u32>,
+    gutter_px: f32,
+    text: SharedString,
+    is_last: bool,
+    theme: &Theme,
+) -> impl IntoElement {
     div()
+        .h(px(DIFF_ROW_HEIGHT))
         .flex()
-        .items_start()
+        .items_center()
         .w_full()
+        .border_l_1()
+        .border_r_1()
+        .when(is_last, |d| d.border_b_1().rounded_b(px(RADIUS_CONTROL)))
+        .border_color(theme.border)
+        .font(ui::mono_font())
         // Wash the line's *background*; the marker color below is the only
         // thing that carries the added/removed tint into the text itself —
         // coloring the whole line's text would make a long diff unreadable.
-        .when_some(line_tint(line.kind, theme), |d, c| d.bg(c))
-        .child(lineno_col(line.old_lineno, gutter_px, theme))
-        .child(lineno_col(line.new_lineno, gutter_px, theme))
+        .when_some(line_tint(kind, theme), |d, c| d.bg(c))
+        .child(lineno_col(old_lineno, gutter_px, theme))
+        .child(lineno_col(new_lineno, gutter_px, theme))
         .child(
             div()
                 .flex_none()
                 .w(px(MARKER_COLUMN_WIDTH))
                 .text_size(px(ui::TEXT_SM))
-                .text_color(marker_color(line.kind, theme))
-                .child(line_marker(line.kind)),
+                .text_color(marker_color(kind, theme))
+                .child(line_marker(kind)),
         )
         .child(
-            // Deliberately no `min_w_0()`/`truncate()` here — see the module
-            // doc's "Long lines" section for why that's what lets this row
-            // overflow into the ancestor's horizontal scroll instead of
-            // wrapping or clipping. Body text always stays `theme.text`
-            // regardless of `line.kind` — see `line_tint`'s doc for why the
-            // background wash (not the text) is what signals a change.
-            div()
-                .flex_1()
-                .whitespace_nowrap()
-                .pr(px(SPACE_16))
-                .text_size(px(ui::TEXT_SM))
-                .text_color(theme.text)
-                .child(ui::non_empty_or_space(&line.text).to_string()),
+            // Restrict horizontal overflow to horizontal wheel gestures so
+            // vertical wheel input always scrolls the enclosing `uniform_list`.
+            restrict_scroll_to_horizontal_axis(
+                div()
+                    .id(("diff-line-text", row_ix))
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_x_scroll()
+                    .whitespace_nowrap()
+                    .pr(px(SPACE_16))
+                    .text_size(px(ui::TEXT_SM))
+                    .text_color(theme.text)
+                    .child(text),
+            ),
         )
 }
 
@@ -354,7 +522,7 @@ fn lineno_col(n: Option<u32>, width: f32, theme: &Theme) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data::FileStatus;
+    use crate::data::{DiffHunk, DiffLine, FileStatus};
 
     fn line(kind: DiffLineKind, old: Option<u32>, new: Option<u32>) -> DiffLine {
         DiffLine {
@@ -501,6 +669,117 @@ mod tests {
             "the same vertical wheel gesture must still reach the ancestor's \
              vertical scroll (gpui's wheel handler never calls \
              stop_propagation, so this was never the part that was broken)"
+        );
+    }
+
+    // ---------------- flatten_diff / flatten_diffs ----------------
+
+    #[test]
+    fn flatten_diffs_maps_headers_hunks_lines_spacers_and_collapse() {
+        let mut second = diff_with_lines(vec![
+            line(DiffLineKind::Context, Some(1), Some(1)),
+            line(DiffLineKind::Added, None, Some(2)),
+        ]);
+        second.path = "b.txt".to_string();
+        second.truncated = true;
+
+        let mut binary = diff_with_lines(vec![]);
+        binary.path = "img.png".to_string();
+        binary.binary = true;
+
+        let diffs = vec![
+            diff_with_lines(vec![line(DiffLineKind::Removed, Some(10), None)]),
+            second,
+            binary,
+        ];
+
+        let expanded = flatten_diffs(&diffs, &HashSet::new());
+        // File 0: Header + HunkHeader + 1 Line = 3
+        // Spacer = 1
+        // File 1: Header + TruncatedBanner + HunkHeader + 2 Lines = 5
+        // Spacer = 1
+        // File 2: Header + EmptyNote(Binary) = 2
+        // Total = 12
+        assert_eq!(expanded.len(), 12);
+        assert!(matches!(
+            &expanded[0],
+            DiffDisplayRow::FileHeader { path, collapsed: false, collapsible: true, .. } if path.as_ref() == "f.txt"
+        ));
+        assert!(matches!(
+            &expanded[1],
+            DiffDisplayRow::HunkHeader {
+                is_first: true,
+                is_last: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &expanded[2],
+            DiffDisplayRow::Line {
+                kind: DiffLineKind::Removed,
+                old_lineno: Some(10),
+                is_last: true,
+                ..
+            }
+        ));
+        assert_eq!(expanded[3], DiffDisplayRow::FileSpacer);
+        assert_eq!(expanded[5], DiffDisplayRow::TruncatedBanner);
+        assert_eq!(
+            expanded[11],
+            DiffDisplayRow::EmptyNote("Binary file, no preview")
+        );
+
+        // Collapsing file 1 drops its TruncatedBanner + HunkHeader + 2 Lines (4 rows).
+        let collapsed_set = HashSet::from(["b.txt".to_string()]);
+        let collapsed = flatten_diffs(&diffs, &collapsed_set);
+        assert_eq!(collapsed.len(), 8);
+        assert!(matches!(
+            &collapsed[4],
+            DiffDisplayRow::FileHeader { path, collapsed: true, .. } if path.as_ref() == "b.txt"
+        ));
+        assert_eq!(collapsed[5], DiffDisplayRow::FileSpacer);
+    }
+
+    #[test]
+    fn flatten_diffs_stress_10000_lines_completes_quickly() {
+        let diffs: Vec<FileDiff> = (0..10)
+            .map(|f| {
+                let lines: Vec<DiffLine> = (1..=1000u32)
+                    .map(|n| DiffLine {
+                        kind: if n % 3 == 0 {
+                            DiffLineKind::Added
+                        } else if n % 5 == 0 {
+                            DiffLineKind::Removed
+                        } else {
+                            DiffLineKind::Context
+                        },
+                        text: format!("    let value_{n} = compute_something({n});"),
+                        old_lineno: Some(n),
+                        new_lineno: Some(n),
+                    })
+                    .collect();
+                FileDiff {
+                    path: format!("src/module_{f}.rs"),
+                    status: FileStatus::Modified,
+                    hunks: vec![DiffHunk {
+                        header: format!("@@ -1,1000 +1,1000 @@ fn mod_{f}"),
+                        lines,
+                    }],
+                    binary: false,
+                    truncated: false,
+                }
+            })
+            .collect();
+
+        let start = std::time::Instant::now();
+        let rows = flatten_diffs(&diffs, &HashSet::new());
+        let elapsed = start.elapsed();
+
+        // 10 files * (1 header + 1 hunk + 1000 lines) + 9 spacers = 10,029 rows
+        assert_eq!(rows.len(), 10_029);
+        assert!(
+            elapsed < std::time::Duration::from_millis(250),
+            "flattening 10,000 diff lines took {elapsed:?}"
         );
     }
 }

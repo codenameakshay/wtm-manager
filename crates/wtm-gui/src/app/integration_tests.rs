@@ -3267,3 +3267,82 @@ fn host_removal_stays_busy_after_leaving_and_returning(cx: &mut TestAppContext) 
         );
     });
 }
+
+// ---------------------------------------------------------------------
+// 15. Virtualized views (diff view, file browser, logs, remote hosts)
+// ---------------------------------------------------------------------
+
+#[gpui::test]
+fn virtualized_changes_tab_renders_10000_line_diff_and_toggles_collapse(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let repo = fx.open();
+    let (view, cx) = open_app(cx, Some(repo));
+    cx.run_until_parked();
+
+    let diffs: Vec<data::FileDiff> = (0..10)
+        .map(|f| {
+            let lines: Vec<data::DiffLine> = (1..=1000u32)
+                .map(|n| data::DiffLine {
+                    kind: if n % 2 == 0 {
+                        data::DiffLineKind::Added
+                    } else {
+                        data::DiffLineKind::Context
+                    },
+                    text: format!("    let line_{n} = {f} + {n};"),
+                    old_lineno: Some(n),
+                    new_lineno: Some(n),
+                })
+                .collect();
+            data::FileDiff {
+                path: format!("src/big_{f}.rs"),
+                status: data::FileStatus::Modified,
+                hunks: vec![data::DiffHunk {
+                    header: format!("@@ -1,1000 +1,1000 @@ mod big_{f}"),
+                    lines,
+                }],
+                binary: false,
+                truncated: false,
+            }
+        })
+        .collect();
+
+    view.update_in(cx, |app, _window, cx| {
+        app.detail_tab = DetailTab::Changes;
+        app.changes_rows = diff_view::flatten_diffs(&diffs, &app.collapsed_diffs);
+        app.changes = ChangesState::Loaded(diffs);
+        cx.notify();
+    });
+
+    // Paint the window with 10,029 flattened diff rows in `uniform_list`.
+    let start = std::time::Instant::now();
+    cx.run_until_parked();
+    let render_elapsed = start.elapsed();
+
+    view.read_with(cx, |app, _| {
+        assert_eq!(app.changes_rows.len(), 10_029);
+    });
+    assert!(
+        render_elapsed < Duration::from_secs(2),
+        "virtualized 10k-line diff paint should stay fast, took {render_elapsed:?}"
+    );
+
+    // Collapsing one 1,000-line file drops its hunk header + 1,000 lines (1,001 rows).
+    view.update_in(cx, |app, _window, cx| {
+        app.toggle_diff_collapsed("src/big_0.rs".to_string(), cx);
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |app, _| {
+        assert_eq!(app.changes_rows.len(), 10_029 - 1_001);
+        assert!(app.collapsed_diffs.contains("src/big_0.rs"));
+    });
+
+    // Expanding it restores all 10,029 rows.
+    view.update_in(cx, |app, _window, cx| {
+        app.toggle_diff_collapsed("src/big_0.rs".to_string(), cx);
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |app, _| {
+        assert_eq!(app.changes_rows.len(), 10_029);
+        assert!(!app.collapsed_diffs.contains("src/big_0.rs"));
+    });
+}
