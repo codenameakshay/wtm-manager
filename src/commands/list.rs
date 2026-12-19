@@ -8,11 +8,16 @@ use crate::worktree::{self, ListOptions};
 /// List all worktrees; status computation is skipped with `--no-status`.
 pub fn run(args: &ListArgs, global: &GlobalArgs) -> Result<()> {
     let (ctx, config) = super::prepare(global)?;
-    let base = worktree::listing_base(&ctx, config.default_base.as_deref())?;
-    if global.verbose {
-        eprintln!("merged base: {}", base.as_deref().unwrap_or("HEAD"));
-    }
     let with_status = !args.no_status;
+    let base = if with_status || global.verbose {
+        let base = worktree::listing_base(&ctx, config.default_base.as_deref())?;
+        if global.verbose {
+            eprintln!("merged base: {}", base.as_deref().unwrap_or("HEAD"));
+        }
+        base
+    } else {
+        None
+    };
     let items = worktree::list(&ctx, &ListOptions { with_status, base })?;
 
     if args.json {

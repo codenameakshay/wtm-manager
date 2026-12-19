@@ -39,13 +39,20 @@ pub struct PruneReport {
 pub fn run(args: &PruneArgs, global: &GlobalArgs) -> Result<()> {
     let (ctx, config) = super::prepare(global)?;
 
-    // Status (dirty/merged/gone) is only needed when a status-derived
-    // selection or safety check can trigger.
-    let with_status = args.merged || args.gone || !args.force;
-    let base = worktree::listing_base(&ctx, config.default_base.as_deref())?;
-    if global.verbose {
-        eprintln!("merged base: {}", base.as_deref().unwrap_or("HEAD"));
-    }
+    // Status (merged/gone) is only needed when a status-derived selection
+    // filter is requested. `execute()` always re-checks dirty state right
+    // before removing each candidate, so `--force` does not require computing
+    // full status across every worktree upfront.
+    let with_status = args.merged || args.gone;
+    let base = if with_status || global.verbose {
+        let base = worktree::listing_base(&ctx, config.default_base.as_deref())?;
+        if global.verbose {
+            eprintln!("merged base: {}", base.as_deref().unwrap_or("HEAD"));
+        }
+        base
+    } else {
+        None
+    };
     let items = worktree::list(&ctx, &ListOptions { with_status, base })?;
 
     let candidates = candidates(
