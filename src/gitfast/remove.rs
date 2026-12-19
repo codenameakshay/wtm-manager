@@ -17,7 +17,7 @@ use std::collections::HashSet;
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
@@ -196,7 +196,7 @@ fn remove_worktree_core(
             gitcmd::worktree_remove(&ctx.main_root, target.path, force)?;
             return Ok(None);
         }
-        remove_tree_fast_opts(&admin_dir, false)?;
+        remove_admin_dir_fast(&admin_dir)?;
         if cleanup_empty_worktrees_dir {
             try_remove_empty_worktrees_dir(&ctx.git_dir);
         }
@@ -219,8 +219,33 @@ fn remove_worktree_core(
 
     if async_reap {
         if let Some(staged_dir) = stage_for_async_reap(target.path) {
-            // Target path is already atomically moved away; drop admin dir now.
-            remove_tree_fast_opts(&admin_dir, false)?;
+            // Ensure a failed admin removal can never leak the staged directory.
+            struct StagedReapGuard(Option<PathBuf>);
+            impl Drop for StagedReapGuard {
+                fn drop(&mut self) {
+                    if let Some(staged) = self.0.take() {
+                        let staged_for_thread = staged.clone();
+                        let spawned = std::thread::Builder::new()
+                            .name("wtm-reap".to_string())
+                            .spawn(move || {
+                                let _ = remove_tree_fast_opts(
+                                    &staged_for_thread,
+                                    true,
+                                    UnlinkGate::Background,
+                                );
+                            });
+                        if spawned.is_err() {
+                            let _ = remove_tree_fast_opts(&staged, true, UnlinkGate::Foreground);
+                        }
+                    }
+                }
+            }
+            let mut reap_guard = StagedReapGuard(Some(staged_dir.clone()));
+
+            // Target path is already atomically moved away; drop admin dir now
+            // without acquiring an UnlinkSlot so foreground/admin cleanup never
+            // waits behind background reapers.
+            remove_admin_dir_fast(&admin_dir)?;
             if cleanup_empty_worktrees_dir {
                 try_remove_empty_worktrees_dir(&ctx.git_dir);
             }
@@ -229,14 +254,15 @@ fn remove_worktree_core(
             let spawn_res = std::thread::Builder::new()
                 .name("wtm-reap".to_string())
                 .spawn(move || {
-                    let _ = remove_tree_fast_opts(&staged_for_thread, true);
+                    let _ = remove_tree_fast_opts(&staged_for_thread, true, UnlinkGate::Background);
                 });
+            reap_guard.0 = None;
             return match spawn_res {
                 Ok(handle) => Ok(Some(handle)),
                 Err(_) => {
                     // Couldn't spawn background thread; clean up synchronously
                     // so we never leak the staging directory.
-                    let _ = remove_tree_fast_opts(&staged_dir, true);
+                    let _ = remove_tree_fast_opts(&staged_dir, true, UnlinkGate::Foreground);
                     Ok(None)
                 }
             };
@@ -244,8 +270,8 @@ fn remove_worktree_core(
     }
 
     // Synchronous parallel unlink: remove working tree FIRST, then admin dir.
-    remove_tree_fast_opts(target.path, parallel_subdirs)?;
-    remove_tree_fast_opts(&admin_dir, false)?;
+    remove_tree_fast_opts(target.path, parallel_subdirs, UnlinkGate::Foreground)?;
+    remove_admin_dir_fast(&admin_dir)?;
     if cleanup_empty_worktrees_dir {
         try_remove_empty_worktrees_dir(&ctx.git_dir);
     }
@@ -424,7 +450,7 @@ pub(crate) fn worktree_prune_native(git_dir: &Path, main_root: &Path) -> Result<
 
     for (path, is_dir) in to_prune {
         if is_dir {
-            remove_tree_fast(&path)?;
+            remove_admin_dir_fast(&path)?;
         } else {
             match fs::remove_file(&path) {
                 Ok(()) => {}
@@ -730,6 +756,43 @@ fn try_remove_empty_worktrees_dir(git_dir: &Path) {
 
 static REAP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Remove any leftover `.wtm-reap.<pid>.*` staging directories in `parent`
+/// belonging to dead processes (`kill(pid, 0) == -1 && errno == ESRCH`).
+fn cleanup_stale_reap_dirs(parent: &Path, current_pid: u32) {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix(".wtm-reap.") else {
+            continue;
+        };
+        let Some((pid_str, _)) = rest.split_once('.') else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        if pid == 0 || pid == current_pid {
+            continue;
+        }
+        let Ok(pid_t) = libc::pid_t::try_from(pid) else {
+            continue;
+        };
+        // SAFETY: `kill(pid, 0)` only probes process existence without sending a signal.
+        let rc = unsafe { libc::kill(pid_t, 0) };
+        if rc == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            if let Ok(ft) = entry.file_type() {
+                if ft.is_dir() && !ft.is_symlink() {
+                    let _ = remove_tree_fast_opts(&entry.path(), false, UnlinkGate::Background);
+                }
+            }
+        }
+    }
+}
+
 /// Create a private (`0o700`) hidden sibling staging directory on the same
 /// filesystem as `target` and atomically `rename(2)` `target` into it.
 /// Returns the staging directory path on success, or `None` if staging fails
@@ -737,6 +800,7 @@ static REAP_SEQ: AtomicU64 = AtomicU64::new(0);
 fn stage_for_async_reap(target: &Path) -> Option<PathBuf> {
     let parent = target.parent()?;
     let pid = std::process::id();
+    cleanup_stale_reap_dirs(parent, pid);
 
     for _ in 0..16 {
         let seq = REAP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -768,40 +832,66 @@ fn stage_for_async_reap(target: &Path) -> Option<PathBuf> {
 // Fast parallel recursive unlink (`openat` / `unlinkat`, symlink-safe)
 // ---------------------------------------------------------------------------
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum UnlinkGate {
+    /// No concurrency slot (tiny admin directories).
+    None,
+    /// Foreground synchronous worktree removals.
+    Foreground,
+    /// Detached background `wtm-reap` threads (isolated from foreground so
+    /// foreground removals and admin cleanup never experience head-of-line blocking).
+    Background,
+}
+
 /// On macOS APFS, blasting 10–16 concurrent threads of `unlinkat` against the
 /// same volume triggers severe kernel metadata-lock contention (measured: 16
 /// workers is ~1.8x slower than 4 workers on 32,000 files). Bounding active
-/// unlink streams to 4 on macOS keeps APFS at peak throughput while read-only
-/// dirty checks run unconstrained across rayon's full thread pool. On Linux
-/// this guard is a zero-cost no-op so ext4/xfs/tmpfs scale across all cores.
+/// foreground unlink streams to 4 and background `wtm-reap` streams to a
+/// separate gate of 2 keeps APFS at peak throughput while ensuring foreground
+/// removals and tiny admin-dir cleanups NEVER wait behind background reapers.
+/// On Linux this guard is a zero-cost no-op so ext4/xfs/tmpfs scale across all cores.
 #[cfg(target_os = "macos")]
-struct UnlinkSlot;
+struct UnlinkSlot {
+    gate: &'static (std::sync::Mutex<usize>, std::sync::Condvar),
+}
 
 #[cfg(target_os = "macos")]
 impl UnlinkSlot {
-    const MAX_CONCURRENT: usize = 4;
+    const MAX_FOREGROUND: usize = 4;
+    const MAX_BACKGROUND: usize = 2;
 
-    fn gate() -> &'static (std::sync::Mutex<usize>, std::sync::Condvar) {
+    fn foreground_gate() -> &'static (std::sync::Mutex<usize>, std::sync::Condvar) {
         static GATE: std::sync::OnceLock<(std::sync::Mutex<usize>, std::sync::Condvar)> =
             std::sync::OnceLock::new();
         GATE.get_or_init(|| (std::sync::Mutex::new(0), std::sync::Condvar::new()))
     }
 
-    fn acquire() -> Self {
-        let (lock, cvar) = Self::gate();
+    fn background_gate() -> &'static (std::sync::Mutex<usize>, std::sync::Condvar) {
+        static GATE: std::sync::OnceLock<(std::sync::Mutex<usize>, std::sync::Condvar)> =
+            std::sync::OnceLock::new();
+        GATE.get_or_init(|| (std::sync::Mutex::new(0), std::sync::Condvar::new()))
+    }
+
+    fn acquire(kind: UnlinkGate) -> Option<Self> {
+        let (gate, max) = match kind {
+            UnlinkGate::None => return None,
+            UnlinkGate::Foreground => (Self::foreground_gate(), Self::MAX_FOREGROUND),
+            UnlinkGate::Background => (Self::background_gate(), Self::MAX_BACKGROUND),
+        };
+        let (lock, cvar) = gate;
         let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while *active >= Self::MAX_CONCURRENT {
+        while *active >= max {
             active = cvar.wait(active).unwrap_or_else(|e| e.into_inner());
         }
         *active += 1;
-        Self
+        Some(Self { gate })
     }
 }
 
 #[cfg(target_os = "macos")]
 impl Drop for UnlinkSlot {
     fn drop(&mut self) {
-        let (lock, cvar) = Self::gate();
+        let (lock, cvar) = self.gate;
         let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
         *active = active.saturating_sub(1);
         cvar.notify_one();
@@ -814,23 +904,30 @@ struct UnlinkSlot;
 #[cfg(not(target_os = "macos"))]
 impl UnlinkSlot {
     #[inline]
-    fn acquire() -> Self {
-        Self
+    fn acquire(_kind: UnlinkGate) -> Option<Self> {
+        None
     }
+}
+
+/// Remove a tiny `.git/worktrees/<name>` admin directory without acquiring any
+/// `UnlinkSlot` so admin cleanup can never block behind bulk/background unlinks.
+fn remove_admin_dir_fast(admin_dir: &Path) -> io::Result<()> {
+    remove_tree_fast_opts(admin_dir, false, UnlinkGate::None)
 }
 
 /// Remove a directory tree (or single file/symlink) rapidly without following
 /// symlinks, parallelizing across subdirectories via rayon and recovering from
-/// read-only files/directories with `fchmod`/`fchmodat`.
+/// read-only files/directories with symlink-safe `fchmod`/`fchmodat`.
+#[allow(dead_code)]
 pub(crate) fn remove_tree_fast(root: &Path) -> io::Result<()> {
-    remove_tree_fast_opts(root, true)
+    remove_tree_fast_opts(root, true, UnlinkGate::Foreground)
 }
 
-fn remove_tree_fast_opts(root: &Path, parallel_subdirs: bool) -> io::Result<()> {
+fn remove_tree_fast_opts(root: &Path, parallel_subdirs: bool, gate: UnlinkGate) -> io::Result<()> {
     let c_root = path_to_cstring(root)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte"))?;
 
-    let _slot = (!parallel_subdirs).then(UnlinkSlot::acquire);
+    let _slot = (!parallel_subdirs).then(|| UnlinkSlot::acquire(gate));
 
     let fd = open_dir_root_nofollow(&c_root)?;
     match fd {
@@ -850,7 +947,7 @@ fn remove_tree_fast_opts(root: &Path, parallel_subdirs: bool) -> io::Result<()> 
             }
         }
         OpenRootResult::Dir(owned) => {
-            clear_dir_fd(owned, parallel_subdirs)?;
+            clear_dir_fd(owned, parallel_subdirs, gate)?;
             // SAFETY: `c_root` is valid NUL-terminated path.
             let rc = unsafe { libc::rmdir(c_root.as_ptr()) };
             if rc == 0 {
@@ -860,10 +957,8 @@ fn remove_tree_fast_opts(root: &Path, parallel_subdirs: bool) -> io::Result<()> 
             match err.raw_os_error() {
                 Some(libc::ENOENT) => Ok(()),
                 Some(libc::EACCES | libc::EPERM) => {
-                    // Best-effort chmod on root dir itself, then retry rmdir.
-                    unsafe {
-                        libc::chmod(c_root.as_ptr(), 0o700);
-                    }
+                    // Best-effort symlink-safe chmod on root dir itself, then retry rmdir.
+                    chmod_at_nofollow(libc::AT_FDCWD, &c_root, 0o700, true);
                     if unsafe { libc::rmdir(c_root.as_ptr()) } == 0 {
                         Ok(())
                     } else {
@@ -914,10 +1009,7 @@ fn open_dir_root_nofollow(c_root: &CStr) -> io::Result<OpenRootResult> {
             if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
                 return Ok(OpenRootResult::NotDir);
             }
-            // SAFETY: `c_root` is a verified non-symlink directory.
-            unsafe {
-                libc::chmod(c_root.as_ptr(), 0o700);
-            }
+            chmod_at_nofollow(libc::AT_FDCWD, c_root, 0o700, true);
             let fd2 = unsafe { libc::open(c_root.as_ptr(), flags) };
             if fd2 >= 0 {
                 Ok(OpenRootResult::Dir(unsafe { OwnedFd::from_raw_fd(fd2) }))
@@ -948,7 +1040,7 @@ impl Drop for DirGuard {
     }
 }
 
-fn clear_dir_fd(owned_fd: OwnedFd, parallel_subdirs: bool) -> io::Result<()> {
+fn clear_dir_fd(owned_fd: OwnedFd, parallel_subdirs: bool, gate: UnlinkGate) -> io::Result<()> {
     let raw_fd = owned_fd.into_raw_fd();
     // SAFETY: `raw_fd` is an open directory fd; on success `fdopendir` takes
     // ownership of it, on failure we close it explicitly.
@@ -1021,12 +1113,12 @@ fn clear_dir_fd(owned_fd: OwnedFd, parallel_subdirs: bool) -> io::Result<()> {
     // `UnlinkSlot` and recurses sequentially so permits can never deadlock.
     if parallel_subdirs && subdirs.len() >= 2 {
         subdirs.par_iter().try_for_each(|sub| {
-            let _slot = UnlinkSlot::acquire();
-            remove_subdir_at(dirfd, sub, false)
+            let _slot = UnlinkSlot::acquire(gate);
+            remove_subdir_at(dirfd, sub, false, gate)
         })?;
     } else {
         for sub in &subdirs {
-            remove_subdir_at(dirfd, sub, parallel_subdirs)?;
+            remove_subdir_at(dirfd, sub, parallel_subdirs, gate)?;
         }
     }
 
@@ -1077,9 +1169,7 @@ fn unlink_file_entry(
             }
             // Fallback: make regular file writable (never follow symlinks) and retry.
             if is_reg_at_nofollow(dirfd, cstr) {
-                unsafe {
-                    libc::fchmodat(dirfd, name_ptr, 0o600, 0);
-                }
+                chmod_at_nofollow(dirfd, cstr, 0o600, false);
                 if unsafe { libc::unlinkat(dirfd, name_ptr, 0) } == 0 {
                     return Ok(());
                 }
@@ -1095,7 +1185,12 @@ fn unlink_file_entry(
     }
 }
 
-fn remove_subdir_at(parent_fd: RawFd, name: &CStr, parallel_subdirs: bool) -> io::Result<()> {
+fn remove_subdir_at(
+    parent_fd: RawFd,
+    name: &CStr,
+    parallel_subdirs: bool,
+    gate: UnlinkGate,
+) -> io::Result<()> {
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     // SAFETY: `parent_fd` is an open directory fd and `name` is NUL-terminated.
     let mut child_fd = unsafe { libc::openat(parent_fd, name.as_ptr(), flags) };
@@ -1115,11 +1210,12 @@ fn remove_subdir_at(parent_fd: RawFd, name: &CStr, parallel_subdirs: bool) -> io
                 if !is_dir_at_nofollow(parent_fd, name) {
                     return Err(err);
                 }
-                // Ensure both parent (searchable/writable) and child dir are accessible.
+                // Ensure both parent (searchable/writable) and child dir are accessible
+                // without ever following a swapped-in symlink.
                 unsafe {
                     libc::fchmod(parent_fd, 0o700);
-                    libc::fchmodat(parent_fd, name.as_ptr(), 0o700, 0);
                 }
+                chmod_at_nofollow(parent_fd, name, 0o700, true);
                 child_fd = unsafe { libc::openat(parent_fd, name.as_ptr(), flags) };
                 if child_fd < 0 {
                     let err2 = io::Error::last_os_error();
@@ -1135,7 +1231,7 @@ fn remove_subdir_at(parent_fd: RawFd, name: &CStr, parallel_subdirs: bool) -> io
 
     // SAFETY: `child_fd` is exclusively owned here.
     let owned = unsafe { OwnedFd::from_raw_fd(child_fd) };
-    clear_dir_fd(owned, parallel_subdirs)?;
+    clear_dir_fd(owned, parallel_subdirs, gate)?;
 
     // SAFETY: `parent_fd` is valid and `name` is NUL-terminated.
     if unsafe { libc::unlinkat(parent_fd, name.as_ptr(), libc::AT_REMOVEDIR) } == 0 {
@@ -1160,6 +1256,67 @@ fn remove_subdir_at(parent_fd: RawFd, name: &CStr, parallel_subdirs: bool) -> io
             }
         }
         _ => Err(err),
+    }
+}
+
+/// Best-effort symlink-safe `chmod` on a directory or regular file during
+/// read-only unlink recovery. Never follows a symlink even under a TOCTOU swap.
+fn chmod_at_nofollow(dirfd: RawFd, name: &CStr, mode: libc::mode_t, expect_dir: bool) {
+    // SAFETY: `dirfd` is valid (or `AT_FDCWD`), `name` is NUL-terminated.
+    let rc = unsafe { libc::fchmodat(dirfd, name.as_ptr(), mode, libc::AT_SYMLINK_NOFOLLOW) };
+    if rc == 0 {
+        return;
+    }
+    let err = io::Error::last_os_error().raw_os_error();
+    if !matches!(err, Some(libc::ENOTSUP | libc::EOPNOTSUPP)) {
+        return;
+    }
+
+    // Linux kernels/glibc without `AT_SYMLINK_NOFOLLOW` support in `fchmodat`:
+    // open with `O_NOFOLLOW` + `fstat` type check + `fchmod`.
+    let mut open_flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    if expect_dir {
+        open_flags |= libc::O_DIRECTORY;
+    }
+    let fd = unsafe { libc::openat(dirfd, name.as_ptr(), open_flags) };
+    if fd >= 0 {
+        // SAFETY: `fd` is newly opened and exclusively owned here.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(owned.as_raw_fd(), &mut st) } == 0 {
+            let expected_fmt = if expect_dir {
+                libc::S_IFDIR
+            } else {
+                libc::S_IFREG
+            };
+            if (st.st_mode & libc::S_IFMT) == expected_fmt {
+                unsafe {
+                    libc::fchmod(owned.as_raw_fd(), mode);
+                }
+            }
+        }
+    } else {
+        // For mode-000 directories on older Linux, `O_PATH | O_DIRECTORY | O_NOFOLLOW`
+        // pins the exact non-symlink directory dentry without requiring read bits.
+        #[cfg(target_os = "linux")]
+        if expect_dir {
+            let path_fd = unsafe {
+                libc::openat(
+                    dirfd,
+                    name.as_ptr(),
+                    libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if path_fd >= 0 {
+                let owned = unsafe { OwnedFd::from_raw_fd(path_fd) };
+                let proc_path = format!("/proc/self/fd/{}", owned.as_raw_fd());
+                if let Ok(c_proc) = CString::new(proc_path) {
+                    unsafe {
+                        libc::chmod(c_proc.as_ptr(), mode);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1358,33 +1515,57 @@ fn has_worktree_prune_expire_config(git_dir: &Path) -> bool {
         .is_some()
 }
 
-/// Map currently checked-out branch names (`refs/heads/<name>`) to the worktree
-/// path using them (main + all linked worktrees).
+/// Map branches currently checked out or in an active rebase/bisect session
+/// (`HEAD`, `rebase-merge/head-name`, `rebase-apply/head-name`, `BISECT_START`)
+/// to the worktree path using them (main + all linked worktrees).
 fn collect_checked_out_branches(git_dir: &Path) -> std::collections::HashMap<String, PathBuf> {
     let mut map = std::collections::HashMap::new();
 
-    if let Some(branch) = read_head_branch(&git_dir.join("HEAD")) {
-        let main_path = git_dir.parent().unwrap_or(git_dir).to_path_buf();
-        map.insert(branch, main_path);
-    }
+    let main_path = git_dir.parent().unwrap_or(git_dir).to_path_buf();
+    collect_worktree_in_use_branches(git_dir, &main_path, &mut map);
 
     let Ok(entries) = fs::read_dir(git_dir.join("worktrees")) else {
         return map;
     };
     for entry in entries.flatten() {
         let admin = entry.path();
-        let Some(branch) = read_head_branch(&admin.join("HEAD")) else {
-            continue;
-        };
         let wt_path = fs::read_to_string(admin.join("gitdir"))
             .ok()
             .and_then(|c| parse_gitdir_target(&admin, &c))
             .and_then(|p| p.parent().map(Path::to_path_buf))
-            .unwrap_or(admin);
-        map.insert(branch, wt_path);
+            .unwrap_or_else(|| admin.clone());
+        collect_worktree_in_use_branches(&admin, &wt_path, &mut map);
     }
 
     map
+}
+
+fn collect_worktree_in_use_branches(
+    meta_dir: &Path,
+    wt_path: &Path,
+    map: &mut std::collections::HashMap<String, PathBuf>,
+) {
+    if let Some(branch) = read_head_branch(&meta_dir.join("HEAD")) {
+        map.entry(branch).or_insert_with(|| wt_path.to_path_buf());
+    }
+    for rel in [
+        "rebase-merge/head-name",
+        "rebase-apply/head-name",
+        "BISECT_START",
+    ] {
+        let Ok(content) = fs::read_to_string(meta_dir.join(rel)) else {
+            continue;
+        };
+        let line = content.lines().next().unwrap_or("").trim();
+        if line.is_empty() || line == "detached HEAD" {
+            continue;
+        }
+        let branch = line.strip_prefix("refs/heads/").unwrap_or(line);
+        if !branch.is_empty() {
+            map.entry(branch.to_string())
+                .or_insert_with(|| wt_path.to_path_buf());
+        }
+    }
 }
 
 fn read_head_branch(head_file: &Path) -> Option<String> {
@@ -1398,59 +1579,95 @@ fn read_head_branch(head_file: &Path) -> Option<String> {
 /// keys like `description`) from `<git_dir>/config` for every deleted branch,
 /// matching `git branch -D`.
 ///
-/// Fast path: if `<git_dir>/config` does not contain any matching `[branch ...]`
-/// section, returns immediately with zero disk writes.
+/// Acquires `<git_dir>/config.lock` BEFORE reading `<git_dir>/config` (with
+/// brief retries on `AlreadyExists`), preserves the original file mode via
+/// `fchmod`, and atomically renames into place.
 fn cleanup_branch_config_sections(
     git_dir: &Path,
     repo: &git2::Repository,
     deleted: &HashSet<&str>,
 ) {
     let config_path = git_dir.join("config");
-    let Ok(content) = fs::read_to_string(&config_path) else {
-        return;
-    };
-
-    let Some(rewritten) = strip_branch_sections(&content, deleted) else {
-        return;
-    };
-
-    // Write via Git's standard `config.lock` (`O_CREAT | O_EXCL`) + atomic rename.
     let lock_path = git_dir.join("config.lock");
-    match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&lock_path)
-    {
-        Ok(mut file) => {
-            if file.write_all(rewritten.as_bytes()).is_ok()
-                && file.flush().is_ok()
-                && fs::rename(&lock_path, &config_path).is_ok()
-            {
-                return;
+
+    // Lock BEFORE reading `.git/config` so concurrent config writers can never
+    // be clobbered by a stale read-modify-write.
+    let mut lock_file = None;
+    for attempt in 0..10 {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(f) => {
+                lock_file = Some(f);
+                break;
             }
-            let _ = fs::remove_file(&lock_path);
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 9 => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(_) => break,
         }
-        Err(_) => {
-            // Lock contention fallback: remove keys via git2's local config.
-            if let Ok(cfg) = repo.config() {
-                if let Ok(mut local) = cfg.open_level(git2::ConfigLevel::Local) {
-                    let mut keys = Vec::new();
-                    if let Ok(mut entries) = local.entries(None) {
-                        while let Some(Ok(entry)) = entries.next() {
-                            if let Ok(name) = entry.name() {
-                                if deleted
-                                    .iter()
-                                    .any(|b| name.starts_with(&format!("branch.{b}.")))
-                                {
-                                    keys.push(name.to_string());
-                                }
-                            }
+    }
+
+    if let Some(mut file) = lock_file {
+        struct LockFileGuard<'a> {
+            path: &'a Path,
+            armed: bool,
+        }
+        impl Drop for LockFileGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = fs::remove_file(self.path);
+                }
+            }
+        }
+        let mut lock_guard = LockFileGuard {
+            path: &lock_path,
+            armed: true,
+        };
+
+        let Ok(meta) = fs::metadata(&config_path) else {
+            return;
+        };
+        let orig_mode = (meta.permissions().mode() & 0o7777) as libc::mode_t;
+        let Ok(content) = fs::read_to_string(&config_path) else {
+            return;
+        };
+        let Some(rewritten) = strip_branch_sections(&content, deleted) else {
+            return;
+        };
+
+        // SAFETY: `file` holds a valid open descriptor for `config.lock`.
+        let chmod_ok = unsafe { libc::fchmod(file.as_raw_fd(), orig_mode) } == 0;
+        if chmod_ok && file.write_all(rewritten.as_bytes()).is_ok() && file.flush().is_ok() && {
+            drop(file);
+            fs::rename(&lock_path, &config_path).is_ok()
+        } {
+            lock_guard.armed = false;
+            return;
+        }
+        return;
+    }
+
+    // Lock contention fallback: remove keys via git2's local config.
+    if let Ok(cfg) = repo.config() {
+        if let Ok(mut local) = cfg.open_level(git2::ConfigLevel::Local) {
+            let mut keys = Vec::new();
+            if let Ok(mut entries) = local.entries(None) {
+                while let Some(Ok(entry)) = entries.next() {
+                    if let Ok(name) = entry.name() {
+                        if deleted
+                            .iter()
+                            .any(|b| name.starts_with(&format!("branch.{b}.")))
+                        {
+                            keys.push(name.to_string());
                         }
                     }
-                    for key in keys {
-                        let _ = local.remove_multivar(&key, ".*");
-                    }
                 }
+            }
+            for key in keys {
+                let _ = local.remove_multivar(&key, ".*");
             }
         }
     }
@@ -1919,5 +2136,117 @@ mod tests {
                 "index v{version} should scan clean"
             );
         }
+    }
+
+    #[test]
+    fn delete_branches_refuses_active_rebase_and_bisect_and_preserves_config_mode() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let main = tmp.path().join("main");
+        init_repo(&main);
+
+        git(&main, &["branch", "rebasing-br"]);
+        git(&main, &["branch", "bisecting-br"]);
+        git(&main, &["branch", "deletable-br"]);
+        git(
+            &main,
+            &["config", "branch.deletable-br.description", "temp"],
+        );
+
+        let wt = tmp.path().join("wt-ops");
+        git(
+            &main,
+            &["worktree", "add", "--detach", wt.to_str().unwrap()],
+        );
+
+        // Simulate active rebase on `rebasing-br` in main and active bisect on `bisecting-br` in linked wt.
+        let git_dir = main.join(".git");
+        fs::create_dir_all(git_dir.join("rebase-merge")).unwrap();
+        fs::write(
+            git_dir.join("rebase-merge").join("head-name"),
+            "refs/heads/rebasing-br\n",
+        )
+        .unwrap();
+        let admin = git_dir.join("worktrees").join("wt-ops");
+        fs::write(admin.join("BISECT_START"), "bisecting-br\n").unwrap();
+
+        // Set a distinctive permission mode on `.git/config` and verify preservation.
+        let cfg_path = git_dir.join("config");
+        fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o640)).unwrap();
+
+        let failures = delete_branches_native(
+            &git_dir,
+            &main,
+            &["rebasing-br", "bisecting-br", "deletable-br"],
+        );
+        let failed_names: HashSet<_> = failures.iter().map(|f| f.branch.as_str()).collect();
+        assert!(failed_names.contains("rebasing-br"));
+        assert!(failed_names.contains("bisecting-br"));
+        assert!(!failed_names.contains("deletable-br"));
+
+        // Preserved config mode after rewriting out `branch.deletable-br`.
+        let mode_after = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode_after, 0o640);
+        let cfg_text = fs::read_to_string(&cfg_path).unwrap();
+        assert!(!cfg_text.contains("deletable-br"));
+    }
+
+    #[test]
+    fn async_reap_cleans_stale_dead_pid_dirs_and_handles_many_worktrees_without_blocking() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let main = tmp.path().join("main");
+        init_repo(&main);
+
+        // Plant a stale `.wtm-reap.<dead_pid>.0` directory (PID 99999999 is non-existent).
+        let stale = tmp.path().join(".wtm-reap.99999999.0");
+        fs::create_dir_all(stale.join("wt")).unwrap();
+        fs::write(stale.join("wt").join("junk.txt"), "x").unwrap();
+
+        // Create 20 worktrees and async-reap them all rapidly.
+        let ctx = repo_ctx(&main);
+        let mut handles = Vec::new();
+        for i in 0..20 {
+            let wt = tmp.path().join(format!("wt-many-{i}"));
+            git(
+                &main,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    &format!("many-{i}"),
+                    wt.to_str().unwrap(),
+                ],
+            );
+            for d in 0..4 {
+                let sub = wt.join(format!("d{d}"));
+                fs::create_dir_all(&sub).unwrap();
+                for f in 0..10 {
+                    fs::write(sub.join(format!("f{f}.txt")), "data\n").unwrap();
+                }
+            }
+            let target = RemoveTarget {
+                registry_name: &format!("wt-many-{i}"),
+                display_name: &format!("many-{i}"),
+                path: &wt,
+                is_missing: false,
+            };
+            if let Some(h) = remove_worktree_async_reap_with_handle(&ctx, &target, true).unwrap() {
+                handles.push(h);
+            }
+            assert!(!wt.exists());
+        }
+
+        assert!(
+            !stale.exists(),
+            "stale dead-PID .wtm-reap dir must be cleaned up"
+        );
+        for h in handles {
+            h.join().unwrap();
+        }
+        let leftovers: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".wtm-reap."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover staging dirs: {leftovers:?}");
     }
 }
