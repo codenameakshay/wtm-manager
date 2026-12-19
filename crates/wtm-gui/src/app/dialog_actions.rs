@@ -64,8 +64,7 @@ impl WtmApp {
         let branch_focus = state.branch_input.focus_handle(cx);
         self.dialog = Some(Dialog::Create(state));
         window.focus(&branch_focus);
-        self.load_create_branches(cx);
-        self.load_create_refs(cx);
+        self.load_create_dialog_refs(cx);
         cx.notify();
     }
 
@@ -234,25 +233,63 @@ impl WtmApp {
     // Create dialog
     // -------------------------------------------------------------
 
-    fn load_create_branches(&mut self, cx: &mut Context<Self>) {
+    /// Load both the branch picker and the base-ref picker in a single
+    /// background branch walk, reusing the checked-out branch set already
+    /// loaded in `self.rows`.
+    fn load_create_dialog_refs(&mut self, cx: &mut Context<Self>) {
         let Some(repo) = self.active.clone() else {
             return;
         };
+        let checked_out: HashSet<String> = self
+            .rows
+            .iter()
+            .filter_map(|row| row.branch.clone())
+            .collect();
+        let current_branch = self.selected_row().and_then(|row| row.branch.clone());
         let load_id = self.create_load_id;
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { data::list_branches(&repo) })
+                .background_spawn(async move {
+                    data::list_create_dialog_refs(&repo, &checked_out, current_branch.as_deref())
+                })
                 .await;
             this.update(cx, |this, cx| {
-                this.apply_create_branches(load_id, result, cx);
+                this.apply_create_dialog_refs(load_id, result, cx);
             })
             .ok();
         })
         .detach();
     }
 
+    fn apply_create_dialog_refs(
+        &mut self,
+        load_id: u64,
+        result: Result<data::CreateDialogRefs, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(Dialog::Create(state)) = &mut self.dialog {
+            if state.load_id != load_id {
+                return;
+            }
+            state.branches_loading = false;
+            state.base_refs_loading = false;
+            match result {
+                Ok(data::CreateDialogRefs {
+                    branches,
+                    base_refs,
+                }) => {
+                    state.set_branches(branches);
+                    state.set_base_refs(base_refs);
+                }
+                Err(e) => self.set_error(format!("could not list branches: {e}"), cx),
+            }
+        }
+        cx.notify();
+    }
+
     /// Apply a `list_branches` result only if it belongs to the create
     /// dialog currently on screen.
+    #[cfg(test)]
     pub(super) fn apply_create_branches(
         &mut self,
         load_id: u64,
@@ -299,32 +336,7 @@ impl WtmApp {
         }
     }
 
-    /// Load the refs the Base field's picker offers, mirroring
-    /// `load_create_branches` above. `current_worktree` is whichever
-    /// worktree row is selected in the main list when the dialog opens — the
-    /// worktree the user is "currently looking at" for `RefKind::Current`'s
-    /// purposes (see `data::list_refs`'s doc comment) — or `None` if nothing
-    /// is selected, in which case no ref becomes `Current`.
-    fn load_create_refs(&mut self, cx: &mut Context<Self>) {
-        let Some(repo) = self.active.clone() else {
-            return;
-        };
-        let current_worktree = self.selected_worktree_path();
-        let load_id = self.create_load_id;
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(
-                    async move { data::list_refs(&repo, current_worktree.as_deref()) },
-                )
-                .await;
-            this.update(cx, |this, cx| {
-                this.apply_create_refs(load_id, result, cx);
-            })
-            .ok();
-        })
-        .detach();
-    }
-
+    #[cfg(test)]
     pub(super) fn apply_create_refs(
         &mut self,
         load_id: u64,

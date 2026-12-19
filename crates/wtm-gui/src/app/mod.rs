@@ -26,13 +26,14 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, LazyLock, Mutex};
+use std::time::Instant;
 
 use gpui::prelude::*;
 use gpui::{
     actions, deferred, div, px, uniform_list, AnyElement, App, ClickEvent, Context, Decorations,
     Div, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point,
-    ScrollHandle, ScrollStrategy, SharedString, Stateful, Subscription, UniformListScrollHandle,
-    Window, WindowAppearance,
+    ScrollHandle, ScrollStrategy, SharedString, Stateful, Subscription, Task,
+    UniformListScrollHandle, Window, WindowAppearance,
 };
 use wtm::commands::prune::{PruneCandidate, PruneReport};
 use wtm::model::WorktreeInfo;
@@ -58,10 +59,11 @@ use crate::settings;
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme::{self, Theme};
 use crate::ui::{self, ButtonVariant};
-use crate::watcher::RepoWatcher;
+use crate::watcher::{RepoWatcher, WatchEvent, WatchTarget};
 use crate::window_frame;
 use crate::worktree_list::{self, SortMode};
-use hosts::{HostDialog, HostView};
+use hosts::{CachedHostScan, HostDialog, HostView};
+use loading::DetailLruCache;
 
 actions!(
     wtm,
@@ -217,6 +219,11 @@ pub struct WtmApp {
     /// already navigated away from is discarded instead of overwriting the
     /// current listing.
     generation: u64,
+    /// Dedicated staleness counter for async `open_repo` calls (`select_repo`,
+    /// `finish_add_repository`), kept separate from listing `generation` so a
+    /// failed open never orphans an in-flight listing for the active repo and
+    /// a watcher/⌘R reload never silently drops a pending repo click.
+    open_generation: u64,
     loading: bool,
     focus_handle: FocusHandle,
     /// Where focus lands when a confirmation dialog with no text field
@@ -241,17 +248,18 @@ pub struct WtmApp {
     /// changes. `None` both before a repository is open and when watching
     /// failed to start — either way, manual ⌘R keeps working.
     watcher: Option<RepoWatcher>,
-    /// The `(git_dir, sorted worktree paths)` the watcher above is currently
-    /// targeting, so `sync_watcher` can tell "nothing changed" from "retarget
-    /// needed" without tearing down and recreating OS watch descriptors on
-    /// every reload.
-    watched: Option<(PathBuf, Vec<PathBuf>)>,
+    /// The active watcher target, so `sync_watcher` can tell "nothing changed"
+    /// from "retarget needed" without recreating OS watch descriptors on every
+    /// reload.
+    watched: Option<WatchTarget>,
     /// Whether the window is currently active. Filesystem changes received
     /// while inactive only mark the repository stale; becoming active
-    /// performs one refresh (the coalesced stale bit, and also a rescan
-    /// for nested working-tree edits the non-recursive watcher cannot see).
+    /// performs one refresh (subject to a short cooldown when not stale).
     window_active: bool,
     repository_stale: bool,
+    /// Monotonic timestamp (from GPUI's executor clock) of the last completed
+    /// or started repository reload, used for the 2s activation cooldown.
+    last_reload_at: Option<Instant>,
     /// A prune or bulk remove this app started is still running. Every
     /// worktree it deletes fires the watcher; reloading on each one would
     /// re-scan every remaining worktree per removal, so those events only
@@ -280,7 +288,24 @@ pub struct WtmApp {
     /// independent events that must not invalidate each other's in-flight
     /// work.
     details_path: Option<PathBuf>,
+    details_loaded: bool,
     details_generation: u64,
+    /// Cancellable task handles for in-flight detail-panel loads; replacing or
+    /// clearing them drops the task and cancels any pending debounce timer or
+    /// continuation immediately.
+    details_task: Option<Task<()>>,
+    changes_task: Option<Task<()>>,
+    file_diff_task: Option<Task<()>>,
+    dir_load_tasks: Vec<Task<()>>,
+    /// Per-worktree targeted refresh tasks spawned by `WatchEvent::WorktreeDirty`.
+    single_refresh_tasks: HashMap<PathBuf, Task<()>>,
+    /// Cooperative cancellation tokens checked inside `data::build_diffs` so
+    /// stale diff scans abort mid-flight when selection changes.
+    details_cancel_gen: Arc<AtomicU64>,
+    file_diff_cancel_gen: Arc<AtomicU64>,
+    /// Small LRU cache of Details/Changes per `(path, head, dirty_count)` so
+    /// toggling back to a recently inspected worktree is instant (0ms).
+    detail_cache: DetailLruCache,
     /// Which section of the detail panel is showing — see
     /// [`detail_panel::DetailTab`].
     detail_tab: DetailTab,
@@ -310,6 +335,9 @@ pub struct WtmApp {
     /// The worktree path `changes` belongs to (or is loading for) — mirrors
     /// `details_path`.
     changes_path: Option<PathBuf>,
+    /// True when the loaded `changes` hit `MAX_DIFF_FILES`, so an absent file
+    /// in `changes` cannot be assumed unchanged and falls back to `file_diff`.
+    changes_truncated: bool,
     /// Right-click menu shared by worktree rows and sidebar repository rows
     /// — see [`MenuTarget`].
     context_menu: ContextMenu,
@@ -385,6 +413,9 @@ pub struct WtmApp {
     /// The remote host shown in place of the worktree list. Mutually
     /// exclusive with `active`: selecting either clears the other.
     host: Option<HostView>,
+    /// Last completed scan per host name so switching away and back is
+    /// instant (0ms) instead of re-running a 20–40s SSH scan.
+    host_cache: HashMap<String, CachedHostScan>,
     /// The Add Host form or a host removal confirmation, mutually exclusive
     /// with the other overlays like `run_command`.
     host_dialog: Option<HostDialog>,
@@ -511,6 +542,7 @@ impl WtmApp {
             fetching: false,
             sidebar_visible: prefs.sidebar_visible,
             generation: 0,
+            open_generation: 0,
             loading: false,
             focus_handle: cx.focus_handle(),
             dialog_safe_focus: cx.focus_handle().tab_stop(true).tab_index(0),
@@ -520,6 +552,7 @@ impl WtmApp {
             watched: None,
             window_active: window.is_window_active(),
             repository_stale: false,
+            last_reload_at: None,
             prune_in_flight: false,
             _activation_sub: cx.observe_window_activation(window, |app, window, cx| {
                 app.on_window_activation(window, cx)
@@ -528,7 +561,16 @@ impl WtmApp {
             detail_panel_narrow_override: false,
             details: None,
             details_path: None,
+            details_loaded: false,
             details_generation: 0,
+            details_task: None,
+            changes_task: None,
+            file_diff_task: None,
+            dir_load_tasks: Vec::new(),
+            single_refresh_tasks: HashMap::new(),
+            details_cancel_gen: Arc::new(AtomicU64::new(0)),
+            file_diff_cancel_gen: Arc::new(AtomicU64::new(0)),
+            detail_cache: DetailLruCache::default(),
             detail_tab: DetailTab::default(),
             file_trees: HashMap::new(),
             selected_file_diff: SelectedFileDiff::Unselected,
@@ -537,6 +579,7 @@ impl WtmApp {
             changes_rows: Vec::new(),
             collapsed_diffs: HashSet::new(),
             changes_path: None,
+            changes_truncated: false,
             context_menu: ContextMenu::new(),
             context_menu_target: None,
             settings_open: false,
@@ -559,6 +602,7 @@ impl WtmApp {
             settings_scroll: ScrollHandle::new(),
             hosts: remote::load_hosts(),
             host: None,
+            host_cache: HashMap::new(),
             host_dialog: None,
             removing_hosts: HashSet::new(),
         };

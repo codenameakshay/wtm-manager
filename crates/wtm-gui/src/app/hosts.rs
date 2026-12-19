@@ -9,8 +9,12 @@
 //! repository listings, so switching either way drops the other's
 //! in-flight results.
 
+use std::ffi::OsString;
+use std::io::Write;
+use std::process::{Command, Stdio};
+
 use wtm::commands::prune;
-use wtm::remote::RemoteRepo;
+use wtm::remote::{RemoteRepo, RemoveOutcome};
 
 use super::chrome::{LIST_MAX_WIDTH, ROW_CHECKBOX_SIZE, SIDEBAR_PATH_MAX_CHARS};
 use super::dialog_forms::{destructive_count_line, labeled_field, uncommitted_changes_warning};
@@ -52,6 +56,15 @@ fn flatten_host_repos(repos: &[RemoteRepo]) -> Vec<HostDisplayRow> {
     out
 }
 
+/// Cached last scan for one remote host so switching away and back is instant
+/// (0ms) without re-running a 20–40s SSH scan.
+#[derive(Clone)]
+pub(super) struct CachedHostScan {
+    pub(super) host: Host,
+    pub(super) repos: Vec<RemoteRepo>,
+    pub(super) sized: bool,
+}
+
 /// A host shown in place of the worktree list.
 pub(super) struct HostView {
     pub(super) host: Host,
@@ -76,6 +89,19 @@ impl HostView {
             repos: None,
             display_rows: Vec::new(),
             sized: false,
+            scanning: false,
+            error: None,
+            selected: BTreeSet::new(),
+            scroll: UniformListScrollHandle::new(),
+        }
+    }
+
+    fn from_cached(cached: &CachedHostScan) -> Self {
+        Self {
+            host: cached.host.clone(),
+            display_rows: flatten_host_repos(&cached.repos),
+            repos: Some(cached.repos.clone()),
+            sized: cached.sized,
             scanning: false,
             error: None,
             selected: BTreeSet::new(),
@@ -151,14 +177,323 @@ pub(super) struct HostConfirmState {
 struct HostRemoveReport {
     removed: usize,
     freed: u64,
+    /// Worktree paths successfully removed, applied optimistically before
+    /// the follow-up refresh lands.
+    removed_paths: HashSet<PathBuf>,
     /// One line per worktree that was not removed, or was removed with a
     /// note (such as a kept branch), naming it.
     failures: Vec<String>,
 }
 
+const SSH_OPTIONS: &[&str] = &[
+    "-T",
+    "-a",
+    "-x",
+    "-o",
+    "RemoteCommand=none",
+    "-o",
+    "ClearAllForwardings=yes",
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ConnectTimeout=10",
+    "-o",
+    "ServerAliveInterval=15",
+    "-o",
+    "ServerAliveCountMax=3",
+];
+
+const MUX_PATH_OVERHEAD: usize = "/.ssh/wtm-".len() + 40 + 17;
+const SOCKET_PATH_MAX: usize = 104;
+const SSH_MUX_OPTIONS: &[&str] = &[
+    "-o",
+    "ControlMaster=auto",
+    "-o",
+    "ControlPath=~/.ssh/wtm-%C",
+    "-o",
+    "ControlPersist=60",
+];
+
+fn ssh_program() -> OsString {
+    std::env::var_os("WTM_SSH")
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| OsString::from("ssh"))
+}
+
+fn ssh_mux_available() -> bool {
+    let Some(home) = std::env::var_os("HOME") else {
+        return false;
+    };
+    home.len() + MUX_PATH_OVERHEAD <= SOCKET_PATH_MAX && Path::new(&home).join(".ssh").is_dir()
+}
+
+fn needs_login_hint(stderr: &str) -> bool {
+    const LOGIN_FAILURES: &[&str] = &[
+        "permission denied",
+        "host key verification failed",
+        "no more authentication methods",
+        "too many authentication failures",
+        "remote host identification has changed",
+        "authentication failed",
+    ];
+    let stderr = stderr.to_lowercase();
+    stderr.is_empty() || LOGIN_FAILURES.iter().any(|f| stderr.contains(f))
+}
+
+/// Run a POSIX shell script on `host` via `ssh <destination> sh -s`, honoring
+/// `$WTM_SSH` and ControlMaster multiplexing just like `wtm::remote`.
+fn run_ssh_script(host: &Host, script: &str) -> Result<String, String> {
+    let program = ssh_program();
+    let mut cmd = Command::new(&program);
+    cmd.args(SSH_OPTIONS);
+    if ssh_mux_available() {
+        cmd.args(SSH_MUX_OPTIONS);
+    }
+    cmd.arg("--")
+        .arg(&host.destination)
+        .arg("sh -s")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|e| {
+        format!(
+            "{}: could not run {}: {e}",
+            host.name,
+            program.to_string_lossy()
+        )
+    })?;
+
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let script = script.to_owned();
+    let writer = std::thread::spawn(move || stdin.write_all(script.as_bytes()));
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("{}: {e}", host.name))?;
+    let _ = writer.join();
+
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let message = if output.status.code() == Some(255) && needs_login_hint(&stderr) {
+        format!(
+            "{} (wtm connects with BatchMode=yes: run `ssh {}` in a terminal once to accept the host key and check that key-based login works)",
+            if stderr.is_empty() {
+                "ssh failed"
+            } else {
+                &stderr
+            },
+            host.destination
+        )
+    } else if stderr.is_empty() {
+        format!("remote script failed with {}", output.status)
+    } else {
+        stderr
+    };
+    Err(format!("{}: {message}", host.name))
+}
+
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// Build a sizes-only POSIX shell script that runs `du -sk` over already-known
+/// worktree paths with bounded parallelism (4 jobs) WITHOUT re-running `find`
+/// or any git commands.
+fn sizes_only_script(paths: &[PathBuf]) -> String {
+    let args: Vec<String> = paths
+        .iter()
+        .map(|p| sh_quote(&p.to_string_lossy()))
+        .collect();
+    format!(
+        "echo\n\
+LC_ALL=C\n\
+export LC_ALL\n\
+tmp=$(mktemp -d \"${{TMPDIR:-/tmp}}/wtm-du.XXXXXX\") || exit 1\n\
+trap 'rm -rf \"$tmp\"' EXIT INT TERM\n\
+set -- {args}\n\
+i=0\n\
+running=0\n\
+for p in \"$@\"; do\n\
+  i=$((i + 1))\n\
+  (\n\
+    if [ -d \"$p\" ]; then\n\
+      kb=$(du -sk -- \"$p\" 2>/dev/null | cut -f1)\n\
+      if [ -n \"$kb\" ]; then\n\
+        printf 'S\\t%s\\t%s\\n' \"$kb\" \"$p\" > \"$tmp/$i\"\n\
+      fi\n\
+    fi\n\
+  ) &\n\
+  running=$((running + 1))\n\
+  if [ \"$running\" -ge 4 ]; then\n\
+    wait\n\
+    running=0\n\
+  fi\n\
+done\n\
+wait\n\
+for f in \"$tmp\"/*; do\n\
+  [ -f \"$f\" ] && cat \"$f\"\n\
+done\n",
+        args = args.join(" ")
+    )
+}
+
+fn parse_sizes_only(output: &str) -> HashMap<PathBuf, u64> {
+    let mut map = HashMap::new();
+    for line in output.lines() {
+        let Some(rest) = line.strip_prefix("S\t") else {
+            continue;
+        };
+        let Some((kb_str, path)) = rest.split_once('\t') else {
+            continue;
+        };
+        if let Ok(kb) = kb_str.trim().parse::<u64>() {
+            map.insert(PathBuf::from(path), kb.saturating_mul(1024));
+        }
+    }
+    map
+}
+
+/// Probe `du -sk` sizes over known worktree paths on `host` in one SSH round trip.
+fn scan_sizes_only(host: &Host, paths: &[PathBuf]) -> Result<HashMap<PathBuf, u64>, String> {
+    if paths.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let output = run_ssh_script(host, &sizes_only_script(paths))?;
+    Ok(parse_sizes_only(&output))
+}
+
+/// Merge probed sizes into `repos`, subtracting nested linked worktrees from
+/// their main worktree so they are not counted twice, then sort biggest first.
+fn apply_probed_sizes(repos: &mut [RemoteRepo], sizes_bytes: &HashMap<PathBuf, u64>) {
+    for repo in repos.iter_mut() {
+        for wt in &mut repo.worktrees {
+            if let Some(&bytes) = sizes_bytes.get(&wt.info.path) {
+                wt.size_bytes = Some(bytes);
+            }
+        }
+        if let Some(main_index) = repo.worktrees.iter().position(|w| w.info.is_main) {
+            let main_path = repo.worktrees[main_index].info.path.clone();
+            let nested: u64 = repo
+                .worktrees
+                .iter()
+                .filter(|w| !w.info.is_main && w.info.path.starts_with(&main_path))
+                .filter_map(|w| w.size_bytes)
+                .sum();
+            if let Some(size) = repo.worktrees[main_index].size_bytes.as_mut() {
+                *size = size.saturating_sub(nested);
+            }
+        }
+    }
+    remote::sort_by_size(repos);
+}
+
+/// Optimistically drop removed worktree paths from `repos` and re-sort.
+fn remove_paths_optimistically(repos: &mut [RemoteRepo], removed: &HashSet<PathBuf>) {
+    if removed.is_empty() {
+        return;
+    }
+    for repo in repos.iter_mut() {
+        repo.worktrees.retain(|w| !removed.contains(&w.info.path));
+    }
+    remote::sort_by_size(repos);
+}
+
+/// Build a single batched POSIX shell script removing worktrees across one or
+/// more repositories in ONE SSH round trip, preserving every safety check
+/// (HEAD-verified branch delete, conditional `--force` for missing dirs, and
+/// `git worktree prune` per touched repo).
+fn batch_remove_script(items: &[(&Path, &PruneCandidate)], force: bool) -> String {
+    let mut args = vec![sh_quote(if force { "--force" } else { "" })];
+    let mut unique_repos: Vec<&Path> = Vec::new();
+    for (repo_path, cand) in items {
+        if !unique_repos.contains(repo_path) {
+            unique_repos.push(*repo_path);
+        }
+        let branch = if cand.delete_branch {
+            cand.info.branch.as_deref().unwrap_or("")
+        } else {
+            ""
+        };
+        args.push(sh_quote(&repo_path.to_string_lossy()));
+        args.push(sh_quote(&cand.info.path.to_string_lossy()));
+        args.push(sh_quote(branch));
+        args.push(sh_quote(if cand.info.is_missing { "1" } else { "0" }));
+        args.push(sh_quote(cand.info.head.as_deref().unwrap_or("")));
+    }
+
+    let prune_cmds: String = unique_repos
+        .iter()
+        .map(|repo| {
+            format!(
+                "git -C {} worktree prune >/dev/null 2>&1\n",
+                sh_quote(&repo.to_string_lossy())
+            )
+        })
+        .collect();
+
+    format!(
+        "echo\n\
+LC_ALL=C\n\
+GIT_OPTIONAL_LOCKS=0\n\
+export LC_ALL GIT_OPTIONAL_LOCKS\n\
+command -v git >/dev/null 2>&1 || {{ echo \"git is not installed on this host\" >&2; exit 1; }}\n\
+oneline() {{ printf '%s' \"$1\" | tr '\\t\\n' '  '; }}\n\
+set -- {args}\n\
+flag=$1; shift 1\n\
+cd / || exit 1\n\
+while [ $# -ge 5 ]; do\n\
+  repo=$1; path=$2; branch=$3; missing=$4; head=$5; shift 5\n\
+  f=$flag\n\
+  if [ \"$missing\" = 1 ] && [ ! -e \"$path\" ]; then f=--force; fi\n\
+  if out=$(git -C \"$repo\" worktree remove $f -- \"$path\" 2>&1); then\n\
+    note=\n\
+    if [ -n \"$branch\" ]; then\n\
+      tip=$(git -C \"$repo\" rev-parse -q --verify \"refs/heads/$branch\" 2>/dev/null)\n\
+      case $tip in\n\
+        \"$head\"?*) same=$head ;;\n\
+        *) same= ;;\n\
+      esac\n\
+      if [ -z \"$same\" ]; then\n\
+        note=\"worktree removed, but branch $branch was kept: it changed since the scan\"\n\
+      elif ! out=$(git -C \"$repo\" branch -D -- \"$branch\" 2>&1); then\n\
+        note=\"worktree removed, but branch $branch was kept: $out\"\n\
+      fi\n\
+    fi\n\
+    printf 'OK\\t%s\\t%s\\n' \"$(oneline \"$note\")\" \"$path\"\n\
+  else\n\
+    printf 'ERR\\t%s\\t%s\\n' \"$(oneline \"$out\")\" \"$path\"\n\
+  fi\n\
+done\n\
+{prune_cmds}\
+exit 0\n",
+        args = args.join(" ")
+    )
+}
+
+fn parse_batch_remove(output: &str) -> Vec<RemoveOutcome> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut f = line.splitn(3, '\t');
+            let removed = match f.next()? {
+                "OK" => true,
+                "ERR" => false,
+                _ => return None,
+            };
+            let message = f.next()?.trim();
+            Some(RemoveOutcome {
+                path: PathBuf::from(f.next()?),
+                removed,
+                message: (!message.is_empty()).then(|| message.to_string()),
+            })
+        })
+        .collect()
+}
+
 /// A rescan's unsized pass would otherwise re-sort every repository by path
-/// for the ~20s the sized pass takes, then jump back; keep the previous
-/// sizes until fresh ones land.
+/// while sizes are being probed; keep the previous sizes until fresh ones land.
 fn carry_sizes(repos: &mut [RemoteRepo], previous: &[RemoteRepo]) {
     let known: HashMap<&Path, u64> = previous
         .iter()
@@ -189,38 +524,63 @@ fn with_sizes(
         .collect()
 }
 
-/// One `remove_worktrees` call per repository. A repository whose ssh call
-/// fails becomes a failure line; the rest still run.
+/// Remove every group's worktrees in ONE batched SSH call instead of 1 SSH
+/// call per repository.
 fn remove_groups(host: &Host, groups: &[RemovalGroup], force: bool) -> HostRemoveReport {
     let mut report = HostRemoveReport::default();
+
+    let mut linked_items: Vec<(&Path, &PruneCandidate, Option<u64>)> = Vec::new();
     for (repo_path, entries) in groups {
-        let targets: Vec<PruneCandidate> = entries.iter().map(|(c, _)| c.clone()).collect();
-        let outcomes = match remote::remove_worktrees(host, repo_path, &targets, force) {
-            Ok(outcomes) => outcomes,
-            Err(e) => {
-                report
-                    .failures
-                    .push(format!("{}: {e}", repo_path.display()));
-                continue;
-            }
-        };
-        for outcome in outcomes {
-            let entry = entries.iter().find(|(c, _)| c.info.path == outcome.path);
-            let name = entry.map_or_else(
-                || outcome.path.display().to_string(),
-                |(c, _)| c.info.display_name().to_string(),
-            );
-            if outcome.removed {
-                report.removed += 1;
-                report.freed += entry.and_then(|(_, size)| *size).unwrap_or(0);
-            }
-            match (outcome.removed, outcome.message) {
-                (_, Some(message)) => report.failures.push(format!("{name}: {message}")),
-                (false, None) => report.failures.push(format!("{name}: not removed")),
-                (true, None) => {}
+        for (cand, size) in entries {
+            if cand.info.is_main {
+                report.failures.push(format!(
+                    "{}: cannot remove the main worktree",
+                    cand.info.display_name()
+                ));
+            } else {
+                linked_items.push((repo_path.as_path(), cand, *size));
             }
         }
     }
+
+    if linked_items.is_empty() {
+        return report;
+    }
+
+    let script_items: Vec<(&Path, &PruneCandidate)> =
+        linked_items.iter().map(|(r, c, _)| (*r, *c)).collect();
+    let output = match run_ssh_script(host, &batch_remove_script(&script_items, force)) {
+        Ok(out) => out,
+        Err(e) => {
+            report.failures.push(e);
+            return report;
+        }
+    };
+    let reported = parse_batch_remove(&output);
+
+    for (_, cand, size) in linked_items {
+        let outcome = reported
+            .iter()
+            .find(|o| o.path == cand.info.path)
+            .cloned()
+            .unwrap_or_else(|| RemoveOutcome {
+                path: cand.info.path.clone(),
+                removed: false,
+                message: Some("the host did not report a result".to_string()),
+            });
+        let name = cand.info.display_name().to_string();
+        if outcome.removed {
+            report.removed += 1;
+            report.freed += size.unwrap_or(0);
+            report.removed_paths.insert(outcome.path);
+        }
+        match (outcome.removed, outcome.message) {
+            (_, Some(message)) => report.failures.push(format!("{name}: {message}")),
+            (false, None) => report.failures.push(format!("{name}: not removed")),
+            (true, None) => {}
+        }
+    }
+
     report
 }
 
@@ -248,25 +608,38 @@ impl WtmApp {
     // Selection and scanning
     // -------------------------------------------------------------
 
-    /// Show `host` in place of the worktree list and scan it.
+    /// Show `host` in place of the worktree list. When a cached scan is
+    /// available for the same host config, displays the cached rows and sizes
+    /// immediately (0ms) and triggers a background stale-while-revalidate
+    /// refresh so external CLI changes and unfinished sizing passes always
+    /// catch up.
     pub(super) fn select_host(&mut self, host: Host, cx: &mut Context<Self>) {
         if self.host.as_ref().is_some_and(|view| view.host == host) {
+            self.open_generation += 1;
             return;
         }
+        // Discard any in-flight async `open_repo` before switching to a host.
+        self.open_generation += 1;
         self.clear_active_repo(cx);
         self.dialog = None;
+        self.host_dialog = None;
         self.context_menu.close();
         self.context_menu_target = None;
-        // `scan_host` bumps `generation`, so a listing still in flight for
-        // the closed repository is dropped, and with it the `apply_rows`
-        // that would have cleared `loading`.
         self.loading = false;
-        self.host = Some(HostView::new(host));
+
+        let cached_view = self
+            .host_cache
+            .get(&host.name)
+            .filter(|cached| cached.host == host)
+            .map(HostView::from_cached);
+
+        self.host = Some(cached_view.unwrap_or_else(|| HostView::new(host)));
         self.scan_host(cx);
     }
 
-    /// Scan the shown host: a quick pass for the listing, then a second one
-    /// with `du` sizes, which can take tens of seconds on a real host.
+    /// Scan the shown host: Pass 1 discovers repos/worktrees/status without
+    /// `du`; Pass 2 runs a sizes-only SSH probe (`du -sk` over the known paths
+    /// in parallel) without re-running `find` or any git commands.
     pub(super) fn scan_host(&mut self, cx: &mut Context<Self>) {
         let Some(view) = self.host.as_mut() else {
             return;
@@ -285,45 +658,42 @@ impl WtmApp {
                     remote::scan(&quick_host, false).map_err(|e| e.to_string())
                 })
                 .await;
-            let applied = this
+            let paths_to_size = this
                 .update(cx, |this, cx| this.apply_scan(generation, quick, false, cx))
-                .unwrap_or(false);
-            if !applied {
+                .unwrap_or(None);
+            let Some(paths) = paths_to_size else {
                 return;
-            }
-            let sized = cx
-                .background_spawn(
-                    async move { remote::scan(&host, true).map_err(|e| e.to_string()) },
-                )
+            };
+            let sizes = cx
+                .background_spawn(async move { scan_sizes_only(&host, &paths) })
                 .await;
-            this.update(cx, |this, cx| this.apply_scan(generation, sized, true, cx))
+            this.update(cx, |this, cx| this.apply_host_sizes(generation, sizes, cx))
                 .ok();
         })
         .detach();
     }
 
-    /// Apply a finished scan. Returns whether the listing was applied, so
-    /// the caller knows whether the sized pass is still wanted.
+    /// Apply a finished Pass-1 scan. Returns the non-missing worktree paths
+    /// that need Pass-2 sizing, or `None` when no Pass-2 probe is needed (stale
+    /// generation, error, or already sized / no worktrees to measure).
     pub(super) fn apply_scan(
         &mut self,
         generation: u64,
         result: Result<Vec<RemoteRepo>, String>,
         sized: bool,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) -> Option<Vec<PathBuf>> {
         if generation != self.generation {
-            return false;
+            return None;
         }
-        let Some(view) = self.host.as_mut() else {
-            return false;
-        };
+        let view = self.host.as_mut()?;
         cx.notify();
         let mut repos = match result {
             Ok(repos) => repos,
             Err(e) => {
                 view.error = Some(e);
                 view.scanning = false;
-                return false;
+                return None;
             }
         };
         if !sized {
@@ -338,11 +708,68 @@ impl WtmApp {
                 .flat_map(|r| &r.worktrees)
                 .any(|w| &w.info.path == path)
         });
+        let paths_to_size: Vec<PathBuf> = if sized {
+            Vec::new()
+        } else {
+            repos
+                .iter()
+                .flat_map(|r| &r.worktrees)
+                .filter(|w| !w.info.is_missing)
+                .map(|w| w.info.path.clone())
+                .collect()
+        };
+        let done_sizing = sized || paths_to_size.is_empty();
         view.display_rows = flatten_host_repos(&repos);
-        view.repos = Some(repos);
-        view.sized = sized;
-        view.scanning = !sized;
-        true
+        view.repos = Some(repos.clone());
+        view.sized = done_sizing;
+        view.scanning = !done_sizing;
+        self.host_cache.insert(
+            view.host.name.clone(),
+            CachedHostScan {
+                host: view.host.clone(),
+                repos,
+                sized: done_sizing,
+            },
+        );
+        (!done_sizing).then_some(paths_to_size)
+    }
+
+    /// Apply a finished Pass-2 sizes-only probe into the shown host and cache.
+    fn apply_host_sizes(
+        &mut self,
+        generation: u64,
+        result: Result<HashMap<PathBuf, u64>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.generation {
+            return;
+        }
+        let Some(view) = self.host.as_mut() else {
+            return;
+        };
+        cx.notify();
+        match result {
+            Ok(sizes) => {
+                if let Some(repos) = view.repos.as_mut() {
+                    apply_probed_sizes(repos, &sizes);
+                    view.display_rows = flatten_host_repos(repos);
+                    self.host_cache.insert(
+                        view.host.name.clone(),
+                        CachedHostScan {
+                            host: view.host.clone(),
+                            repos: repos.clone(),
+                            sized: true,
+                        },
+                    );
+                }
+                view.sized = true;
+                view.scanning = false;
+            }
+            Err(e) => {
+                view.error = Some(e);
+                view.scanning = false;
+            }
+        }
     }
 
     pub(super) fn toggle_host_selection(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -389,6 +816,9 @@ impl WtmApp {
                     self.scan_host(cx);
                 } else {
                     self.select_host(host, cx);
+                    if self.host.as_ref().is_some_and(|v| !v.scanning) {
+                        self.scan_host(cx);
+                    }
                 }
             }
             "copy-destination" => {
@@ -414,6 +844,7 @@ impl WtmApp {
         match remote::forget_host(name) {
             Ok(_) => {
                 self.hosts = remote::load_hosts();
+                self.host_cache.remove(name);
                 if self
                     .host
                     .as_ref()
@@ -469,6 +900,7 @@ impl WtmApp {
             return;
         }
         self.hosts = remote::load_hosts();
+        self.host_cache.remove(&host.name);
         self.close_dialog(window, cx);
         self.select_host(host, cx);
     }
@@ -618,6 +1050,22 @@ impl WtmApp {
             .is_some_and(|view| view.host.name == host_name);
         if still_shown && matches!(self.host_dialog, Some(HostDialog::Confirm(_))) {
             self.host_dialog = None;
+        }
+
+        if !report.removed_paths.is_empty() {
+            if let Some(cached) = self.host_cache.get_mut(host_name) {
+                remove_paths_optimistically(&mut cached.repos, &report.removed_paths);
+            }
+            if still_shown {
+                if let Some(view) = self.host.as_mut() {
+                    if let Some(repos) = view.repos.as_mut() {
+                        remove_paths_optimistically(repos, &report.removed_paths);
+                        view.display_rows = flatten_host_repos(repos);
+                    }
+                    view.selected
+                        .retain(|path| !report.removed_paths.contains(path));
+                }
+            }
         }
 
         let mut parts = vec![format!(
@@ -1433,5 +1881,66 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn parse_sizes_only_ignores_banner_and_converts_kb_to_bytes() {
+        let out = "\nWelcome banner\nS\t42\t/srv/repo\nS\t10\t/srv/repo with spaces\n";
+        let map = parse_sizes_only(out);
+        assert_eq!(map.get(Path::new("/srv/repo")), Some(&(42 * 1024)));
+        assert_eq!(
+            map.get(Path::new("/srv/repo with spaces")),
+            Some(&(10 * 1024))
+        );
+    }
+
+    #[test]
+    fn apply_probed_sizes_subtracts_nested_worktrees_from_main() {
+        let mut repos = vec![repo(
+            "/srv/app",
+            vec![
+                worktree("/srv/app", true, None),
+                worktree("/srv/app/.claude/worktrees/agent", false, None),
+                worktree("/srv/app-sibling", false, None),
+            ],
+        )];
+        let probed = HashMap::from([
+            (PathBuf::from("/srv/app"), 1_000_000),
+            (PathBuf::from("/srv/app/.claude/worktrees/agent"), 400_000),
+            (PathBuf::from("/srv/app-sibling"), 200_000),
+        ]);
+        apply_probed_sizes(&mut repos, &probed);
+
+        let main = repos[0].worktrees.iter().find(|w| w.info.is_main).unwrap();
+        let nested = repos[0]
+            .worktrees
+            .iter()
+            .find(|w| w.info.path == Path::new("/srv/app/.claude/worktrees/agent"))
+            .unwrap();
+        assert_eq!(nested.size_bytes, Some(400_000));
+        assert_eq!(
+            main.size_bytes,
+            Some(600_000),
+            "nested worktree size must be subtracted from main so it is not double-counted"
+        );
+    }
+
+    #[test]
+    fn remove_paths_optimistically_drops_deleted_worktrees_immediately() {
+        let mut repos = vec![repo(
+            "/srv/app",
+            vec![
+                worktree("/srv/app", true, Some(500)),
+                worktree("/srv/app-a", false, Some(200)),
+                worktree("/srv/app-b", false, Some(100)),
+            ],
+        )];
+        remove_paths_optimistically(&mut repos, &HashSet::from([PathBuf::from("/srv/app-a")]));
+        let paths: Vec<&Path> = repos[0]
+            .worktrees
+            .iter()
+            .map(|w| w.info.path.as_path())
+            .collect();
+        assert_eq!(paths, [Path::new("/srv/app"), Path::new("/srv/app-b")]);
     }
 }

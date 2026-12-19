@@ -22,6 +22,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{div, px, svg, AnyElement, App, Div, Hsla, SharedString, Stateful};
@@ -75,6 +76,10 @@ pub struct FileBrowserState {
     /// Cached depth-first flattened visible tree, rebuilt only when `expanded`
     /// or `dirs` mutates so scrolling/repaints read `&[FlatFileRow]` in O(1).
     cached_rows: Vec<FlatFileRow>,
+    /// Cached per-worktree git status map (`rel_path -> FileStatus`), scanned
+    /// once per worktree and reused across every subsequent directory expansion
+    /// until invalidated by a reload or watcher event.
+    status_by_path: Option<Arc<HashMap<String, FileStatus>>>,
 }
 
 /// Owned, cached row of the flattened visible tree stored on
@@ -236,6 +241,38 @@ impl FileBrowserState {
 
     pub fn select_file(&mut self, rel_path: PathBuf) {
         self.selected_file = Some(rel_path);
+    }
+
+    /// Cached per-worktree git status map, if already scanned for this
+    /// worktree since the last invalidation.
+    pub fn status_by_path(&self) -> Option<Arc<HashMap<String, FileStatus>>> {
+        self.status_by_path.clone()
+    }
+
+    pub fn set_status_by_path(&mut self, map: Arc<HashMap<String, FileStatus>>) {
+        self.status_by_path = Some(map);
+    }
+
+    /// Drop cached status and loaded directory listings after a reload or
+    /// watcher change while preserving which directories the user expanded and
+    /// which file was selected.
+    pub fn invalidate(&mut self) {
+        self.status_by_path = None;
+        self.dirs.clear();
+        self.cached_rows.clear();
+    }
+
+    /// Remove any `DirState::Loading` entries whose background load tasks were
+    /// cancelled (e.g. rapid selection change away from this worktree) so
+    /// returning to the worktree re-requests them instead of staying stuck in
+    /// "Loading files…". Already-loaded and errored directories stay intact.
+    pub fn forget_pending_loads(&mut self) {
+        let before = self.dirs.len();
+        self.dirs
+            .retain(|_, state| !matches!(state, DirState::Loading));
+        if self.dirs.len() != before {
+            self.rebuild_flat_rows();
+        }
     }
 
     /// The root, plus every expanded directory, that has never been
@@ -708,6 +745,53 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn status_by_path_is_cached_across_expansions_and_cleared_on_invalidate() {
+        let mut state = FileBrowserState::default();
+        assert!(state.status_by_path().is_none());
+
+        let map = Arc::new(HashMap::from([(
+            "src/lib.rs".to_string(),
+            FileStatus::Modified,
+        )]));
+        state.set_status_by_path(map.clone());
+        state.toggle_expanded(PathBuf::from("src"));
+        state.set_loaded(PathBuf::new(), vec![entry("src", true, None)]);
+        state.select_file(PathBuf::from("src/lib.rs"));
+
+        assert!(Arc::ptr_eq(&state.status_by_path().unwrap(), &map));
+
+        // Invalidating drops status cache and directory listings, but preserves
+        // expansion and selection so re-entering Files tab restores user view.
+        state.invalidate();
+        assert!(state.status_by_path().is_none());
+        assert!(state.dir_state(Path::new("")).is_none());
+        assert!(state.is_expanded(Path::new("src")));
+        assert_eq!(state.selected_file(), Some(Path::new("src/lib.rs")));
+        assert_eq!(
+            state.dirs_needing_load(),
+            vec![PathBuf::new(), PathBuf::from("src")]
+        );
+    }
+
+    #[test]
+    fn forget_pending_loads_clears_only_loading_dirs_and_rebuilds_rows() {
+        let mut state = FileBrowserState::default();
+        state.set_loaded(PathBuf::new(), vec![entry("src", true, None)]);
+        state.toggle_expanded(PathBuf::from("src"));
+        state.set_loading(PathBuf::from("src"));
+        assert!(state.flat_rows()[0].dir.as_ref().unwrap().loading);
+
+        state.forget_pending_loads();
+        assert!(matches!(
+            state.dir_state(Path::new("")),
+            Some(DirState::Loaded(_))
+        ));
+        assert!(state.dir_state(Path::new("src")).is_none());
+        assert!(!state.flat_rows()[0].dir.as_ref().unwrap().loading);
+        assert_eq!(state.dirs_needing_load(), vec![PathBuf::from("src")]);
     }
 
     // ---------------- status_label ----------------

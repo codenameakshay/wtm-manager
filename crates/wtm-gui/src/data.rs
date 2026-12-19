@@ -7,28 +7,114 @@
 //! foreground.
 
 use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread;
 
 use wtm::commands::{add, open, prune, remove};
 use wtm::config::{self, Config};
 use wtm::gitcmd;
-use wtm::model::WorktreeInfo;
+use wtm::model::{WorktreeInfo, WorktreeStatus};
 use wtm::repo::{self, RepoContext};
 use wtm::setup::SetupEvent;
-use wtm::worktree::{self, ListOptions, WorktreeDetails};
+use wtm::worktree::{self, CommitLine, ListOptions, WorktreeDetails};
 
-/// A repository the app has open: its resolved context plus the merged
-/// configuration for it. Both are cheap value types, so this is cloned into
-/// background tasks freely.
+/// Cached remote URL templates resolved once when opening a repository so
+/// right-click context menus and "Open on Remote" never open `git2::Repository`
+/// on the UI thread.
+#[derive(Clone, Default)]
+pub struct RemoteUrlCache {
+    /// `remote_name -> https://host/owner/repo` base URL.
+    remote_bases: HashMap<String, String>,
+    /// `local_branch_name -> remote_name` from `branch.<name>.remote`.
+    branch_remotes: HashMap<String, String>,
+}
+
+impl RemoteUrlCache {
+    fn from_repo(git_repo: &git2::Repository) -> Self {
+        let mut remote_bases = HashMap::new();
+        if let Ok(remotes) = git_repo.remotes() {
+            for name in remotes.iter().filter_map(|r| r.ok().flatten()) {
+                if let Ok(remote) = git_repo.find_remote(name) {
+                    if let Ok(url) = remote.url() {
+                        if let Some(base) = remote_url_to_https_base(url) {
+                            remote_bases.insert(name.to_string(), base);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut branch_remotes = HashMap::new();
+        if let Ok(cfg) = git_repo.config() {
+            if let Ok(mut entries) = cfg.entries(Some(r"^branch\..*\.remote$")) {
+                while let Some(entry) = entries.next() {
+                    let Ok(entry) = entry else { continue };
+                    let (Ok(key), Ok(val)) = (entry.name(), entry.value()) else {
+                        continue;
+                    };
+                    if let Some(branch) = key
+                        .strip_prefix("branch.")
+                        .and_then(|s| s.strip_suffix(".remote"))
+                    {
+                        branch_remotes.insert(branch.to_string(), val.to_string());
+                    }
+                }
+            }
+        }
+
+        Self {
+            remote_bases,
+            branch_remotes,
+        }
+    }
+
+    /// Resolve a browsable URL for `branch` purely in memory.
+    pub fn branch_url(&self, branch: &str) -> Option<String> {
+        let base = self
+            .branch_remotes
+            .get(branch)
+            .and_then(|remote| self.remote_bases.get(remote))
+            .or_else(|| self.remote_bases.get("origin"))?;
+        Some(branch_url_for_host(base, branch))
+    }
+}
+
+/// A repository the app has open: its resolved context, merged configuration,
+/// and cheap metadata cached once on open (`default_base`, `remote_urls`) so
+/// listings and right-click context menus avoid redundant `open_main()` calls.
 #[derive(Clone)]
 pub struct OpenRepo {
     pub ctx: RepoContext,
     pub config: Config,
+    /// Resolved default base for merged detection (configured `default_base`,
+    /// or `origin/HEAD` / `origin/main` / `origin/master` if present).
+    pub default_base: Option<String>,
+    /// Cached remote base URLs and branch->remote mappings.
+    pub remote_urls: RemoteUrlCache,
 }
 
 impl OpenRepo {
+    /// Construct an `OpenRepo` by opening the main repository once to populate
+    /// cached metadata (`default_base` and `remote_urls`).
+    pub(crate) fn from_ctx_and_config(ctx: RepoContext, config: Config) -> Self {
+        let (default_base, remote_urls) = match ctx.open_main() {
+            Ok(main_repo) => (
+                worktree::effective_default_base(&main_repo, config.default_base.as_deref()),
+                RemoteUrlCache::from_repo(&main_repo),
+            ),
+            Err(_) => (config.default_base.clone(), RemoteUrlCache::default()),
+        };
+        Self {
+            ctx,
+            config,
+            default_base,
+            remote_urls,
+        }
+    }
+
     /// Display name of the repository (its main working tree's directory).
     pub fn name(&self) -> &str {
         &self.ctx.repo_name
@@ -37,6 +123,11 @@ impl OpenRepo {
     /// Absolute path of the main working tree.
     pub fn path(&self) -> &Path {
         &self.ctx.main_root
+    }
+
+    /// Pure in-memory browsable remote URL for `branch`.
+    pub fn remote_branch_url(&self, branch: &str) -> Option<String> {
+        self.remote_urls.branch_url(branch)
     }
 }
 
@@ -48,7 +139,19 @@ impl OpenRepo {
 pub fn open_repo(path: &Path) -> Result<OpenRepo, String> {
     let ctx = repo::discover(Some(path)).map_err(|e| e.to_string())?;
     let config = config::load(&ctx.main_root).map_err(|e| e.to_string())?;
-    Ok(OpenRepo { ctx, config })
+    Ok(OpenRepo::from_ctx_and_config(ctx, config))
+}
+
+/// Re-read cached repository metadata (`default_base` and `remote_urls`) after
+/// an operation like `git fetch` that may have created or updated remotes.
+pub fn refresh_repo_metadata(repo: &OpenRepo) -> (Option<String>, RemoteUrlCache) {
+    match repo.ctx.open_main() {
+        Ok(main_repo) => (
+            worktree::effective_default_base(&main_repo, repo.config.default_base.as_deref()),
+            RemoteUrlCache::from_repo(&main_repo),
+        ),
+        Err(_) => (repo.default_base.clone(), repo.remote_urls.clone()),
+    }
 }
 
 /// Resolve the repository containing the current working directory, if any.
@@ -60,22 +163,209 @@ pub fn open_repo_from_cwd() -> Option<OpenRepo> {
 
 /// List worktrees for a repository.
 ///
-/// `with_status` drives the expensive part (dirty/ahead/behind/merged). The
-/// app loads without status first so the table paints immediately, then loads
-/// again with status — the same two-pass strategy the TUI uses.
+/// `with_status` drives the expensive part (dirty/ahead/behind/merged). Uses
+/// `repo.default_base` cached on open so this opens the main repository only
+/// once instead of twice.
 pub fn list_worktrees(repo: &OpenRepo, with_status: bool) -> Result<Vec<WorktreeInfo>, String> {
     let base = if with_status {
-        worktree::listing_base(&repo.ctx, repo.config.default_base.as_deref())
-            .map_err(|e| e.to_string())?
+        repo.default_base.clone()
     } else {
         None
     };
     worktree::list(&repo.ctx, &ListOptions { with_status, base }).map_err(|e| e.to_string())
 }
 
+/// Refresh cached repository metadata (`default_base`, `remote_urls`) and run
+/// a full with-status listing using the freshly resolved `default_base`.
+/// Executed on the background listing thread during full reloads so CLI
+/// `git fetch`, `git remote set-url`, or `git push -u` changes take effect
+/// without opening git on the UI thread.
+pub fn list_worktrees_refreshing_metadata(
+    repo: &OpenRepo,
+) -> (
+    Result<Vec<WorktreeInfo>, String>,
+    (Option<String>, RemoteUrlCache),
+) {
+    let (default_base, remote_urls) = refresh_repo_metadata(repo);
+    let rows = worktree::list(
+        &repo.ctx,
+        &ListOptions {
+            with_status: true,
+            base: default_base.clone(),
+        },
+    )
+    .map_err(|e| e.to_string());
+    (rows, (default_base, remote_urls))
+}
+
+/// Recompute status for a single worktree in O(1) without scanning the rest
+/// of the repository. Used by the watcher's targeted `WorktreeDirty` refresh.
+pub fn refresh_worktree_status(repo: &OpenRepo, row: &WorktreeInfo) -> Option<WorktreeStatus> {
+    if row.is_missing {
+        return None;
+    }
+    let wt_repo = git2::Repository::open(&row.path).ok()?;
+    let dirty_count = wt_repo
+        .statuses(Some(&mut worktree::dirty_status_options()))
+        .ok()?
+        .len();
+    let dirty = dirty_count > 0;
+
+    let mut ahead = None;
+    let mut behind = None;
+    let mut upstream_gone = false;
+    let mut tip: Option<git2::Oid> = None;
+
+    if let Some(name) = row.branch.as_deref() {
+        if let Ok(local) = wt_repo.find_branch(name, git2::BranchType::Local) {
+            tip = local.get().target();
+            if let Ok(upstream) = local.upstream() {
+                if let (Some(local_oid), Some(upstream_oid)) = (tip, upstream.get().target()) {
+                    if let Ok((a, b)) = wt_repo.graph_ahead_behind(local_oid, upstream_oid) {
+                        ahead = Some(a);
+                        behind = Some(b);
+                    }
+                }
+            }
+            upstream_gone = worktree::upstream_gone(&wt_repo, &local);
+        }
+    }
+
+    if tip.is_none() {
+        tip = wt_repo
+            .head()
+            .ok()
+            .and_then(|h| h.peel_to_commit().ok())
+            .map(|c| c.id());
+    }
+
+    let merged = if row.is_main {
+        false
+    } else if let Some(prev) = &row.status {
+        // Working-tree dirty changes do not change commit ancestry; if a
+        // previous status already computed `merged`, reuse it unless HEAD
+        // tip actually changed.
+        let head_unchanged = row
+            .head
+            .as_deref()
+            .zip(tip)
+            .is_some_and(|(h, oid)| oid.to_string().starts_with(h));
+        if head_unchanged {
+            prev.merged
+        } else {
+            compute_merged_for_tip(repo, &wt_repo, row.branch.as_deref(), tip)
+        }
+    } else {
+        compute_merged_for_tip(repo, &wt_repo, row.branch.as_deref(), tip)
+    };
+
+    Some(WorktreeStatus {
+        dirty,
+        dirty_count,
+        ahead,
+        behind,
+        upstream_gone,
+        merged,
+    })
+}
+
+fn compute_merged_for_tip(
+    repo: &OpenRepo,
+    wt_repo: &git2::Repository,
+    branch: Option<&str>,
+    tip: Option<git2::Oid>,
+) -> bool {
+    let Some(tip_oid) = tip else {
+        return false;
+    };
+    let Ok(main_repo) = repo.ctx.open_main() else {
+        return false;
+    };
+    let (base_oid, base_names) = if let Some(spec) = repo.default_base.as_deref() {
+        let Ok((oid, reference)) = worktree::resolve_base_commit(&main_repo, spec) else {
+            return false;
+        };
+        let mut names = vec![spec.to_string()];
+        if let Some(short) = reference.as_ref().and_then(|r| r.shorthand().ok()) {
+            if short != spec {
+                names.push(short.to_string());
+            }
+        }
+        (oid, names)
+    } else {
+        let Ok(head) = main_repo.head() else {
+            return false;
+        };
+        let Some(oid) = head.peel_to_commit().ok().map(|c| c.id()) else {
+            return false;
+        };
+        let mut names = Vec::new();
+        if head.is_branch() {
+            if let Ok(short) = head.shorthand() {
+                names.push(short.to_string());
+            }
+        }
+        (oid, names)
+    };
+
+    let is_base_itself = branch.is_some_and(|name| base_names.iter().any(|n| n == name));
+    if is_base_itself {
+        return false;
+    }
+    tip_oid == base_oid
+        || wt_repo
+            .graph_descendant_of(base_oid, tip_oid)
+            .unwrap_or(false)
+}
+
+/// Detail-pane data (recent commits, upstream, dirty count) for one worktree.
+/// When `known_dirty_count` is `Some(n)` (already computed by the worktree
+/// status pass), skips the expensive `repo.statuses()` walk completely.
+pub fn worktree_details_with_known_dirty(
+    path: &Path,
+    known_dirty_count: Option<usize>,
+) -> Option<WorktreeDetails> {
+    let Some(dirty_count) = known_dirty_count else {
+        return worktree::details(path);
+    };
+    let repo = git2::Repository::open(path).ok()?;
+
+    let upstream = repo
+        .head()
+        .ok()
+        .filter(|h| h.is_branch())
+        .and_then(|h| h.shorthand().ok().map(str::to_owned))
+        .and_then(|name| repo.find_branch(&name, git2::BranchType::Local).ok())
+        .and_then(|b| b.upstream().ok())
+        .and_then(|u| u.name().ok().flatten().map(str::to_owned));
+
+    let mut commits = Vec::new();
+    if let Ok(mut walk) = repo.revwalk() {
+        if walk.push_head().is_ok() {
+            commits = walk
+                .take(10)
+                .filter_map(|oid| oid.ok())
+                .filter_map(|oid| repo.find_commit(oid).ok())
+                .map(|c| CommitLine {
+                    id: fast_short_id(c.id()),
+                    summary: c.summary().ok().flatten().unwrap_or("").to_string(),
+                })
+                .collect();
+        }
+    }
+
+    Some(WorktreeDetails {
+        upstream,
+        dirty_files: Vec::new(),
+        dirty_total: Some(dirty_count),
+        commits,
+    })
+}
+
 /// Detail-pane data (recent commits, upstream, remote) for one worktree.
+#[allow(dead_code)]
 pub fn worktree_details(path: &Path) -> Option<WorktreeDetails> {
-    worktree::details(path)
+    worktree_details_with_known_dirty(path, None)
 }
 
 /// Create a worktree for `branch`, reporting post-create setup progress
@@ -466,17 +756,149 @@ pub struct BranchInfo {
     pub upstream_gone: bool,
 }
 
+/// Combined result of the unified create-dialog branch and base-ref walk.
+#[derive(Debug, Clone)]
+pub struct CreateDialogRefs {
+    pub branches: Vec<BranchInfo>,
+    pub base_refs: Vec<RefInfo>,
+}
+
+/// Fast 7-char hex prefix of a commit OID without running an ODB uniqueness
+/// scan per branch.
+fn fast_short_id(oid: git2::Oid) -> String {
+    let full = oid.to_string();
+    full.get(..7).unwrap_or(&full).to_string()
+}
+
+/// Walk local and remote-tracking branches ONCE to produce both the branch
+/// picker (`BranchInfo`) and the base-ref picker (`RefInfo`) for `⌘N`.
+///
+/// Reuses `checked_out_branches` and `current_branch` already held in
+/// `WtmApp::rows`, avoiding a redundant `worktree::list` and reading commit
+/// summary/short-id directly from `branch.get().peel_to_commit()` instead of
+/// running N `revparse_single` + `short_id` ODB prefix scans.
+pub fn list_create_dialog_refs(
+    repo: &OpenRepo,
+    checked_out_branches: &HashSet<String>,
+    current_branch: Option<&str>,
+) -> Result<CreateDialogRefs, String> {
+    let git_repo = repo.ctx.open_main().map_err(|e| e.to_string())?;
+
+    let checked_out_elsewhere: HashSet<String> = checked_out_branches
+        .iter()
+        .filter(|name| current_branch != Some(name.as_str()))
+        .cloned()
+        .collect();
+
+    let mut local_names: HashSet<String> = HashSet::new();
+    let mut locals: Vec<BranchInfo> = Vec::new();
+    let mut raw_refs: Vec<RawRef> = Vec::new();
+
+    for entry in git_repo
+        .branches(Some(git2::BranchType::Local))
+        .map_err(|e| e.to_string())?
+    {
+        let (branch, _) = entry.map_err(|e| e.to_string())?;
+        let Some(name) = branch.name().map_err(|e| e.to_string())?.map(str::to_owned) else {
+            continue; // Not a valid UTF-8 ref name; nothing sane to show.
+        };
+        let upstream_gone = worktree::upstream_gone(&git_repo, &branch);
+        let (subject, short_id) = branch_commit_info(&branch);
+        local_names.insert(name.clone());
+        locals.push(BranchInfo {
+            is_checked_out: checked_out_branches.contains(&name),
+            name: name.clone(),
+            from_remote: None,
+            upstream_gone,
+        });
+        raw_refs.push(RawRef {
+            name,
+            remote: None,
+            subject,
+            short_id,
+        });
+    }
+    locals.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut remotes: Vec<BranchInfo> = Vec::new();
+    for entry in git_repo
+        .branches(Some(git2::BranchType::Remote))
+        .map_err(|e| e.to_string())?
+    {
+        let (branch, _) = entry.map_err(|e| e.to_string())?;
+        let Some(full_name) = branch.name().map_err(|e| e.to_string())?.map(str::to_owned) else {
+            continue;
+        };
+        let Some((remote, short)) = full_name.split_once('/') else {
+            continue; // Not `<remote>/<name>` shaped; skip rather than guess.
+        };
+        if short == "HEAD" {
+            continue; // The remote's symbolic HEAD pointer, not a real branch.
+        }
+        let (subject, short_id) = branch_commit_info(&branch);
+        raw_refs.push(RawRef {
+            name: full_name.clone(),
+            remote: Some(remote.to_string()),
+            subject,
+            short_id,
+        });
+        if !local_names.contains(short) {
+            remotes.push(BranchInfo {
+                name: short.to_string(),
+                from_remote: Some(full_name),
+                // Branches actually checked out are local and were skipped
+                // above, so every row that reaches here is not checked out.
+                is_checked_out: false,
+                upstream_gone: false,
+            });
+        }
+    }
+    remotes.sort_by(|a, b| a.name.cmp(&b.name).then(a.from_remote.cmp(&b.from_remote)));
+    locals.extend(remotes);
+
+    let default_base = repo.config.default_base.as_deref();
+    let mut base_refs = assemble_ref_order(
+        raw_refs,
+        current_branch,
+        &checked_out_elsewhere,
+        default_base,
+    );
+
+    // Fill commit info only for any synthesized entry (at most one, e.g.
+    // literal "HEAD" when `default_base` is unset).
+    for r in &mut base_refs {
+        if r.short_id.is_none() && r.subject.is_none() {
+            let (subject, short_id) = commit_info(&git_repo, &r.name);
+            r.subject = subject;
+            r.short_id = short_id;
+        }
+    }
+
+    Ok(CreateDialogRefs {
+        branches: locals,
+        base_refs,
+    })
+}
+
+/// Extract commit summary + fast 7-char short id directly from a `git2::Branch`
+/// without calling `revparse_single` or scanning the ODB.
+fn branch_commit_info(branch: &git2::Branch<'_>) -> (Option<String>, Option<String>) {
+    let Ok(commit) = branch.get().peel_to_commit() else {
+        return (None, None);
+    };
+    let subject = commit.summary().ok().flatten().map(str::to_owned);
+    let short_id = Some(fast_short_id(commit.id()));
+    (subject, short_id)
+}
+
 /// Branches available to create a worktree from: local branches first
 /// (alphabetical), then remote-tracking branches (alphabetical, remote
 /// prefix stripped from the display name, `<remote>/HEAD` excluded, and any
 /// short name already covered by a local branch removed). Remote-only rows
 /// keep the full tracking ref in [`BranchInfo::from_remote`] so a picker
 /// click can create the local branch from that tip, not from `default_base`.
+#[allow(dead_code)]
 pub fn list_branches(repo: &OpenRepo) -> Result<Vec<BranchInfo>, String> {
-    let git_repo = repo.ctx.open_main().map_err(|e| e.to_string())?;
-
-    // Branches checked out in some worktree right now, so the picker can
-    // flag entries that `wtm add` would refuse with `BranchInUse`.
     let checked_out: HashSet<String> = worktree::list(
         &repo.ctx,
         &ListOptions {
@@ -488,60 +910,7 @@ pub fn list_branches(repo: &OpenRepo) -> Result<Vec<BranchInfo>, String> {
     .into_iter()
     .filter_map(|info| info.branch)
     .collect();
-
-    let mut local_names: HashSet<String> = HashSet::new();
-    let mut locals: Vec<BranchInfo> = Vec::new();
-    let local_branches = git_repo
-        .branches(Some(git2::BranchType::Local))
-        .map_err(|e| e.to_string())?;
-    for entry in local_branches {
-        let (branch, _) = entry.map_err(|e| e.to_string())?;
-        let Some(name) = branch.name().map_err(|e| e.to_string())?.map(str::to_owned) else {
-            continue; // Not a valid UTF-8 ref name; nothing sane to show.
-        };
-        let upstream_gone = worktree::upstream_gone(&git_repo, &branch);
-        local_names.insert(name.clone());
-        locals.push(BranchInfo {
-            is_checked_out: checked_out.contains(&name),
-            name,
-            from_remote: None,
-            upstream_gone,
-        });
-    }
-    locals.sort_by(|a, b| a.name.cmp(&b.name));
-
-    let mut remotes: Vec<BranchInfo> = Vec::new();
-    let remote_branches = git_repo
-        .branches(Some(git2::BranchType::Remote))
-        .map_err(|e| e.to_string())?;
-    for entry in remote_branches {
-        let (branch, _) = entry.map_err(|e| e.to_string())?;
-        let Some(full_name) = branch.name().map_err(|e| e.to_string())?.map(str::to_owned) else {
-            continue;
-        };
-        let Some((_remote, short)) = full_name.split_once('/') else {
-            continue; // Not `<remote>/<name>` shaped; skip rather than guess.
-        };
-        if short == "HEAD" {
-            continue; // The remote's symbolic HEAD pointer, not a real branch.
-        }
-        if local_names.contains(short) {
-            continue; // Already represented by its local branch.
-        }
-        let short = short.to_string();
-        remotes.push(BranchInfo {
-            name: short,
-            from_remote: Some(full_name),
-            // Branches actually checked out are local and were `continue`d
-            // above, so every row that reaches here is not checked out.
-            is_checked_out: false,
-            upstream_gone: false,
-        });
-    }
-    remotes.sort_by(|a, b| a.name.cmp(&b.name).then(a.from_remote.cmp(&b.from_remote)));
-
-    locals.extend(remotes);
-    Ok(locals)
+    list_create_dialog_refs(repo, &checked_out, None).map(|r| r.branches)
 }
 
 /// Delete a local branch, refusing the repo's protected branches (mirrors
@@ -604,12 +973,8 @@ pub struct RefInfo {
 ///
 /// `current_worktree` is the worktree the dialog was opened from, if known;
 /// its checked-out branch (if any) becomes the `Current` entry.
+#[allow(dead_code)]
 pub fn list_refs(repo: &OpenRepo, current_worktree: Option<&Path>) -> Result<Vec<RefInfo>, String> {
-    let git_repo = repo.ctx.open_main().map_err(|e| e.to_string())?;
-
-    // One `worktree::list` call tells us both which branch is checked out
-    // in `current_worktree` and which branches are checked out in some
-    // OTHER worktree (`wtm add` would refuse those — `RefKind::Worktree`).
     let worktrees = worktree::list(
         &repo.ctx,
         &ListOptions {
@@ -620,64 +985,17 @@ pub fn list_refs(repo: &OpenRepo, current_worktree: Option<&Path>) -> Result<Vec
     .map_err(|e| e.to_string())?;
     let current_canon = current_worktree.map(repo::canonicalize_lossy);
     let mut current_branch: Option<String> = None;
-    let mut checked_out_elsewhere: HashSet<String> = HashSet::new();
+    let mut checked_out: HashSet<String> = HashSet::new();
     for w in &worktrees {
         if current_canon.as_deref() == Some(w.path.as_path()) {
             current_branch = w.branch.clone();
-        } else if let Some(name) = &w.branch {
-            checked_out_elsewhere.insert(name.clone());
+        }
+        if let Some(name) = &w.branch {
+            checked_out.insert(name.clone());
         }
     }
 
-    let mut refs: Vec<RawRef> = Vec::new();
-    for entry in git_repo
-        .branches(Some(git2::BranchType::Local))
-        .map_err(|e| e.to_string())?
-    {
-        let (branch, _) = entry.map_err(|e| e.to_string())?;
-        let Some(name) = branch.name().map_err(|e| e.to_string())?.map(str::to_owned) else {
-            continue; // Not a valid UTF-8 ref name; nothing sane to show.
-        };
-        refs.push(RawRef { name, remote: None });
-    }
-    for entry in git_repo
-        .branches(Some(git2::BranchType::Remote))
-        .map_err(|e| e.to_string())?
-    {
-        let (branch, _) = entry.map_err(|e| e.to_string())?;
-        let Some(full_name) = branch.name().map_err(|e| e.to_string())?.map(str::to_owned) else {
-            continue;
-        };
-        let Some((remote, short)) = full_name.split_once('/') else {
-            continue; // Not `<remote>/<name>` shaped; skip rather than guess.
-        };
-        if short == "HEAD" {
-            continue; // The remote's symbolic HEAD pointer, not a real branch.
-        }
-        refs.push(RawRef {
-            name: format!("{remote}/{short}"),
-            remote: Some(remote.to_string()),
-        });
-    }
-
-    let default_base = repo.config.default_base.as_deref();
-    let mut ordered = assemble_ref_order(
-        refs,
-        current_branch.as_deref(),
-        &checked_out_elsewhere,
-        default_base,
-    );
-
-    // Subject + short id are best-effort dressing, not identity: a ref that
-    // fails to resolve (e.g. the synthetic "HEAD" entry on a repo with no
-    // commits yet) still keeps its place in the list.
-    for r in &mut ordered {
-        let (subject, short_id) = commit_info(&git_repo, &r.name);
-        r.subject = subject;
-        r.short_id = short_id;
-    }
-
-    Ok(ordered)
+    list_create_dialog_refs(repo, &checked_out, current_branch.as_deref()).map(|r| r.base_refs)
 }
 
 /// One candidate ref gathered from git, before kind-assignment and ordering.
@@ -688,16 +1006,27 @@ struct RawRef {
     name: String,
     /// `None` for a local branch, `Some(remote)` for a remote-tracking one.
     remote: Option<String>,
+    subject: Option<String>,
+    short_id: Option<String>,
 }
 
 /// A `RefInfo` with only `name`/`kind` filled in — what
-/// [`assemble_ref_order`] can produce without touching git.
+/// [`assemble_ref_order`] can produce for synthetic entries.
 fn bare_ref(name: String, kind: RefKind) -> RefInfo {
     RefInfo {
         name,
         kind,
         subject: None,
         short_id: None,
+    }
+}
+
+fn ref_with_meta(r: RawRef, kind: RefKind) -> RefInfo {
+    RefInfo {
+        name: r.name,
+        kind,
+        subject: r.subject,
+        short_id: r.short_id,
     }
 }
 
@@ -713,9 +1042,7 @@ fn bare_ref(name: String, kind: RefKind) -> RefInfo {
 /// get created — this is the common case, since an unset `default_base`
 /// resolves to the literal name `"HEAD"`, which is never itself a branch.
 ///
-/// Pure: no git access, so this is unit tested directly. [`list_refs`] is
-/// the git-facing wrapper that gathers `refs`, resolves `subject`/`short_id`
-/// per entry, and calls this.
+/// Pure: no git access, so this is unit tested directly.
 fn assemble_ref_order(
     refs: Vec<RawRef>,
     current_branch: Option<&str>,
@@ -730,12 +1057,12 @@ fn assemble_ref_order(
     let mut other_remotes: Vec<RefInfo> = Vec::new();
 
     for r in refs {
-        match r.remote {
+        match &r.remote {
             None if current_branch == Some(r.name.as_str()) => {
-                current_entry = Some(bare_ref(r.name, RefKind::Current));
+                current_entry = Some(ref_with_meta(r, RefKind::Current));
             }
             None if default_entry.is_none() && r.name == default_name => {
-                default_entry = Some(bare_ref(r.name, RefKind::Default));
+                default_entry = Some(ref_with_meta(r, RefKind::Default));
             }
             None => {
                 let kind = if checked_out_elsewhere.contains(&r.name) {
@@ -743,13 +1070,14 @@ fn assemble_ref_order(
                 } else {
                     RefKind::Local
                 };
-                other_locals.push(bare_ref(r.name, kind));
+                other_locals.push(ref_with_meta(r, kind));
             }
             Some(_) if default_entry.is_none() && r.name == default_name => {
-                default_entry = Some(bare_ref(r.name, RefKind::Default));
+                default_entry = Some(ref_with_meta(r, RefKind::Default));
             }
             Some(remote) => {
-                other_remotes.push(bare_ref(r.name, RefKind::Remote { remote }));
+                let remote = remote.clone();
+                other_remotes.push(ref_with_meta(r, RefKind::Remote { remote }));
             }
         }
     }
@@ -775,9 +1103,8 @@ fn assemble_ref_order(
 }
 
 /// Best-effort commit subject + short id for `refname`, resolved via
-/// `revparse_single`. `(None, None)` for anything that doesn't resolve to a
-/// commit (unborn HEAD, a stale ref, ...) rather than failing the listing —
-/// these fields are secondary-line dressing for the picker, not identity.
+/// `revparse_single` with fast 7-char hex. Used only for synthesized refs
+/// (like `"HEAD"` when `default_base` is unset).
 fn commit_info(repo: &git2::Repository, refname: &str) -> (Option<String>, Option<String>) {
     let Ok(obj) = repo.revparse_single(refname) else {
         return (None, None);
@@ -786,7 +1113,7 @@ fn commit_info(repo: &git2::Repository, refname: &str) -> (Option<String>, Optio
         return (None, None);
     };
     let subject = commit.summary().ok().flatten().map(str::to_owned);
-    let short_id = worktree::short_id(repo, commit.id());
+    let short_id = Some(fast_short_id(commit.id()));
     (subject, short_id)
 }
 
@@ -819,35 +1146,25 @@ pub struct FileEntry {
     pub status: Option<FileStatus>,
 }
 
-/// List one directory level inside `worktree` (not recursive — a file
-/// browser expands lazily; walking the whole tree up front is exactly what
-/// makes that slow on a big repo).
-pub fn list_files(worktree: &Path, rel_dir: &Path) -> Result<Vec<FileEntry>, String> {
-    if escapes_worktree(rel_dir) {
-        return Err(format!("'{}' escapes the worktree", rel_dir.display()));
-    }
-
+/// Scan `worktree`'s git status once and index it by relative path so
+/// expanding N directories in [`crate::file_browser::FileBrowserState`] runs
+/// 1 status scan instead of N.
+pub fn worktree_file_statuses(worktree: &Path) -> Result<HashMap<String, FileStatus>, String> {
     let repo = git2::Repository::open(worktree).map_err(|e| e.to_string())?;
-    let dir = worktree.join(rel_dir);
-
-    // One `statuses` call for the whole worktree, indexed by path below —
-    // not one call per file, which would be O(n) status walks for an
-    // n-entry directory.
     let mut status_opts = git2::StatusOptions::new();
     status_opts
         .include_untracked(true)
         // A wholly-new directory then shows up as ONE status entry (path
         // ending in `/`) instead of one per file inside it, which is
-        // exactly the granularity a one-level-at-a-time browser wants (we
-        // don't display those nested files until the user expands the
-        // directory) and is cheaper besides.
+        // exactly the granularity a one-level-at-a-time browser wants and
+        // is cheaper besides.
         .recurse_untracked_dirs(false)
         .include_ignored(false)
         .exclude_submodules(true);
     let statuses = repo
         .statuses(Some(&mut status_opts))
         .map_err(|e| e.to_string())?;
-    let status_by_path: HashMap<String, FileStatus> = statuses
+    Ok(statuses
         .iter()
         .filter_map(|e| {
             // Untracked directories are keyed with a trailing slash
@@ -857,8 +1174,32 @@ pub fn list_files(worktree: &Path, rel_dir: &Path) -> Result<Vec<FileEntry>, Str
             let status = file_status_from_git(e.status())?;
             Some((path, status))
         })
-        .collect();
+        .collect())
+}
 
+/// List one directory level inside `worktree` reusing a precomputed
+/// `status_by_path` map from [`worktree_file_statuses`]. Avoids re-running
+/// `repo.statuses()` on every directory expansion.
+pub fn list_files_with_statuses(
+    worktree: &Path,
+    rel_dir: &Path,
+    status_by_path: &HashMap<String, FileStatus>,
+) -> Result<Vec<FileEntry>, String> {
+    if escapes_worktree(rel_dir) {
+        return Err(format!("'{}' escapes the worktree", rel_dir.display()));
+    }
+
+    let repo = git2::Repository::open(worktree).map_err(|e| e.to_string())?;
+    list_files_in_open_repo(&repo, worktree, rel_dir, status_by_path)
+}
+
+fn list_files_in_open_repo(
+    repo: &git2::Repository,
+    worktree: &Path,
+    rel_dir: &Path,
+    status_by_path: &HashMap<String, FileStatus>,
+) -> Result<Vec<FileEntry>, String> {
+    let dir = worktree.join(rel_dir);
     let read_dir =
         std::fs::read_dir(&dir).map_err(|e| format!("could not list '{}': {e}", dir.display()))?;
 
@@ -902,6 +1243,71 @@ pub fn list_files(worktree: &Path, rel_dir: &Path) -> Result<Vec<FileEntry>, Str
 
     sort_file_entries(&mut entries);
     Ok(entries)
+}
+
+/// Result of listing one or more worktree directories together with their
+/// shared per-worktree status map.
+pub struct DirBatchResult {
+    pub statuses: Arc<HashMap<String, FileStatus>>,
+    pub listings: Vec<(PathBuf, Result<Vec<FileEntry>, String>)>,
+}
+
+/// Load `status_by_path` once (if not provided) and list multiple directories
+/// inside `worktree` using a single `git2::Repository` open.
+pub fn list_dirs_batch(
+    worktree: &Path,
+    rel_dirs: &[PathBuf],
+    cached_statuses: Option<Arc<HashMap<String, FileStatus>>>,
+) -> Result<DirBatchResult, String> {
+    let repo = git2::Repository::open(worktree).map_err(|e| e.to_string())?;
+    let statuses = match cached_statuses {
+        Some(map) => map,
+        None => {
+            let mut status_opts = git2::StatusOptions::new();
+            status_opts
+                .include_untracked(true)
+                .recurse_untracked_dirs(false)
+                .include_ignored(false)
+                .exclude_submodules(true);
+            let raw = repo
+                .statuses(Some(&mut status_opts))
+                .map_err(|e| e.to_string())?;
+            let map: HashMap<String, FileStatus> = raw
+                .iter()
+                .filter_map(|e| {
+                    let path = e.path().ok()?.trim_end_matches('/').to_string();
+                    let status = file_status_from_git(e.status())?;
+                    Some((path, status))
+                })
+                .collect();
+            Arc::new(map)
+        }
+    };
+
+    let listings = rel_dirs
+        .iter()
+        .map(|rel_dir| {
+            let res = if escapes_worktree(rel_dir) {
+                Err(format!("'{}' escapes the worktree", rel_dir.display()))
+            } else {
+                list_files_in_open_repo(&repo, worktree, rel_dir, &statuses)
+            };
+            (rel_dir.clone(), res)
+        })
+        .collect();
+    Ok(DirBatchResult { statuses, listings })
+}
+
+/// List one directory level inside `worktree` (not recursive — a file
+/// browser expands lazily; walking the whole tree up front is exactly what
+/// makes that slow on a big repo).
+#[allow(dead_code)]
+pub fn list_files(worktree: &Path, rel_dir: &Path) -> Result<Vec<FileEntry>, String> {
+    if escapes_worktree(rel_dir) {
+        return Err(format!("'{}' escapes the worktree", rel_dir.display()));
+    }
+    let status_by_path = worktree_file_statuses(worktree)?;
+    list_files_with_statuses(worktree, rel_dir, &status_by_path)
 }
 
 /// Rejects a relative path that could climb out of the worktree via a `..`
@@ -1005,24 +1411,141 @@ pub struct FileDiff {
 /// silently or materializing an unbounded string for the UI to render.
 const MAX_DIFF_LINES_PER_FILE: usize = 2000;
 
+/// Cap on the total number of files diffed in a whole-worktree Changes scan.
+const MAX_DIFF_FILES: usize = 200;
+
+/// Maximum size of an untracked file to pass through libgit2's full-blob
+/// diffing. Larger untracked files are either flagged binary (if NUL bytes
+/// appear in the first [`BINARY_SNIFF_BYTES`]) or bounded-line-previewed with
+/// `truncated = true` so a huge untracked blob is never read whole into RAM.
+const MAX_UNTRACKED_DIFF_BYTES: u64 = 2 * 1024 * 1024;
+const BINARY_SNIFF_BYTES: usize = 8 * 1024;
+const MAX_UNTRACKED_PREVIEW_BYTES: usize = 512 * 1024;
+
+/// Result of a whole-worktree diff scan, along with whether [`MAX_DIFF_FILES`]
+/// truncated the file list.
+pub struct WorktreeDiffResult {
+    pub diffs: Vec<FileDiff>,
+    pub truncated_files: bool,
+}
+
 /// Uncommitted changes in `worktree`: working tree + index vs. HEAD (an
 /// unborn HEAD — no commits yet — diffs against an empty tree, so
 /// everything shows as added, matching `git diff`'s own behavior there).
+#[allow(dead_code)]
 pub fn worktree_diff(worktree: &Path) -> Result<Vec<FileDiff>, String> {
+    worktree_diff_cancellable(worktree, None).map(|r| r.diffs)
+}
+
+/// Cancellable variant of [`worktree_diff`]: aborts promptly when `cancel`'s
+/// atomic counter no longer matches the expected generation.
+pub fn worktree_diff_cancellable(
+    worktree: &Path,
+    cancel: Option<(&AtomicU64, u64)>,
+) -> Result<WorktreeDiffResult, String> {
     let repo = git2::Repository::open(worktree).map_err(|e| e.to_string())?;
-    build_diffs(&repo, None)
+    build_diffs(&repo, None, cancel)
 }
 
 /// The same as [`worktree_diff`], restricted to one file. `None` when
 /// `rel_path` has no uncommitted changes.
+#[allow(dead_code)]
 pub fn file_diff(worktree: &Path, rel_path: &Path) -> Result<Option<FileDiff>, String> {
+    file_diff_cancellable(worktree, rel_path, None)
+}
+
+/// Cancellable variant of [`file_diff`].
+pub fn file_diff_cancellable(
+    worktree: &Path,
+    rel_path: &Path,
+    cancel: Option<(&AtomicU64, u64)>,
+) -> Result<Option<FileDiff>, String> {
     if escapes_worktree(rel_path) {
         return Err(format!("'{}' escapes the worktree", rel_path.display()));
     }
     let repo = git2::Repository::open(worktree).map_err(|e| e.to_string())?;
     let pathspec = rel_path.to_string_lossy().into_owned();
-    let diffs = build_diffs(&repo, Some(&pathspec))?;
-    Ok(diffs.into_iter().next())
+    let res = build_diffs(&repo, Some(&pathspec), cancel)?;
+    Ok(res.diffs.into_iter().next())
+}
+
+fn is_cancelled(cancel: Option<(&AtomicU64, u64)>) -> bool {
+    cancel.is_some_and(|(token, expected)| token.load(Ordering::Relaxed) != expected)
+}
+
+/// Inspect an untracked file on disk before letting libgit2 read the whole
+/// blob into memory. Returns `Some(FileDiff)` when handled early (binary
+/// header sniff or huge untracked file), or `None` to fall through to libgit2.
+fn try_guard_untracked_file(
+    workdir: &Path,
+    rel_path: &Path,
+    path_str: &str,
+    status: FileStatus,
+) -> Option<FileDiff> {
+    let full_path = workdir.join(rel_path);
+    let meta = std::fs::metadata(&full_path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mut file = std::fs::File::open(&full_path).ok()?;
+    let mut sniff = [0u8; BINARY_SNIFF_BYTES];
+    let n = file.read(&mut sniff).ok()?;
+    if sniff[..n].contains(&0u8) {
+        return Some(FileDiff {
+            path: path_str.to_string(),
+            status,
+            hunks: Vec::new(),
+            binary: true,
+            truncated: false,
+        });
+    }
+    if meta.len() <= MAX_UNTRACKED_DIFF_BYTES {
+        return None;
+    }
+
+    // Large non-binary untracked file: stream only a bounded prefix of lines
+    // rather than loading the entire file into memory.
+    let file = std::fs::File::open(&full_path).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut lines = Vec::new();
+    let mut buf = Vec::new();
+    let mut bytes_read = 0usize;
+    let mut lineno = 1u32;
+    while lines.len() < MAX_DIFF_LINES_PER_FILE && bytes_read < MAX_UNTRACKED_PREVIEW_BYTES {
+        buf.clear();
+        let Ok(read) = reader.read_until(b'\n', &mut buf) else {
+            break;
+        };
+        if read == 0 {
+            break;
+        }
+        bytes_read += read;
+        let text = String::from_utf8_lossy(&buf)
+            .trim_end_matches('\n')
+            .to_string();
+        lines.push(DiffLine {
+            kind: DiffLineKind::Added,
+            text,
+            old_lineno: None,
+            new_lineno: Some(lineno),
+        });
+        lineno = lineno.saturating_add(1);
+    }
+    let hunks = if lines.is_empty() {
+        Vec::new()
+    } else {
+        vec![DiffHunk {
+            header: format!("@@ -0,0 +1,{} @@", lines.len()),
+            lines,
+        }]
+    };
+    Some(FileDiff {
+        path: path_str.to_string(),
+        status,
+        hunks,
+        binary: false,
+        truncated: true,
+    })
 }
 
 /// Build [`FileDiff`]s for `repo`'s working tree + index vs. HEAD, via
@@ -1030,7 +1553,18 @@ pub fn file_diff(worktree: &Path, rel_path: &Path) -> Result<Option<FileDiff>, S
 /// out to `git diff` and parsing text — this gets structured hunks and line
 /// origins directly, which is both faster and less fragile. `only_path`,
 /// when set, restricts the diff to an exact path (used by [`file_diff`]).
-fn build_diffs(repo: &git2::Repository, only_path: Option<&str>) -> Result<Vec<FileDiff>, String> {
+fn build_diffs(
+    repo: &git2::Repository,
+    only_path: Option<&str>,
+    cancel: Option<(&AtomicU64, u64)>,
+) -> Result<WorktreeDiffResult, String> {
+    if is_cancelled(cancel) {
+        return Ok(WorktreeDiffResult {
+            diffs: Vec::new(),
+            truncated_files: false,
+        });
+    }
+
     let head_tree = repo.head().ok().and_then(|h| h.peel_to_tree().ok());
 
     let mut opts = git2::DiffOptions::new();
@@ -1039,7 +1573,7 @@ fn build_diffs(repo: &git2::Repository, only_path: Option<&str>) -> Result<Vec<F
         // Without this, untracked files get only their path recorded, not
         // their content -- no patch, no hunks, and binary detection can't
         // run. We want them to show up as all-added diffs, so the content
-        // has to actually be read.
+        // has to actually be read (guarded below for huge/binary files).
         .show_untracked_content(true)
         .context_lines(3);
     if let Some(p) = only_path {
@@ -1050,25 +1584,59 @@ fn build_diffs(repo: &git2::Repository, only_path: Option<&str>) -> Result<Vec<F
         .diff_tree_to_workdir_with_index(head_tree.as_ref(), Some(&mut opts))
         .map_err(|e| e.to_string())?;
 
-    // Detect renames so a moved file shows as one Renamed entry instead of
-    // a delete+add pair.
-    let mut find_opts = git2::DiffFindOptions::new();
-    find_opts.renames(true);
-    diff.find_similar(Some(&mut find_opts))
-        .map_err(|e| e.to_string())?;
+    if is_cancelled(cancel) {
+        return Ok(WorktreeDiffResult {
+            diffs: Vec::new(),
+            truncated_files: false,
+        });
+    }
 
-    let mut out = Vec::new();
-    for idx in 0..diff.deltas().len() {
+    // Detect renames only when diffing the whole worktree — when `only_path`
+    // is set, the diff contains at most one path so rename matching across
+    // delete+add pairs can never match anything.
+    if only_path.is_none() {
+        let mut find_opts = git2::DiffFindOptions::new();
+        find_opts.renames(true);
+        diff.find_similar(Some(&mut find_opts))
+            .map_err(|e| e.to_string())?;
+    }
+
+    let total_deltas = diff.deltas().len();
+    let max_deltas = if only_path.is_none() {
+        total_deltas.min(MAX_DIFF_FILES)
+    } else {
+        total_deltas
+    };
+    let truncated_files = only_path.is_none() && total_deltas > MAX_DIFF_FILES;
+    let workdir = repo.workdir();
+
+    let mut out = Vec::with_capacity(max_deltas);
+    for idx in 0..max_deltas {
+        if is_cancelled(cancel) {
+            return Ok(WorktreeDiffResult {
+                diffs: Vec::new(),
+                truncated_files: false,
+            });
+        }
         let Some(delta) = diff.get_delta(idx) else {
             continue;
         };
-        let path = delta
-            .new_file()
-            .path()
-            .or_else(|| delta.old_file().path())
+        let raw_rel_path = delta.new_file().path().or_else(|| delta.old_file().path());
+        let path = raw_rel_path
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
         let status = delta_status(delta.status());
+
+        // Guard untracked files against reading huge or binary blobs whole
+        // into memory inside `Patch::from_diff`.
+        if delta.status() == git2::Delta::Untracked {
+            if let (Some(wd), Some(rel)) = (workdir, raw_rel_path) {
+                if let Some(early) = try_guard_untracked_file(wd, rel, &path, status) {
+                    out.push(early);
+                    continue;
+                }
+            }
+        }
 
         // libgit2 only determines binary-ness once it actually reads the
         // file content, which happens lazily *inside* `git_patch_from_diff`
@@ -1109,6 +1677,12 @@ fn build_diffs(repo: &git2::Repository, only_path: Option<&str>) -> Result<Vec<F
         let mut total_lines = 0usize;
         let mut truncated = false;
         for hunk_idx in 0..patch.num_hunks() {
+            if is_cancelled(cancel) {
+                return Ok(WorktreeDiffResult {
+                    diffs: Vec::new(),
+                    truncated_files: false,
+                });
+            }
             if truncated {
                 break;
             }
@@ -1162,7 +1736,10 @@ fn build_diffs(repo: &git2::Repository, only_path: Option<&str>) -> Result<Vec<F
         });
     }
 
-    Ok(out)
+    Ok(WorktreeDiffResult {
+        diffs: out,
+        truncated_files,
+    })
 }
 
 /// Map git2's delta status to our [`FileStatus`]. `Copied` folds into
@@ -1193,36 +1770,8 @@ pub fn fetch(repo: &OpenRepo, remote: Option<&str>) -> Result<FetchOutcome, Stri
 }
 
 // ---------------------------------------------------------------------
-// Worktree activity
+// Worktree activity age formatting
 // ---------------------------------------------------------------------
-
-/// Unix seconds of the HEAD commit for each given worktree path. A worktree
-/// that can't be opened or has no resolvable HEAD (unborn, corrupted, or
-/// simply gone from disk since the caller listed it) is left out of the map
-/// entirely rather than erroring the whole batch — one bad worktree
-/// shouldn't blank out staleness for the rest of the table.
-///
-/// Cheap enough to call for every row on every listing: per path this is one
-/// `git2::Repository::open`, one HEAD lookup, and one commit-object read —
-/// no history walk and no status computation (that's `worktree::list`'s
-/// `with_status`, a much more expensive pass). Same order of cost as
-/// `stat`-ing a file, repeated once per worktree rather than per commit.
-pub fn worktree_activity(paths: &[PathBuf]) -> HashMap<PathBuf, i64> {
-    let mut activity = HashMap::with_capacity(paths.len());
-    for path in paths {
-        let Ok(repo) = git2::Repository::open(path) else {
-            continue;
-        };
-        let Ok(head) = repo.head() else {
-            continue; // Unborn HEAD (no commits yet), or the worktree is gone.
-        };
-        let Ok(commit) = head.peel_to_commit() else {
-            continue;
-        };
-        activity.insert(path.clone(), commit.time().seconds());
-    }
-    activity
-}
 
 /// Format `unix_secs` relative to `now`: "just now", "5m", "3h", "2d", "3w",
 /// "5mo", "2y". Same thresholds and rounding as `detail_panel`'s (private)
@@ -1350,41 +1899,18 @@ pub fn run_command_streaming(
 // Open the branch on its remote host
 // ---------------------------------------------------------------------
 
-/// A browsable URL for `branch` on the worktree's remote, if one can be
-/// derived: `branch`'s own upstream remote when it has one, else `origin`,
-/// converted from its SSH or HTTPS form into an `https://` base and pointed
-/// at the branch. `None` when the repo has no remote at all, or the remote
-/// URL isn't in a recognized SSH/HTTPS shape.
-///
-/// Thin git-facing wrapper: [`resolve_remote_url`] reads the raw remote URL
-/// via git2, [`build_remote_branch_url`] (pure, unit tested directly) does
-/// the actual conversion.
+/// A browsable URL for `branch` on the worktree's remote, served purely from
+/// the cached remote URLs on [`OpenRepo`] (zero `git2::Repository::open` calls
+/// on right-click or menu actions).
 pub fn remote_branch_url(repo: &OpenRepo, branch: &str) -> Option<String> {
-    let git_repo = repo.ctx.open_main().ok()?;
-    let raw_url = resolve_remote_url(&git_repo, branch);
-    build_remote_branch_url(raw_url.as_deref(), branch)
-}
-
-/// The URL of `branch`'s own upstream remote (`branch.<branch>.remote`) if
-/// it has one and that remote still exists in `git_repo`; otherwise
-/// `origin`'s URL; otherwise `None` (no remote at all, or the resolved
-/// remote's URL isn't set).
-fn resolve_remote_url(git_repo: &git2::Repository, branch: &str) -> Option<String> {
-    let upstream_remote = git_repo
-        .branch_upstream_remote(&format!("refs/heads/{branch}"))
-        .ok()
-        .and_then(|buf| buf.as_str().ok().map(str::to_owned));
-
-    let remote = upstream_remote
-        .and_then(|name| git_repo.find_remote(&name).ok())
-        .or_else(|| git_repo.find_remote("origin").ok())?;
-    remote.url().ok().map(str::to_owned)
+    repo.remote_branch_url(branch)
 }
 
 /// Pure core of [`remote_branch_url`]: given the raw remote URL (`None` when
 /// there is no remote) and the branch name, produce a browsable URL.
 /// Unit tested directly over a table of inputs since it needs no repository
 /// at all.
+#[cfg(test)]
 fn build_remote_branch_url(raw_url: Option<&str>, branch: &str) -> Option<String> {
     let base = remote_url_to_https_base(raw_url?)?;
     Some(branch_url_for_host(&base, branch))
@@ -1561,10 +2087,7 @@ mod tests {
     /// `config::load`, which has its own tests.
     fn test_repo(main: &Path) -> OpenRepo {
         let ctx = repo::discover(Some(main)).unwrap();
-        OpenRepo {
-            ctx,
-            config: Config::default(),
-        }
+        OpenRepo::from_ctx_and_config(ctx, Config::default())
     }
 
     // ---------------- reveal_in_finder ----------------
@@ -1702,6 +2225,8 @@ mod tests {
         RawRef {
             name: name.to_string(),
             remote: None,
+            subject: None,
+            short_id: None,
         }
     }
 
@@ -1709,6 +2234,8 @@ mod tests {
         RawRef {
             name: format!("{remote}/{short}"),
             remote: Some(remote.to_string()),
+            subject: None,
+            short_id: None,
         }
     }
 
@@ -2027,27 +2554,133 @@ mod tests {
         assert_eq!(total_lines, MAX_DIFF_LINES_PER_FILE);
     }
 
-    // ---------------- worktree_activity / relative_age ----------------
+    // ---------------- head_time / relative_age ----------------
 
     #[test]
-    fn worktree_activity_reports_head_commit_time_and_skips_missing_paths() {
+    fn list_worktrees_populates_head_time_without_separate_activity_scan() {
         let (_tmp, main) = fixture();
-        let missing = main.parent().unwrap().join("does-not-exist");
-
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs() as i64;
 
-        let activity = worktree_activity(&[main.clone(), missing.clone()]);
-        assert!(!activity.contains_key(&missing));
-        let commit_time = *activity.get(&main).expect("main worktree must be present");
-        // The fixture's commit was just made; allow generous slack for slow
-        // CI clocks rather than asserting an exact timestamp.
+        let repo = test_repo(&main);
+        let rows = list_worktrees(&repo, false).unwrap();
+        assert_eq!(rows.len(), 1);
+        let commit_time = rows[0]
+            .head_time
+            .expect("list_worktrees must populate head_time directly");
         assert!(
             (now - commit_time).abs() < 300,
             "commit_time={commit_time} now={now}"
         );
+    }
+
+    #[test]
+    fn unified_create_dialog_refs_matches_list_branches_and_list_refs() {
+        let (tmp, main) = fixture();
+        git(&main, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(
+            &main,
+            &["update-ref", "refs/remotes/origin/remote-only", "HEAD"],
+        );
+        git(&main, &["branch", "local-unused"]);
+        let linked = tmp.path().join("linked-wt");
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "linked-branch",
+                linked.to_str().unwrap(),
+            ],
+        );
+
+        let repo = test_repo(&main);
+        let checked_out = HashSet::from(["main".to_string(), "linked-branch".to_string()]);
+        let unified = list_create_dialog_refs(&repo, &checked_out, Some("main")).unwrap();
+        let legacy_branches = list_branches(&repo).unwrap();
+        let legacy_refs = list_refs(&repo, Some(&main)).unwrap();
+
+        let unified_branch_tuples: Vec<_> = unified
+            .branches
+            .iter()
+            .map(|b| (&b.name, &b.from_remote, b.is_checked_out, b.upstream_gone))
+            .collect();
+        let legacy_branch_tuples: Vec<_> = legacy_branches
+            .iter()
+            .map(|b| (&b.name, &b.from_remote, b.is_checked_out, b.upstream_gone))
+            .collect();
+        assert_eq!(unified_branch_tuples, legacy_branch_tuples);
+        assert_eq!(unified.base_refs, legacy_refs);
+    }
+
+    #[test]
+    fn worktree_diff_cancellable_aborts_immediately_when_token_bumped() {
+        let (_tmp, main) = fixture();
+        std::fs::write(main.join("README.md"), "hello\nworld\n").unwrap();
+        let token = AtomicU64::new(1);
+        token.store(2, Ordering::Relaxed);
+        let res = worktree_diff_cancellable(&main, Some((&token, 1))).unwrap();
+        assert!(res.diffs.is_empty());
+    }
+
+    #[test]
+    fn worktree_diff_guards_huge_untracked_text_and_binary_files() {
+        let (_tmp, main) = fixture();
+        // > 2 MiB untracked text file -> bounded preview, truncated = true
+        let line = "a".repeat(200) + "\n";
+        let huge_text = line.repeat(12_000); // ~2.4 MiB
+        std::fs::write(main.join("huge.txt"), huge_text).unwrap();
+        // > 2 MiB untracked binary file -> binary = true, empty hunks
+        let mut huge_bin = vec![0u8; 2_500_000];
+        huge_bin[0] = b'P';
+        huge_bin[1] = 0;
+        std::fs::write(main.join("huge.bin"), huge_bin).unwrap();
+
+        let diffs = worktree_diff(&main).unwrap();
+        let txt = diffs.iter().find(|d| d.path == "huge.txt").unwrap();
+        assert!(!txt.binary);
+        assert!(txt.truncated);
+        assert!(!txt.hunks.is_empty());
+
+        let bin = diffs.iter().find(|d| d.path == "huge.bin").unwrap();
+        assert!(bin.binary);
+        assert!(bin.hunks.is_empty());
+    }
+
+    #[test]
+    fn worktree_details_with_known_dirty_skips_status_and_uses_given_count() {
+        let (_tmp, main) = fixture();
+        // Even with no dirty files on disk, known_dirty_count is trusted directly.
+        let details = worktree_details_with_known_dirty(&main, Some(42)).unwrap();
+        assert_eq!(details.dirty_total, Some(42));
+        assert!(details.dirty_files.is_empty());
+        assert!(!details.commits.is_empty());
+    }
+
+    #[test]
+    fn list_dirs_batch_reuses_single_status_map_across_multiple_dirs() {
+        let (_tmp, main) = fixture();
+        std::fs::create_dir_all(main.join("a")).unwrap();
+        std::fs::create_dir_all(main.join("b")).unwrap();
+        std::fs::write(main.join("a/one.txt"), "1\n").unwrap();
+        std::fs::write(main.join("b/two.txt"), "2\n").unwrap();
+        git(&main, &["add", "."]);
+        git(&main, &["commit", "-m", "dirs"]);
+        std::fs::write(main.join("a/one.txt"), "changed\n").unwrap();
+
+        let DirBatchResult { statuses, listings } =
+            list_dirs_batch(&main, &[PathBuf::new(), PathBuf::from("a")], None).unwrap();
+        assert_eq!(statuses.get("a/one.txt"), Some(&FileStatus::Modified));
+        assert_eq!(listings.len(), 2);
+
+        // Reuse the cached status map for dir "b" without re-scanning status.
+        let b_entries = list_files_with_statuses(&main, Path::new("b"), &statuses).unwrap();
+        assert_eq!(b_entries.len(), 1);
+        assert_eq!(b_entries[0].name, "two.txt");
+        assert_eq!(b_entries[0].status, None);
     }
 
     const NOW: i64 = 1_700_000_000;

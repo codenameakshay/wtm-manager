@@ -1630,11 +1630,30 @@ fn detail_panel_tabs_load_real_files_and_changes(cx: &mut TestAppContext) {
 
     let feature_path = view.read_with(cx, |app, _| app.rows[feature_ix].path.clone());
 
+    // Tab-gated lazy loading: while on Details tab, Details is loaded, and
+    // Files / Changes are NOT eagerly scanned yet.
     view.read_with(cx, |app, _| {
+        assert_eq!(app.detail_tab, DetailTab::Details);
+        assert!(app.details.is_some(), "Details tab must load on selection");
+        assert!(
+            !app.file_trees.contains_key(&feature_path),
+            "Files tab must stay lazy until opened"
+        );
+        assert!(
+            app.changes_path.is_none(),
+            "Changes tab must stay lazy until opened"
+        );
+    });
+
+    // Switching to Files triggers the root directory load immediately.
+    cx.simulate_keystrokes("cmd-2");
+    cx.run_until_parked();
+    view.read_with(cx, |app, _| {
+        assert_eq!(app.detail_tab, DetailTab::Files);
         let tree = app
             .file_trees
             .get(&feature_path)
-            .expect("the root directory must have started loading on selection");
+            .expect("the root directory must load when switching to Files tab");
         match tree.dir_state(Path::new("")) {
             Some(file_browser::DirState::Loaded(entries)) => {
                 assert!(
@@ -1644,7 +1663,13 @@ fn detail_panel_tabs_load_real_files_and_changes(cx: &mut TestAppContext) {
             }
             other => panic!("expected the root listing to be loaded, got {other:?}"),
         }
+    });
 
+    // Switching to Changes triggers the worktree diff load immediately.
+    cx.simulate_keystrokes("cmd-3");
+    cx.run_until_parked();
+    view.read_with(cx, |app, _| {
+        assert_eq!(app.detail_tab, DetailTab::Changes);
         match &app.changes {
             ChangesState::Loaded(diffs) => {
                 assert!(diffs.iter().any(|d| d.path == "scratch.txt"));
@@ -1654,20 +1679,6 @@ fn detail_panel_tabs_load_real_files_and_changes(cx: &mut TestAppContext) {
         }
     });
 
-    assert_eq!(
-        view.read_with(cx, |app, _| app.detail_tab),
-        DetailTab::Details
-    );
-    cx.simulate_keystrokes("cmd-2");
-    assert_eq!(
-        view.read_with(cx, |app, _| app.detail_tab),
-        DetailTab::Files
-    );
-    cx.simulate_keystrokes("cmd-3");
-    assert_eq!(
-        view.read_with(cx, |app, _| app.detail_tab),
-        DetailTab::Changes
-    );
     cx.simulate_keystrokes("cmd-1");
     assert_eq!(
         view.read_with(cx, |app, _| app.detail_tab),
@@ -2171,6 +2182,9 @@ fn activation_rescans_dirty_status_without_a_watcher_event(cx: &mut TestAppConte
         );
     });
 
+    // Advance past the 2s activation cooldown so a real return to the window
+    // rescans nested edits that the non-recursive watcher cannot see.
+    cx.executor().advance_clock(Duration::from_secs(3));
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
 
@@ -2207,6 +2221,9 @@ fn activation_does_not_reload_while_a_load_is_in_flight(cx: &mut TestAppContext)
         app.generation
     });
 
+    // Advance past the 2s activation cooldown so a real return to the window
+    // rescans nested edits that the non-recursive watcher cannot see.
+    cx.executor().advance_clock(Duration::from_secs(3));
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
 
@@ -2235,6 +2252,9 @@ fn activation_does_not_reload_while_a_prune_is_in_flight(cx: &mut TestAppContext
         app.generation
     });
 
+    // Advance past the 2s activation cooldown so a real return to the window
+    // rescans nested edits that the non-recursive watcher cannot see.
+    cx.executor().advance_clock(Duration::from_secs(3));
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
 
@@ -2274,6 +2294,9 @@ fn watcher_changes_are_coalesced_while_window_is_inactive(cx: &mut TestAppContex
         assert_eq!(app.generation, generation_before);
     });
 
+    // Advance past the 2s activation cooldown so a real return to the window
+    // rescans nested edits that the non-recursive watcher cannot see.
+    cx.executor().advance_clock(Duration::from_secs(3));
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
     view.read_with(cx, |app, _| {
@@ -2347,6 +2370,9 @@ fn watcher_change_during_reload_waits_for_reactivation(cx: &mut TestAppContext) 
         );
     });
 
+    // Advance past the 2s activation cooldown so a real return to the window
+    // rescans nested edits that the non-recursive watcher cannot see.
+    cx.executor().advance_clock(Duration::from_secs(3));
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
     view.read_with(cx, |app, _| {
@@ -3344,5 +3370,593 @@ fn virtualized_changes_tab_renders_10000_line_diff_and_toggles_collapse(cx: &mut
     view.read_with(cx, |app, _| {
         assert_eq!(app.changes_rows.len(), 10_029);
         assert!(!app.collapsed_diffs.contains("src/big_0.rs"));
+    });
+}
+
+// ---------------------------------------------------------------------
+// 21. Performance & caching regressions (PR G3)
+// ---------------------------------------------------------------------
+
+#[gpui::test]
+fn targeted_watcher_event_refreshes_single_worktree_without_full_reload(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let clean = fx.add_worktree("clean-target");
+    let repo = fx.open();
+    let (view, cx) = open_app(cx, Some(repo));
+    cx.run_until_parked();
+
+    let gen_before = view.read_with(cx, |app, _| {
+        let row = app
+            .rows
+            .iter()
+            .find(|r| r.path == clean)
+            .expect("clean-target row");
+        assert_eq!(row.status.as_ref().map(|s| s.dirty_count), Some(0));
+        app.generation
+    });
+
+    // Select clean-target so we verify its detail panel refreshes too.
+    let clean_ix = view.read_with(cx, |app, _| {
+        app.rows.iter().position(|r| r.path == clean).unwrap()
+    });
+    view.update_in(cx, |app, _window, cx| app.select(clean_ix, cx));
+    cx.run_until_parked();
+    view.read_with(cx, |app, _| {
+        assert_eq!(app.details.as_ref().and_then(|d| d.dirty_total), Some(0));
+    });
+
+    // Dirty only `clean-target` and fire a targeted WatchEvent::WorktreeDirty.
+    fx.write_untracked(&clean, "edited.txt", "dirty\n");
+    view.update_in(cx, |app, _window, cx| {
+        app.on_watcher_event(WatchEvent::WorktreeDirty(clean.clone()), cx);
+    });
+    cx.run_until_parked();
+
+    view.read_with(cx, |app, _| {
+        assert_eq!(
+            app.generation, gen_before,
+            "targeted single-worktree refresh must NOT trigger a full N-worktree reload"
+        );
+        let row = app
+            .rows
+            .iter()
+            .find(|r| r.path == clean)
+            .expect("clean-target row");
+        assert_eq!(row.status.as_ref().map(|s| s.dirty_count), Some(1));
+        assert_eq!(
+            app.details.as_ref().and_then(|d| d.dirty_total),
+            Some(1),
+            "selected worktree's detail panel must reflect the updated dirty count"
+        );
+    });
+}
+
+#[gpui::test]
+fn detail_panel_hidden_skips_loads_and_lru_cache_restores_synchronously(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let repo = fx.open();
+    let prefs = Prefs {
+        detail_panel_visible: false,
+        ..Default::default()
+    };
+    let (view, cx) = open_app_with_prefs(cx, Some(repo), prefs);
+    cx.run_until_parked();
+
+    // Hidden panel: nothing should have loaded.
+    view.read_with(cx, |app, _| {
+        assert!(!app.detail_panel_visible);
+        assert!(app.details.is_none());
+        assert!(app.changes_path.is_none());
+        assert!(app.file_trees.is_empty());
+    });
+
+    // Reopen panel -> Details loads immediately.
+    view.update_in(cx, |app, window, cx| {
+        app.on_toggle_detail_panel(&ToggleDetailPanel, window, cx);
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |app, _| {
+        assert!(app.detail_panel_visible);
+        assert!(app.details.is_some());
+        assert_eq!(app.detail_cache.len(), 1);
+    });
+
+    // Switch to Changes tab on feature-x -> loads Changes and caches it.
+    let feature_ix = view.read_with(cx, |app, _| {
+        app.rows
+            .iter()
+            .position(|r| r.display_name() == "feature-x")
+            .unwrap()
+    });
+    let main_ix = view.read_with(cx, |app, _| {
+        app.rows.iter().position(|r| r.is_main).unwrap()
+    });
+    view.update_in(cx, |app, _window, cx| app.select(feature_ix, cx));
+    cx.simulate_keystrokes("cmd-3");
+    cx.run_until_parked();
+    view.read_with(cx, |app, _| {
+        assert!(matches!(app.changes, ChangesState::Loaded(_)));
+        assert!(!app.changes_rows.is_empty());
+        assert_eq!(app.detail_cache.len(), 2);
+    });
+
+    // Switch away to main, then back to feature-x WITHOUT parking: LRU cache
+    // must restore Details, Changes, and flattened `changes_rows` synchronously in 0ms.
+    view.update_in(cx, |app, _window, cx| {
+        app.select(main_ix, cx);
+        app.select(feature_ix, cx);
+    });
+    view.read_with(cx, |app, _| {
+        assert!(
+            app.details.is_some(),
+            "LRU cache must restore details synchronously on switch back"
+        );
+        assert!(
+            matches!(app.changes, ChangesState::Loaded(ref d) if d.iter().any(|f| f.path == "scratch.txt")),
+            "LRU cache must restore changes synchronously on switch back"
+        );
+        assert!(
+            !app.changes_rows.is_empty(),
+            "LRU cache hit must rebuild flattened virtualized changes_rows synchronously"
+        );
+    });
+}
+
+#[gpui::test]
+fn file_browser_reuses_cached_status_map_across_expanded_directories(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let feature = fx.worktree_path("feature-x");
+    std::fs::create_dir_all(feature.join("src")).unwrap();
+    std::fs::write(feature.join("src/lib.rs"), "pub fn hi() {}\n").unwrap();
+    let repo = fx.open();
+    let (view, cx) = open_app(cx, Some(repo));
+    cx.run_until_parked();
+
+    let feature_ix = view.read_with(cx, |app, _| {
+        app.rows
+            .iter()
+            .position(|r| r.display_name() == "feature-x")
+            .unwrap()
+    });
+    view.update_in(cx, |app, _window, cx| app.select(feature_ix, cx));
+    cx.simulate_keystrokes("cmd-2");
+    cx.run_until_parked();
+
+    let ptr_before = view.read_with(cx, |app, _| {
+        let tree = app.file_trees.get(&feature).expect("file tree");
+        Arc::as_ptr(&tree.status_by_path().expect("cached status map"))
+    });
+
+    // Expanding a subdirectory reuses the exact same cached Arc status map.
+    view.update_in(cx, |app, _window, cx| {
+        app.toggle_file_dir(PathBuf::from("src"), cx);
+    });
+    cx.run_until_parked();
+
+    view.read_with(cx, |app, _| {
+        let tree = app.file_trees.get(&feature).expect("file tree");
+        let ptr_after = Arc::as_ptr(&tree.status_by_path().expect("cached status map"));
+        assert_eq!(
+            ptr_before, ptr_after,
+            "expanding a subdirectory must reuse the cached status_by_path Arc"
+        );
+        assert!(matches!(
+            tree.dir_state(Path::new("src")),
+            Some(file_browser::DirState::Loaded(entries)) if entries.iter().any(|e| e.name == "lib.rs")
+        ));
+    });
+}
+
+#[gpui::test]
+fn activation_within_cooldown_skips_reload_unless_stale(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let repo = fx.open();
+    let (view, cx) = open_app(cx, Some(repo));
+    cx.run_until_parked();
+
+    let gen_before = view.read_with(cx, |app, _| app.generation);
+    cx.deactivate_window();
+    // Only 500ms elapsed (< 2s cooldown) and not stale -> must NOT reload.
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+
+    view.read_with(cx, |app, _| {
+        assert_eq!(
+            app.generation, gen_before,
+            "quick alt-tab within 2s cooldown must not trigger a full reload"
+        );
+    });
+
+    // Marking stale while inactive overrides the cooldown immediately.
+    cx.deactivate_window();
+    view.update_in(cx, |app, _window, cx| app.on_watcher_change(cx));
+    cx.executor().advance_clock(Duration::from_millis(100));
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+
+    view.read_with(cx, |app, _| {
+        assert_eq!(
+            app.generation,
+            gen_before + 1,
+            "stale repo must still reload immediately on activation"
+        );
+    });
+}
+
+#[gpui::test]
+fn cached_host_view_reuses_scan_instantly_on_switch_back(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let extra_wt = fx.add_worktree("wt-external-cli");
+    let ssh_counter = fx.base.join("ssh-count");
+    fx.fake_ssh(&format!(
+        "echo 1 >> '{}'\n{}",
+        ssh_counter.display(),
+        LOCAL_SSH
+    ));
+    let host = fx.host();
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+
+    // First visit scans the host (Pass 1 + Pass 2 sizes-only = 2 SSH calls).
+    view.update_in(cx, |app, _window, cx| app.select_host(host.clone(), cx));
+    cx.run_until_parked();
+    let calls_after_first = std::fs::read_to_string(&ssh_counter)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert_eq!(calls_after_first, 2, "Pass 1 + Pass 2 sizes-only = 2 calls");
+
+    // Switch back to local repo, then remove a worktree externally via CLI.
+    view.update_in(cx, |app, _window, cx| {
+        app.select_repo(fx.root().to_path_buf(), cx);
+    });
+    cx.run_until_parked();
+    git(
+        fx.root(),
+        &["worktree", "remove", "--force", extra_wt.to_str().unwrap()],
+    );
+
+    // Returning to the host restores cached rows/sizes synchronously (0ms)
+    // AND kicks off a background stale-while-revalidate refresh.
+    view.update_in(cx, |app, _window, cx| app.select_host(host.clone(), cx));
+    view.read_with(cx, |app, _| {
+        let shown = shown_host(app);
+        assert!(
+            shown.scanning && shown.sized,
+            "returning to a cached host must display cached sizes immediately while refreshing in the background"
+        );
+        assert!(shown.repos.as_ref().is_some_and(|r| !r.is_empty()));
+        assert!(
+            !shown.display_rows.is_empty(),
+            "returning to a cached host must populate virtualized display_rows immediately"
+        );
+    });
+    cx.run_until_parked();
+
+    // After the background refresh finishes, the external CLI removal is reflected.
+    view.read_with(cx, |app, _| {
+        let shown = shown_host(app);
+        assert!(!shown.scanning && shown.sized);
+        let still_listed = shown
+            .repos
+            .as_ref()
+            .unwrap()
+            .iter()
+            .flat_map(|r| &r.worktrees)
+            .any(|w| w.info.path == extra_wt);
+        assert!(
+            !still_listed,
+            "stale-while-revalidate refresh must pick up external CLI worktree removals"
+        );
+    });
+}
+
+#[gpui::test]
+fn host_remove_batches_multiple_repos_into_single_ssh_call(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let second_repo = fx.sibling_repo("second");
+    let wt_a = fx.add_worktree("wt-a");
+    let wt_b = fx.base.join("second-worktrees").join("wt-b");
+    git(
+        &second_repo,
+        &["worktree", "add", wt_b.to_str().unwrap(), "-b", "wt-b"],
+    );
+
+    let ssh_counter = fx.base.join("ssh-batch-count");
+    fx.fake_ssh(&format!(
+        "echo 1 >> '{}'\n{}",
+        ssh_counter.display(),
+        LOCAL_SSH
+    ));
+    let (view, cx) = open_app(cx, None);
+    view.update_in(cx, |app, _window, cx| app.select_host(fx.host(), cx));
+    cx.run_until_parked();
+
+    view.update_in(cx, |app, _window, cx| {
+        app.toggle_host_selection(wt_a.clone(), cx);
+        app.toggle_host_selection(wt_b.clone(), cx);
+    });
+    cx.simulate_keystrokes("cmd-backspace");
+
+    // Reset counter right before confirming the multi-repo removal.
+    let _ = std::fs::remove_file(&ssh_counter);
+    view.update_in(cx, |app, _window, cx| app.confirm_host_dialog(cx));
+    cx.run_until_parked();
+
+    assert!(!wt_a.exists());
+    assert!(!wt_b.exists());
+    let total_calls = std::fs::read_to_string(&ssh_counter)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert_eq!(
+        total_calls, 3,
+        "2-repo removal must use 1 batched SSH call (+ 2 for follow-up Pass 1/2), not 2 separate remove calls"
+    );
+}
+
+#[gpui::test]
+fn rapid_keyboard_navigation_debounces_and_cancels_intermediate_detail_loads(
+    cx: &mut TestAppContext,
+) {
+    let fx = Fixture::new();
+    fx.add_worktree("wt-alpha");
+    fx.add_worktree("wt-beta");
+    let repo = fx.open();
+    let (view, cx) = open_app(cx, Some(repo));
+    cx.run_until_parked();
+
+    // Press Down twice rapidly without letting the 60ms debounce elapse.
+    view.update_in(cx, |app, window, cx| {
+        app.on_select_next(&SelectNext, window, cx);
+        app.on_select_next(&SelectNext, window, cx);
+    });
+    cx.run_until_parked();
+
+    // Before the 60ms debounce timer elapses, details have NOT started loading
+    // for the uncached destination row.
+    view.read_with(cx, |app, _| {
+        assert!(
+            app.details.is_none(),
+            "debounced keyboard navigation must wait ~60ms before launching git2 detail loads"
+        );
+    });
+
+    // Advance past the 60ms debounce -> ONLY the final selected row loads.
+    cx.executor().advance_clock(Duration::from_millis(80));
+    cx.run_until_parked();
+    view.read_with(cx, |app, _| {
+        assert!(
+            app.details.is_some(),
+            "details must load once the 60ms debounce settles"
+        );
+        // Initial main + final row = 2 cache entries (intermediate skipped!).
+        assert_eq!(
+            app.detail_cache.len(),
+            2,
+            "intermediate row passed over during rapid ↓ must never have loaded into cache"
+        );
+    });
+}
+
+#[gpui::test]
+fn selecting_file_in_files_tab_slices_synchronously_from_loaded_changes(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let repo = fx.open();
+    let (view, cx) = open_app(cx, Some(repo));
+    cx.run_until_parked();
+
+    let feature_ix = view.read_with(cx, |app, _| {
+        app.rows
+            .iter()
+            .position(|r| r.display_name() == "feature-x")
+            .unwrap()
+    });
+    view.update_in(cx, |app, _window, cx| app.select(feature_ix, cx));
+    // Load Changes first.
+    cx.simulate_keystrokes("cmd-3");
+    cx.run_until_parked();
+
+    // Switch to Files and select `scratch.txt` WITHOUT parking: must slice
+    // synchronously in 0ms from `ChangesState::Loaded` and flatten rows.
+    view.update_in(cx, |app, _window, cx| {
+        app.select_tree_file(PathBuf::from("scratch.txt"), cx);
+    });
+    view.read_with(cx, |app, _| {
+        assert!(
+            matches!(
+                &app.selected_file_diff,
+                SelectedFileDiff::Changed(rows)
+                    if matches!(
+                        rows.first(),
+                        Some(diff_view::DiffDisplayRow::FileHeader { path, .. })
+                            if path.as_ref() == "scratch.txt"
+                    )
+            ),
+            "selecting a changed file must slice synchronously from already-loaded Changes"
+        );
+        assert!(
+            app.file_diff_task.is_none(),
+            "no background diff task should be spawned on a cache/Changes hit"
+        );
+    });
+}
+
+#[gpui::test]
+fn rapid_selection_on_files_tab_does_not_leave_cancelled_worktree_stuck_loading(
+    cx: &mut TestAppContext,
+) {
+    let fx = Fixture::new();
+    let wt_b = fx.add_worktree("wt-b");
+    fx.add_worktree("wt-c");
+    let repo = fx.open();
+    let (view, cx) = open_app(cx, Some(repo));
+    cx.run_until_parked();
+
+    // Open Files tab on worktree A (main) and let A finish loading.
+    cx.simulate_keystrokes("cmd-2");
+    cx.run_until_parked();
+
+    let (ix_b, ix_c) = view.read_with(cx, |app, _| {
+        let b = app
+            .rows
+            .iter()
+            .position(|r| r.display_name() == "wt-b")
+            .unwrap();
+        let c = app
+            .rows
+            .iter()
+            .position(|r| r.display_name() == "wt-c")
+            .unwrap();
+        (b, c)
+    });
+
+    // Rapid A -> B -> C without letting B's dir load complete: cancelling B's
+    // tasks must clear B's `DirState::Loading` entry so B is not wedged.
+    view.update_in(cx, |app, _window, cx| {
+        app.select(ix_b, cx);
+        app.select(ix_c, cx);
+    });
+    view.read_with(cx, |app, _| {
+        if let Some(tree) = app.file_trees.get(&wt_b) {
+            assert!(
+                !matches!(
+                    tree.dir_state(Path::new("")),
+                    Some(crate::file_browser::DirState::Loading)
+                ),
+                "cancelling B's dir load on switch to C must clear DirState::Loading"
+            );
+        }
+    });
+    cx.run_until_parked();
+
+    // Now select B again and let it settle: B must load cleanly instead of
+    // remaining stuck in "Loading files…".
+    view.update_in(cx, |app, _window, cx| {
+        app.select(ix_b, cx);
+    });
+    cx.run_until_parked();
+
+    view.read_with(cx, |app, _| {
+        let tree = app
+            .file_trees
+            .get(&wt_b)
+            .expect("B must have a file tree entry");
+        assert!(
+            matches!(
+                tree.dir_state(Path::new("")),
+                Some(crate::file_browser::DirState::Loaded(_))
+            ),
+            "re-selecting B after a cancelled load must finish loading root entries"
+        );
+        assert!(
+            !tree.flat_rows().is_empty(),
+            "B's loaded file tree must expose visible rows"
+        );
+    });
+}
+
+#[gpui::test]
+fn failed_open_repo_does_not_orphan_inflight_listing_and_reload_does_not_drop_repo_click(
+    cx: &mut TestAppContext,
+) {
+    let fx = Fixture::new();
+    let other = fx.sibling_repo("other");
+    let missing = fx.base.join("does-not-exist-repo");
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+
+    // 1. Start a reload on the active repo, then click a missing sidebar repo
+    // while that listing is in flight. `select_repo` uses `open_generation`,
+    // not `generation`, so the active listing finishes cleanly instead of
+    // leaving `loading`/`awaiting_status` wedged forever.
+    view.update_in(cx, |app, _window, cx| {
+        app.reload(cx);
+        assert!(app.loading);
+        app.select_repo(missing.clone(), cx);
+    });
+    cx.run_until_parked();
+
+    view.read_with(cx, |app, _| {
+        assert!(
+            !app.loading,
+            "in-flight listing must not stay wedged loading"
+        );
+        assert!(
+            !app.awaiting_status,
+            "in-flight listing must not stay wedged awaiting_status"
+        );
+        assert_eq!(app.active.as_ref().unwrap().path(), fx.root());
+        assert!(
+            app.status.as_ref().is_some_and(|s| s.error),
+            "failed open must report an error status"
+        );
+    });
+
+    // 2. Click a valid sidebar repo while a watcher/⌘R reload fires in the
+    // same turn: `reload` bumps `generation`, not `open_generation`, so the
+    // user's repo click still activates `other`.
+    view.update_in(cx, |app, _window, cx| {
+        app.select_repo(other.clone(), cx);
+        app.reload(cx);
+    });
+    cx.run_until_parked();
+
+    view.read_with(cx, |app, _| {
+        assert_eq!(
+            app.active.as_ref().unwrap().path(),
+            other.as_path(),
+            "a concurrent reload must not silently drop a pending select_repo"
+        );
+        assert!(!app.loading);
+    });
+}
+
+#[gpui::test]
+fn full_reload_refreshes_cached_remote_urls_after_external_git_remote_change(
+    cx: &mut TestAppContext,
+) {
+    let fx = Fixture::new();
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+
+    view.read_with(cx, |app, _| {
+        assert!(
+            app.active
+                .as_ref()
+                .unwrap()
+                .remote_branch_url("main")
+                .is_none(),
+            "fixture starts with no origin remote"
+        );
+    });
+
+    // Simulate an external CLI `git remote add origin ...` followed by a
+    // watcher RefsChanged / full reload.
+    git(
+        fx.root(),
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example/wtm-demo.git",
+        ],
+    );
+    view.update_in(cx, |app, _window, cx| {
+        app.on_watcher_event(WatchEvent::RefsChanged, cx);
+    });
+    cx.run_until_parked();
+
+    view.read_with(cx, |app, _| {
+        assert_eq!(
+            app.active
+                .as_ref()
+                .unwrap()
+                .remote_branch_url("main")
+                .as_deref(),
+            Some("https://github.com/example/wtm-demo/tree/main"),
+            "full reload must refresh cached remote_urls on OpenRepo"
+        );
     });
 }
