@@ -43,8 +43,9 @@ use app::{App, Effect, Msg};
 type Tui = Terminal<CrosstermBackend<io::Stderr>>;
 
 /// Poll timeout while background work (status list, detail load, fetch) is in
-/// flight, keeping background-result display latency under ~2ms.
-const POLL_ACTIVE: Duration = Duration::from_millis(2);
+/// flight (~60 FPS latency while avoiding high-rate wakeups on a slow network
+/// fetch).
+const POLL_ACTIVE: Duration = Duration::from_millis(16);
 /// Poll timeout when no background work is running (fewer idle wakeups).
 const POLL_IDLE: Duration = Duration::from_millis(250);
 
@@ -132,7 +133,7 @@ pub fn run(global: &GlobalArgs) -> Result<()> {
 /// the model changed, then poll input. Returns the switch target, if any.
 ///
 /// Idle frames draw only when a key or a terminal resize changed something;
-/// polling adapts between 2ms while background tasks are in flight (for low
+/// polling adapts between 16ms while background tasks are in flight (~60 FPS
 /// result latency) and 250ms when completely idle (to minimize wakeups).
 fn event_loop(
     app: &mut App,
@@ -554,6 +555,7 @@ mod tests {
 
     #[test]
     fn poll_timeout_adapts_to_in_flight_work() {
+        assert_eq!(POLL_ACTIVE, Duration::from_millis(16));
         assert_eq!(poll_timeout(0), POLL_IDLE);
         assert_eq!(poll_timeout(1), POLL_ACTIVE);
         assert_eq!(poll_timeout(4), POLL_ACTIVE);
