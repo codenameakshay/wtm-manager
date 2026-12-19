@@ -15,7 +15,7 @@ use crate::error::{Error, Result};
 use crate::repo::RepoContext;
 use crate::setup::SetupEvent;
 use crate::template::{self, TemplateContext};
-use crate::worktree::{self, ListOptions};
+use crate::worktree;
 use crate::{gitcmd, setup};
 
 /// Mix time, pid, and a process-local counter into 8 lowercase hex digits.
@@ -87,7 +87,7 @@ pub fn run(args: &AddArgs, global: &GlobalArgs) -> Result<()> {
     let dest = create(&ctx, &config, &request)?;
 
     if json {
-        let info = worktree::containing(&ctx, &dest)?.ok_or_else(|| {
+        let info = worktree::containing_light(&ctx, &dest)?.ok_or_else(|| {
             Error::Other(format!(
                 "created worktree at {} but it is not in the registry",
                 dest.display()
@@ -222,11 +222,10 @@ fn checkout_or_create(
     // out (git would refuse too, but with a rougher message and after we
     // may already have created directories).
     if branch_exists {
-        let items = worktree::list(ctx, &ListOptions::default())?;
-        if let Some(existing) = items.iter().find(|i| i.branch.as_deref() == Some(branch)) {
+        if let Some(existing_path) = worktree::find_branch_checked_out(ctx, branch)? {
             return Err(Error::BranchInUse {
                 branch: branch.to_string(),
-                path: existing.path.clone(),
+                path: existing_path,
             });
         }
     }

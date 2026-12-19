@@ -43,7 +43,15 @@ pub fn run(args: &RemoveArgs, global: &GlobalArgs) -> Result<()> {
 
     let name = target.display_name().to_string();
     let path = target.path.clone();
-    remove_worktree(&ctx, &target, args.force, global.quiet || args.json)?;
+    remove_worktree_inner(
+        &ctx,
+        &name,
+        &path,
+        target.is_main,
+        target.is_missing,
+        args.force,
+        global.quiet || args.json,
+    )?;
 
     let mut branch_deleted = false;
     match branch_to_delete {
@@ -91,28 +99,48 @@ pub fn remove_worktree(
     force: bool,
     quiet: bool,
 ) -> Result<()> {
-    if target.is_main {
+    remove_worktree_inner(
+        ctx,
+        target.display_name(),
+        &target.path,
+        target.is_main,
+        target.is_missing,
+        force,
+        quiet,
+    )
+}
+
+fn remove_worktree_inner(
+    ctx: &RepoContext,
+    display_name: &str,
+    path: &Path,
+    is_main: bool,
+    is_missing: bool,
+    force: bool,
+    quiet: bool,
+) -> Result<()> {
+    if is_main {
         return Err(Error::MainWorktree {
             action: "remove".to_string(),
         });
     }
 
-    if target.is_missing {
+    if is_missing {
         if !quiet {
             eprintln!(
                 "note: directory {} is missing; removing the stale registry entry",
-                target.path.display()
+                path.display()
             );
         }
-        gitcmd::worktree_remove(&ctx.main_root, &target.path, true)?;
+        gitcmd::worktree_remove(&ctx.main_root, path, true)?;
     } else {
-        if !force && is_dirty(&target.path)? {
+        if !force && is_dirty(path)? {
             return Err(Error::Dirty {
-                name: target.display_name().to_string(),
-                path: target.path.clone(),
+                name: display_name.to_string(),
+                path: path.to_path_buf(),
             });
         }
-        gitcmd::worktree_remove(&ctx.main_root, &target.path, force)?;
+        gitcmd::worktree_remove(&ctx.main_root, path, force)?;
     }
 
     Ok(())

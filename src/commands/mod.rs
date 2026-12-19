@@ -22,7 +22,7 @@ use crate::config::{self, Config};
 use crate::error::{Error, Result};
 use crate::model::WorktreeInfo;
 use crate::repo::{self, RepoContext};
-use crate::worktree::{self, ListOptions};
+use crate::worktree::{self, LightWorktree, ListOptions};
 
 /// Dispatch a parsed CLI invocation to its command implementation.
 pub fn dispatch(cli: &Cli) -> Result<()> {
@@ -98,18 +98,19 @@ pub(crate) fn prepare(global: &GlobalArgs) -> Result<(RepoContext, Config)> {
 }
 
 /// Resolve a worktree from an optional name: exact/branch/substring match via
-/// [`worktree::find`] when a name was given, otherwise the interactive picker
-/// (TTY-gated). `command` names the invoking subcommand for error messages.
+/// [`worktree::find_light`] when a name was given, otherwise the interactive
+/// picker (TTY-gated). `command` names the invoking subcommand for error
+/// messages.
 pub(crate) fn resolve_target(
     ctx: &RepoContext,
     name: Option<&str>,
     command: &str,
-) -> Result<WorktreeInfo> {
+) -> Result<LightWorktree> {
     match name {
-        Some(n) => worktree::find(ctx, n),
+        Some(n) => worktree::find_light(ctx, n),
         None => {
             let items = worktree::list(ctx, &ListOptions::default())?;
-            pick(&items, command)
+            Ok(LightWorktree::from(pick(&items, command)?))
         }
     }
 }

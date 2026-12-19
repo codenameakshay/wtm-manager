@@ -75,35 +75,177 @@ pub fn list(ctx: &RepoContext, opts: &ListOptions) -> Result<Vec<WorktreeInfo>> 
     Ok(infos)
 }
 
-/// Resolve `<name>` to a worktree: exact match on registry name, then branch
-/// name, then unique substring of the **display name** (the branch, or the
-/// registry name when HEAD is detached). Substring matching deliberately
-/// ignores a hidden registry id that the user never typed — agent worktrees
-/// share prefixes like `t3code-` while checking out unrelated branches.
-/// Unknown names are [`Error::WorktreeNotFound`]. Ambiguous substring
-/// matches are [`Error::WorktreeAmbiguous`], with the query kept separate
-/// from the candidate list. Never computes status.
-pub fn find(ctx: &RepoContext, name: &str) -> Result<WorktreeInfo> {
-    let infos = list(ctx, &ListOptions::default())?;
+/// Minimal worktree identity resolved directly from `.git` metadata without
+/// opening `libgit2` or resolving commit/status metadata.
+#[derive(Debug, Clone)]
+pub struct LightWorktree {
+    /// Registry name of the worktree (`"main"` for the main working tree).
+    pub name: String,
+    /// Absolute path to the worktree's working directory.
+    pub path: PathBuf,
+    /// Checked-out branch, or `None` when HEAD is detached or unreadable.
+    pub branch: Option<String>,
+    /// Whether this is the main working tree.
+    pub is_main: bool,
+    /// Whether the registry entry's directory is missing from disk.
+    pub is_missing: bool,
+}
 
-    if let Some(info) = infos.iter().find(|i| i.name == name) {
-        return Ok(info.clone());
+impl LightWorktree {
+    /// The label shown to users and matched by `<name>` arguments: the branch
+    /// name when one is checked out, otherwise the registry name.
+    pub fn display_name(&self) -> &str {
+        self.branch.as_deref().unwrap_or(&self.name)
     }
-    if let Some(info) = infos.iter().find(|i| i.branch.as_deref() == Some(name)) {
-        return Ok(info.clone());
+}
+
+impl From<WorktreeInfo> for LightWorktree {
+    fn from(info: WorktreeInfo) -> Self {
+        Self {
+            name: info.name,
+            path: info.path,
+            branch: info.branch,
+            is_main: info.is_main,
+            is_missing: info.is_missing,
+        }
+    }
+}
+
+/// Resolve `<name>` to a lightweight worktree handle without opening `git2`
+/// or reading commit/lock metadata:
+///
+/// 1. O(1) exact registry name match (`"main"` or direct
+///    `<git_dir>/worktrees/<name>` probe);
+/// 2. exact checked-out branch name match;
+/// 3. unique substring of `display_name()` (branch name, or registry name
+///    when detached — deliberately ignoring hidden registry ids).
+///
+/// Unknown names return [`Error::WorktreeNotFound`]. Ambiguous substring
+/// matches return [`Error::WorktreeAmbiguous`].
+pub fn find_light(ctx: &RepoContext, name: &str) -> Result<LightWorktree> {
+    // Tier 1 (O(1)): exact registry name `"main"`.
+    if name == "main" {
+        return Ok(light_main(ctx));
     }
 
-    let matches: Vec<&WorktreeInfo> = infos
-        .iter()
-        .filter(|i| i.display_name().contains(name))
-        .collect();
-    match matches.as_slice() {
-        [single] => Ok((*single).clone()),
+    // Tier 1 (O(1)): direct probe of `<git_dir>/worktrees/<name>`.
+    if is_safe_worktree_entry_name(name) {
+        let entry_dir = ctx.git_dir.join("worktrees").join(name);
+        if is_valid_worktree_dir(&entry_dir) && has_exact_entry_name(&entry_dir, name) {
+            return Ok(light_linked(ctx, name));
+        }
+    }
+
+    // Tier 2 (exact branch) and Tier 3 (unique substring of display_name).
+    // Only reads `<git_dir>/HEAD` and `<git_dir>/worktrees/*/HEAD`; never
+    // opens `git2`, computes short_ids, or canonicalizes non-matching paths.
+    struct Candidate {
+        is_main: bool,
+        name: String,
+        branch: Option<String>,
+    }
+
+    impl Candidate {
+        fn display_name(&self) -> &str {
+            self.branch.as_deref().unwrap_or(&self.name)
+        }
+    }
+
+    let mut exact_branch_match: Option<Candidate> = None;
+    let mut substring_matches: Vec<Candidate> = Vec::new();
+
+    let main_branch = read_head_branch(&ctx.git_dir.join("HEAD"));
+    if main_branch.as_deref() == Some(name) {
+        exact_branch_match = Some(Candidate {
+            is_main: true,
+            name: "main".to_string(),
+            branch: main_branch,
+        });
+    } else {
+        let main_display = main_branch.as_deref().unwrap_or("main");
+        if main_display.contains(name) {
+            substring_matches.push(Candidate {
+                is_main: true,
+                name: "main".to_string(),
+                branch: main_branch,
+            });
+        }
+    }
+
+    let worktrees_dir = ctx.git_dir.join("worktrees");
+    if let Ok(entries) = fs::read_dir(&worktrees_dir) {
+        for entry in entries.flatten() {
+            let Ok(entry_name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let entry_path = entry.path();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let is_dir = file_type.is_dir() || (file_type.is_symlink() && entry_path.is_dir());
+            if !is_dir
+                || !entry_path.join("gitdir").is_file()
+                || !entry_path.join("commondir").is_file()
+            {
+                continue;
+            }
+
+            let Ok(head_content) = fs::read_to_string(entry_path.join("HEAD")) else {
+                continue;
+            };
+            let branch = parse_head_branch(&head_content);
+
+            // Tier 1 (exact registry name) always beats Tier 2 (branch match),
+            // even for symlinked registry entries regardless of `read_dir` order.
+            if entry_name == name {
+                return Ok(light_linked_with_branch(ctx, &entry_name, branch));
+            }
+
+            if exact_branch_match.is_none() && branch.as_deref() == Some(name) {
+                exact_branch_match = Some(Candidate {
+                    is_main: false,
+                    name: entry_name,
+                    branch,
+                });
+                continue;
+            }
+
+            let display = branch.as_deref().unwrap_or(&entry_name);
+            if display.contains(name) {
+                substring_matches.push(Candidate {
+                    is_main: false,
+                    name: entry_name,
+                    branch,
+                });
+            }
+        }
+    }
+
+    if let Some(matched) = exact_branch_match {
+        return if matched.is_main {
+            Ok(light_main_with_branch(ctx, matched.branch))
+        } else {
+            Ok(light_linked_with_branch(ctx, &matched.name, matched.branch))
+        };
+    }
+
+    match substring_matches.as_slice() {
+        [single] => {
+            if single.is_main {
+                Ok(light_main_with_branch(ctx, single.branch.clone()))
+            } else {
+                Ok(light_linked_with_branch(
+                    ctx,
+                    &single.name,
+                    single.branch.clone(),
+                ))
+            }
+        }
         [] => Err(Error::WorktreeNotFound(name.to_string())),
         many => {
             let candidates = many
                 .iter()
-                .map(|i| i.display_name())
+                .map(Candidate::display_name)
                 .collect::<Vec<_>>()
                 .join(", ");
             Err(Error::WorktreeAmbiguous {
@@ -114,15 +256,314 @@ pub fn find(ctx: &RepoContext, name: &str) -> Result<WorktreeInfo> {
     }
 }
 
+/// Resolve `<name>` to a worktree: exact match on registry name, then branch
+/// name, then unique substring of the **display name** (the branch, or the
+/// registry name when HEAD is detached). Substring matching deliberately
+/// ignores a hidden registry id that the user never typed — agent worktrees
+/// share prefixes like `t3code-` while checking out unrelated branches.
+/// Unknown names are [`Error::WorktreeNotFound`]. Ambiguous substring
+/// matches are [`Error::WorktreeAmbiguous`], with the query kept separate
+/// from the candidate list. Never computes status.
+pub fn find(ctx: &RepoContext, name: &str) -> Result<WorktreeInfo> {
+    let light = find_light(ctx, name)?;
+    hydrate_light(ctx, &light)
+}
+
+/// Lightweight lookup of the worktree containing `path`, avoiding `git2` and
+/// full registry enumeration. Walks upward from the deepest existing ancestor
+/// of `path` to the nearest `.git` (innermost-first = longest prefix, which
+/// naturally handles nested worktrees), verifies its common dir against
+/// `ctx.git_dir`, and falls back to a lightweight `gitdir` scan only when the
+/// upward walk finds no match.
+pub fn containing_light(ctx: &RepoContext, path: &Path) -> Result<Option<LightWorktree>> {
+    let (probe, start_dir) = resolve_probe_and_start_dir(path);
+
+    if let Some(start) = start_dir {
+        let worktrees_dir = ctx.git_dir.join("worktrees");
+        for dir in start.ancestors() {
+            let dot_git = dir.join(".git");
+            let Ok(sym_meta) = fs::symlink_metadata(&dot_git) else {
+                continue;
+            };
+            let is_symlink = sym_meta.file_type().is_symlink();
+            let meta = if is_symlink {
+                fs::metadata(&dot_git).ok()
+            } else {
+                Some(sym_meta)
+            };
+            let Some(meta) = meta else {
+                continue;
+            };
+
+            if meta.is_dir() {
+                if dot_git.join("HEAD").is_file() {
+                    let git_dir = if is_symlink {
+                        crate::repo::canonicalize_lossy(&dot_git)
+                    } else {
+                        dot_git
+                    };
+                    if git_dir == ctx.git_dir && dir == ctx.main_root {
+                        return Ok(Some(light_main(ctx)));
+                    }
+                }
+            } else if meta.is_file() {
+                if let Some(gitdir_path) = crate::repo::parse_gitdir_file(&dot_git, dir) {
+                    if let Some(common_path) = crate::repo::read_commondir(&gitdir_path) {
+                        if crate::repo::canonicalize_lossy(&common_path) == ctx.git_dir {
+                            let canon_gitdir = crate::repo::canonicalize_lossy(&gitdir_path);
+                            if canon_gitdir.parent() == Some(worktrees_dir.as_path()) {
+                                if let Some(name) =
+                                    canon_gitdir.file_name().and_then(|n| n.to_str())
+                                {
+                                    let branch = read_head_branch(&canon_gitdir.join("HEAD"));
+                                    return Ok(Some(LightWorktree {
+                                        name: name.to_string(),
+                                        path: dir.to_path_buf(),
+                                        branch,
+                                        is_main: false,
+                                        is_missing: false,
+                                    }));
+                                }
+                            }
+                        }
+                    } else if crate::repo::canonicalize_lossy(&gitdir_path) == ctx.git_dir
+                        && dir == ctx.main_root
+                    {
+                        return Ok(Some(light_main(ctx)));
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback: lightweight scan over main + `<git_dir>/worktrees/*/gitdir`
+    // (handles paths outside the repo or worktrees whose `.git` file is missing).
+    let mut best: Option<(bool, String, PathBuf, usize)> = None;
+
+    if ctx.main_root.exists() && probe.starts_with(&ctx.main_root) {
+        let depth = ctx.main_root.components().count();
+        best = Some((true, "main".to_string(), ctx.main_root.clone(), depth));
+    }
+
+    let worktrees_dir = ctx.git_dir.join("worktrees");
+    if let Ok(entries) = fs::read_dir(&worktrees_dir) {
+        for entry in entries.flatten() {
+            let Ok(entry_name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let entry_path = entry.path();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let is_dir = file_type.is_dir() || (file_type.is_symlink() && entry_path.is_dir());
+            if !is_dir {
+                continue;
+            }
+            let Some(wt_path) = registered_path(&ctx.git_dir, &entry_name) else {
+                continue;
+            };
+            let Ok(canon_wt) = fs::canonicalize(&wt_path) else {
+                continue;
+            };
+            if probe.starts_with(&canon_wt) {
+                let depth = canon_wt.components().count();
+                if best.as_ref().is_none_or(|b| depth > b.3) {
+                    best = Some((false, entry_name, canon_wt, depth));
+                }
+            }
+        }
+    }
+
+    Ok(best.map(|(is_main, name, wt_path, _)| {
+        if is_main {
+            light_main(ctx)
+        } else {
+            let branch = read_head_branch(&ctx.git_dir.join("worktrees").join(&name).join("HEAD"));
+            LightWorktree {
+                name,
+                path: wt_path,
+                branch,
+                is_main: false,
+                is_missing: false,
+            }
+        }
+    }))
+}
+
 /// Worktree containing `path` (used to detect "you are removing the worktree
 /// you are standing in"). None if path is in no known worktree.
 pub fn containing(ctx: &RepoContext, path: &Path) -> Result<Option<WorktreeInfo>> {
-    let infos = list(ctx, &ListOptions::default())?;
-    let probe = crate::repo::canonicalize_lossy(path);
-    Ok(infos
-        .into_iter()
-        .filter(|i| !i.is_missing && probe.starts_with(&i.path))
-        .max_by_key(|i| i.path.components().count()))
+    let Some(light) = containing_light(ctx, path)? else {
+        return Ok(None);
+    };
+    Ok(Some(hydrate_light(ctx, &light)?))
+}
+
+/// Return the path of the worktree that currently has `branch` checked out, if
+/// any, by reading `<git_dir>/HEAD` and `<git_dir>/worktrees/*/HEAD` directly.
+pub(crate) fn find_branch_checked_out(ctx: &RepoContext, branch: &str) -> Result<Option<PathBuf>> {
+    if read_head_branch(&ctx.git_dir.join("HEAD")).as_deref() == Some(branch) {
+        return Ok(Some(ctx.main_root.clone()));
+    }
+
+    let worktrees_dir = ctx.git_dir.join("worktrees");
+    if let Ok(entries) = fs::read_dir(&worktrees_dir) {
+        for entry in entries.flatten() {
+            let Ok(entry_name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let entry_path = entry.path();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let is_dir = file_type.is_dir() || (file_type.is_symlink() && entry_path.is_dir());
+            if !is_dir {
+                continue;
+            }
+            if read_head_branch(&entry_path.join("HEAD")).as_deref() == Some(branch)
+                && entry_path.join("gitdir").is_file()
+            {
+                let (wt_path, _) = linked_path(&ctx.git_dir, &entry_name);
+                return Ok(Some(wt_path));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+fn hydrate_light(ctx: &RepoContext, light: &LightWorktree) -> Result<WorktreeInfo> {
+    let main_repo = ctx.open_main()?;
+    if light.is_main {
+        Ok(main_info(ctx, &main_repo))
+    } else {
+        Ok(linked_info(ctx, &main_repo, &light.name))
+    }
+}
+
+fn is_safe_worktree_entry_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+}
+
+fn is_valid_worktree_dir(entry_dir: &Path) -> bool {
+    entry_dir.is_dir()
+        && entry_dir.join("gitdir").is_file()
+        && entry_dir.join("HEAD").is_file()
+        && entry_dir.join("commondir").is_file()
+}
+
+/// Guard against case-insensitive filesystems (e.g. macOS APFS) matching
+/// `"feat-a"` to an on-disk directory named `"Feat-A"` on the O(1) direct probe.
+fn has_exact_entry_name(entry_dir: &Path, expected: &str) -> bool {
+    let Ok(sym_meta) = fs::symlink_metadata(entry_dir) else {
+        return false;
+    };
+    if sym_meta.file_type().is_symlink() {
+        return false;
+    }
+    fs::canonicalize(entry_dir)
+        .ok()
+        .and_then(|canon| canon.file_name().map(|n| n == expected))
+        .unwrap_or(false)
+}
+
+fn light_main(ctx: &RepoContext) -> LightWorktree {
+    let branch = read_head_branch(&ctx.git_dir.join("HEAD"));
+    light_main_with_branch(ctx, branch)
+}
+
+fn light_main_with_branch(ctx: &RepoContext, branch: Option<String>) -> LightWorktree {
+    LightWorktree {
+        name: "main".to_string(),
+        path: ctx.main_root.clone(),
+        branch,
+        is_main: true,
+        is_missing: !ctx.main_root.exists(),
+    }
+}
+
+fn light_linked(ctx: &RepoContext, name: &str) -> LightWorktree {
+    let branch = read_head_branch(&ctx.git_dir.join("worktrees").join(name).join("HEAD"));
+    light_linked_with_branch(ctx, name, branch)
+}
+
+fn light_linked_with_branch(
+    ctx: &RepoContext,
+    name: &str,
+    branch: Option<String>,
+) -> LightWorktree {
+    let (path, is_missing) = linked_path(&ctx.git_dir, name);
+    LightWorktree {
+        name: name.to_string(),
+        path,
+        branch,
+        is_main: false,
+        is_missing,
+    }
+}
+
+fn read_head_branch(head_file: &Path) -> Option<String> {
+    let content = fs::read_to_string(head_file).ok()?;
+    parse_head_branch(&content)
+}
+
+fn parse_head_branch(content: &str) -> Option<String> {
+    let line = content.lines().next()?.trim();
+    let refname = line.strip_prefix("ref:")?.trim();
+    refname.strip_prefix("refs/heads/").map(str::to_owned)
+}
+
+/// Canonicalize `path` (or its deepest existing ancestor, preserving any
+/// non-existent trailing components) and return the deepest existing directory
+/// to start upward `.git` walks from.
+fn resolve_probe_and_start_dir(path: &Path) -> (PathBuf, Option<PathBuf>) {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+
+    if let Ok(canon) = fs::canonicalize(&abs) {
+        let start_dir = if canon.is_dir() {
+            Some(canon.clone())
+        } else {
+            canon.parent().map(Path::to_path_buf)
+        };
+        return (canon, start_dir);
+    }
+
+    let mut suffix = Vec::new();
+    let mut cur = abs.as_path();
+    while let Some(part) = cur.file_name() {
+        suffix.push(part.to_os_string());
+        match cur.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => {
+                if let Ok(canon_ancestor) = fs::canonicalize(parent) {
+                    let start_dir = if canon_ancestor.is_dir() {
+                        Some(canon_ancestor.clone())
+                    } else {
+                        canon_ancestor.parent().map(Path::to_path_buf)
+                    };
+                    let mut probe = canon_ancestor;
+                    for s in suffix.into_iter().rev() {
+                        probe.push(s);
+                    }
+                    return (probe, start_dir);
+                }
+                cur = parent;
+            }
+            _ => break,
+        }
+    }
+
+    (abs, None)
 }
 
 /// Cap on dirty file paths stored in [`WorktreeDetails`] (the total count is
@@ -458,11 +899,32 @@ fn linked_info(ctx: &RepoContext, main_repo: &git2::Repository, name: &str) -> W
 }
 
 /// Recover a registry entry's worktree path textually from
-/// `git_dir/worktrees/<name>/gitdir` (which stores `<worktree>/.git`).
+/// `git_dir/worktrees/<name>/gitdir` (which stores `<worktree>/.git`, either
+/// absolute or relative to `git_dir/worktrees/<name>`).
 fn registered_path(git_dir: &Path, name: &str) -> Option<PathBuf> {
-    let content = fs::read_to_string(git_dir.join("worktrees").join(name).join("gitdir")).ok()?;
-    let dotgit = PathBuf::from(content.trim());
+    let entry_dir = git_dir.join("worktrees").join(name);
+    let content = fs::read_to_string(entry_dir.join("gitdir")).ok()?;
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw = Path::new(trimmed);
+    let dotgit = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        crate::template::normalize(&entry_dir.join(raw))
+    };
     dotgit.parent().map(Path::to_path_buf)
+}
+
+/// Resolve a linked worktree's canonical path (when present on disk) and
+/// whether its directory is missing.
+fn linked_path(git_dir: &Path, name: &str) -> (PathBuf, bool) {
+    match registered_path(git_dir, name) {
+        Some(p) if p.exists() => (crate::repo::canonicalize_lossy(&p), false),
+        Some(p) => (p, true),
+        None => (git_dir.join("worktrees").join(name), true),
+    }
 }
 
 /// Cheap branch + short HEAD sha for a linked worktree, read textually from
@@ -960,5 +1422,194 @@ mod tests {
             "main"
         );
         assert!(containing(&ctx, tmp.path()).unwrap().is_none());
+    }
+
+    #[test]
+    fn find_light_enforces_precedence_safety_and_detached_and_missing() {
+        let (tmp, ctx) = fixture();
+        // Worktree A: registry name "alpha", branch "beta"
+        add_worktree(&ctx, &tmp.path().join("wts").join("alpha"), "beta");
+        // Worktree B: registry name "beta", branch "gamma"
+        add_worktree(&ctx, &tmp.path().join("wts").join("beta"), "gamma");
+        // Worktree C: detached HEAD, registry name "det-box"
+        let det = tmp.path().join("wts").join("det-box");
+        git(
+            &ctx.main_root,
+            &["worktree", "add", "--detach", det.to_str().unwrap()],
+        );
+        // Worktree D: mixed-case registry name to verify case-sensitive lookup
+        add_worktree(&ctx, &tmp.path().join("wts").join("MixedCase"), "MixedCase");
+        // Worktree E: missing directory on disk
+        let gone = tmp.path().join("wts").join("gone-dir");
+        add_worktree(&ctx, &gone, "gone-branch");
+        fs::remove_dir_all(&gone).unwrap();
+
+        // Tier 1 (exact registry name) beats Tier 2 (exact branch name).
+        let exact_reg = find_light(&ctx, "beta").unwrap();
+        assert_eq!(exact_reg.name, "beta");
+        assert_eq!(exact_reg.branch.as_deref(), Some("gamma"));
+
+        // Tier 2 (exact branch name) resolves when no registry dir shares the name.
+        let exact_branch = find_light(&ctx, "gamma").unwrap();
+        assert_eq!(exact_branch.name, "beta");
+
+        // Detached HEAD resolves by registry name and unique substring of display_name.
+        let det_exact = find_light(&ctx, "det-box").unwrap();
+        assert_eq!(det_exact.branch, None);
+        assert_eq!(det_exact.display_name(), "det-box");
+        assert_eq!(find_light(&ctx, "t-bo").unwrap().name, "det-box");
+
+        // Case-sensitive even on case-insensitive APFS.
+        assert_eq!(find_light(&ctx, "MixedCase").unwrap().name, "MixedCase");
+        assert!(matches!(
+            find_light(&ctx, "mixedcase").unwrap_err(),
+            Error::WorktreeNotFound(_)
+        ));
+
+        // Path traversal / unsafe component queries are never treated as registry paths.
+        for unsafe_query in [".", "..", "../HEAD", "a\\b", "a\0b"] {
+            assert!(
+                matches!(
+                    find_light(&ctx, unsafe_query).unwrap_err(),
+                    Error::WorktreeNotFound(_)
+                ),
+                "query {unsafe_query:?} must not resolve"
+            );
+        }
+
+        // Missing worktree resolves via both registry name and branch, and `find` hydrates metadata.
+        let missing_by_reg = find_light(&ctx, "gone-dir").unwrap();
+        assert!(missing_by_reg.is_missing);
+        assert_eq!(missing_by_reg.branch.as_deref(), Some("gone-branch"));
+        let missing_by_branch = find_light(&ctx, "gone-branch").unwrap();
+        assert_eq!(missing_by_branch.name, "gone-dir");
+        assert!(missing_by_branch.is_missing);
+
+        let full = find(&ctx, "gone-dir").unwrap();
+        assert!(full.is_missing);
+        assert!(full.is_prunable);
+        assert_eq!(full.branch.as_deref(), Some("gone-branch"));
+    }
+
+    #[test]
+    fn find_light_resolves_main_when_on_non_main_branch() {
+        let (_tmp, ctx) = fixture();
+        git(&ctx.main_root, &["checkout", "-b", "develop"]);
+
+        assert!(find_light(&ctx, "main").unwrap().is_main);
+        assert!(find_light(&ctx, "develop").unwrap().is_main);
+        assert!(find_light(&ctx, "velo").unwrap().is_main);
+        assert!(matches!(
+            find_light(&ctx, "mai").unwrap_err(),
+            Error::WorktreeNotFound(_)
+        ));
+    }
+
+    #[test]
+    fn containing_handles_nested_worktrees_nonexistent_children_and_unrelated_repos() {
+        let (tmp, ctx) = fixture();
+        let nested = ctx
+            .main_root
+            .join(".claude")
+            .join("worktrees")
+            .join("agent");
+        add_worktree(&ctx, &nested, "agent-branch");
+        let nested_sub = nested.join("src");
+        fs::create_dir_all(&nested_sub).unwrap();
+
+        // Innermost nested worktree wins over main, including for non-existent descendants.
+        assert_eq!(
+            containing_light(&ctx, &nested_sub).unwrap().unwrap().name,
+            "agent"
+        );
+        assert_eq!(
+            containing_light(&ctx, &nested.join("no").join("such").join("file.rs"))
+                .unwrap()
+                .unwrap()
+                .name,
+            "agent"
+        );
+        // Existing file inside nested worktree.
+        let file = nested_sub.join("f.txt");
+        fs::write(&file, "hi").unwrap();
+        assert_eq!(
+            containing_light(&ctx, &file).unwrap().unwrap().name,
+            "agent"
+        );
+
+        // Parent directory outside the nested worktree belongs to main.
+        assert_eq!(
+            containing_light(&ctx, &ctx.main_root.join(".claude"))
+                .unwrap()
+                .unwrap()
+                .name,
+            "main"
+        );
+
+        // Unrelated nested git repo inside main still maps to `ctx`'s main worktree.
+        let other = ctx.main_root.join("vendor").join("other-repo");
+        init_repo(&other);
+        assert_eq!(
+            containing_light(&ctx, &other.join("README.md"))
+                .unwrap()
+                .unwrap()
+                .name,
+            "main"
+        );
+
+        // Missing linked worktree is excluded (falls back to main when nested, None when outside).
+        let outside_wt = tmp.path().join("wts").join("ephemeral");
+        add_worktree(&ctx, &outside_wt, "ephemeral");
+        fs::remove_dir_all(&outside_wt).unwrap();
+        assert!(containing_light(&ctx, &outside_wt).unwrap().is_none());
+    }
+
+    #[test]
+    fn find_branch_checked_out_checks_main_and_linked_worktrees() {
+        let (tmp, ctx) = fixture();
+        let dest = tmp.path().join("wts").join("feat");
+        add_worktree(&ctx, &dest, "feat/topic");
+
+        assert_eq!(
+            find_branch_checked_out(&ctx, "main").unwrap(),
+            Some(ctx.main_root.clone())
+        );
+        assert_eq!(
+            find_branch_checked_out(&ctx, "feat/topic").unwrap(),
+            Some(fs::canonicalize(&dest).unwrap())
+        );
+        assert_eq!(find_branch_checked_out(&ctx, "unattached").unwrap(), None);
+    }
+
+    #[test]
+    fn find_light_symlink_registry_beats_branch_and_requires_commondir() {
+        let (tmp, ctx) = fixture();
+        // Create worktree "alpha" on branch "sym-target".
+        add_worktree(&ctx, &tmp.path().join("wts").join("alpha"), "sym-target");
+        // Create another real worktree "real-wt" on branch "other".
+        add_worktree(&ctx, &tmp.path().join("wts").join("real-wt"), "other");
+
+        // Symlink `<git_dir>/worktrees/sym-target` -> `real-wt`.
+        let wt_reg = ctx.git_dir.join("worktrees");
+        std::os::unix::fs::symlink(wt_reg.join("real-wt"), wt_reg.join("sym-target")).unwrap();
+
+        // Exact registry name ("sym-target") must win over branch "sym-target" on "alpha".
+        let found = find_light(&ctx, "sym-target").unwrap();
+        assert_eq!(found.name, "sym-target");
+        assert_eq!(found.branch.as_deref(), Some("other"));
+
+        // Invalid registry entry missing `commondir` must be ignored by `find_light`.
+        let bogus = wt_reg.join("bogus-no-common");
+        fs::create_dir(&bogus).unwrap();
+        fs::write(bogus.join("HEAD"), "ref: refs/heads/bogus-branch\n").unwrap();
+        fs::write(bogus.join("gitdir"), "/nonexistent/.git\n").unwrap();
+        assert!(matches!(
+            find_light(&ctx, "bogus-no-common").unwrap_err(),
+            Error::WorktreeNotFound(_)
+        ));
+        assert!(matches!(
+            find_light(&ctx, "bogus-branch").unwrap_err(),
+            Error::WorktreeNotFound(_)
+        ));
     }
 }

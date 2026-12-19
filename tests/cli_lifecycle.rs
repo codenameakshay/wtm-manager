@@ -291,3 +291,41 @@ fn list_from_inside_linked_worktree_subdir_resolves_main_registry() {
         "the linked worktree itself must be listed too"
     );
 }
+
+#[test]
+fn path_without_args_from_linked_nested_and_with_git_dir_env() {
+    let repo = TestRepo::new();
+    repo.wtm().args(["add", "feature-x"]).assert().success();
+    let wt = canon(&repo.default_worktree_path("feature-x"));
+    let sub = wt.join("nested").join("dir");
+    std::fs::create_dir_all(&sub).unwrap();
+
+    // No-arg `wtm path` inside a linked worktree subdir prints that worktree root.
+    let assert = repo.wtm_in(&sub).arg("path").assert().success();
+    assert_eq!(canon(Path::new(stdout_str(&assert).trim())), wt);
+
+    // `-C <main> path` while cwd is inside the linked worktree also prints that worktree root.
+    let assert = repo
+        .wtm_in(&sub)
+        .args(["-C", repo.root().to_str().unwrap(), "path"])
+        .assert()
+        .success();
+    assert_eq!(canon(Path::new(stdout_str(&assert).trim())), wt);
+
+    // Nested linked worktree inside main prints the nested worktree root.
+    let nested = repo.root().join(".claude").join("worktrees").join("agent");
+    repo.add_worktree_raw("agent-nested", &nested);
+    let nested_sub = nested.join("deep");
+    std::fs::create_dir_all(&nested_sub).unwrap();
+    let assert = repo.wtm_in(&nested_sub).arg("path").assert().success();
+    assert_eq!(canon(Path::new(stdout_str(&assert).trim())), canon(&nested));
+
+    // When `GIT_DIR` env var is set, discovery falls back cleanly to libgit2.
+    let assert = repo
+        .wtm_in(&sub)
+        .env("GIT_DIR", repo.root().join(".git"))
+        .arg("path")
+        .assert()
+        .success();
+    assert_eq!(canon(Path::new(stdout_str(&assert).trim())), wt);
+}
