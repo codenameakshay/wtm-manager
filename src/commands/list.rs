@@ -21,10 +21,10 @@ pub fn run(args: &ListArgs, global: &GlobalArgs) -> Result<()> {
     let items = worktree::list(&ctx, &ListOptions { with_status, base })?;
 
     if args.json {
-        println!("{}", output::render_json(&items));
+        output::print_json(&items);
     } else {
         let color = output::use_color(global.color);
-        println!("{}", output::render_table(&items, color, with_status));
+        output::print_table(&items, color, with_status);
     }
     Ok(())
 }

@@ -62,6 +62,212 @@ fn init_emits_cd_file_shell_wrapper_for_zsh_and_bash() {
     }
 }
 
+#[cfg(unix)]
+fn available_shells() -> Vec<&'static str> {
+    ["bash", "zsh"]
+        .into_iter()
+        .filter(|sh| {
+            std::process::Command::new(sh)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn shell_path_with(extra_dirs: &[&Path]) -> std::ffi::OsString {
+    let mut dirs: Vec<std::path::PathBuf> = extra_dirs.iter().map(|p| p.to_path_buf()).collect();
+    if let Some(existing) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&existing));
+    }
+    std::env::join_paths(dirs).expect("join PATH")
+}
+
+#[cfg(unix)]
+#[test]
+fn shell_wrapper_bypasses_mktemp_for_non_cd_commands() {
+    let repo = TestRepo::new();
+    let wtm_bin = Path::new(env!("CARGO_BIN_EXE_wtm"));
+    let wtm_dir = wtm_bin.parent().expect("wtm binary parent dir");
+
+    let trap_bin = repo.base().join("trap-bin");
+    std::fs::create_dir_all(&trap_bin).unwrap();
+    common::write_executable_script(
+        &trap_bin.join("mktemp"),
+        "#!/bin/sh\necho 'mktemp must not be called for non-cd commands' >&2\nexit 99\n",
+    );
+    let cache_dir = repo.base().join("xdg-cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let path_env = shell_path_with(&[&trap_bin, wtm_dir]);
+
+    let shells = available_shells();
+    assert!(!shells.is_empty(), "expected at least bash or zsh");
+
+    for shell in shells {
+        let script = format!(
+            r#"
+eval "$(command wtm init {shell})"
+wtm --version >/dev/null || exit 11
+wtm -V >/dev/null || exit 12
+wtm path >/dev/null || exit 13
+wtm list --fast --json >/dev/null || exit 14
+wtm -C "$REPO_ROOT" list --fast >/dev/null || exit 15
+wtm --repo="$REPO_ROOT" path >/dev/null || exit 16
+"#
+        );
+        let mut cmd = std::process::Command::new(shell);
+        if shell == "zsh" {
+            cmd.arg("-f");
+        } else {
+            cmd.args(["--norc", "--noprofile"]);
+        }
+        let out = cmd
+            .args(["-c", &script])
+            .current_dir(repo.root())
+            .env("PATH", &path_env)
+            .env("REPO_ROOT", repo.root())
+            .env("XDG_CACHE_HOME", &cache_dir)
+            .env("WTM_CONFIG_DIR", repo.base().join("wtm-config"))
+            .output()
+            .expect("spawn shell");
+        assert!(
+            out.status.success(),
+            "{shell} non-cd bypass failed ({}):\nstdout:\n{}\nstderr:\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "{shell} wrapper emitted unexpected stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn shell_wrapper_cds_for_add_cd_switch_and_dash_c_switch() {
+    let wtm_bin = Path::new(env!("CARGO_BIN_EXE_wtm"));
+    let wtm_dir = wtm_bin.parent().expect("wtm binary parent dir");
+    let path_env = shell_path_with(&[wtm_dir]);
+
+    let shells = available_shells();
+    assert!(!shells.is_empty(), "expected at least bash or zsh");
+
+    for shell in shells {
+        let repo = TestRepo::new();
+        let outside = repo.base().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let cache_dir = repo.base().join("xdg-cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let script = format!(
+            r#"
+eval "$(command wtm init {shell})"
+wtm add feat --cd >/dev/null || exit 21
+pwd
+wtm switch main || exit 22
+pwd
+builtin cd -- "$OUTSIDE" || exit 23
+wtm -C "$REPO_ROOT" switch feat || exit 24
+pwd
+builtin cd -- "$OUTSIDE" || exit 25
+wtm --repo="$REPO_ROOT" switch main || exit 26
+pwd
+"#
+        );
+        let mut cmd = std::process::Command::new(shell);
+        if shell == "zsh" {
+            cmd.arg("-f");
+        } else {
+            cmd.args(["--norc", "--noprofile"]);
+        }
+        let out = cmd
+            .args(["-c", &script])
+            .current_dir(repo.root())
+            .env("PATH", &path_env)
+            .env("REPO_ROOT", repo.root())
+            .env("OUTSIDE", &outside)
+            .env("XDG_CACHE_HOME", &cache_dir)
+            .env("WTM_CONFIG_DIR", repo.base().join("wtm-config"))
+            .output()
+            .expect("spawn shell");
+        assert!(
+            out.status.success(),
+            "{shell} cd-on-exit failed ({}):\nstdout:\n{}\nstderr:\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        let stdout = String::from_utf8(out.stdout).expect("utf-8 stdout");
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(
+            lines.len(),
+            4,
+            "{shell} expected 4 pwd lines, got: {lines:?}"
+        );
+
+        let feat_path = canon(&repo.default_worktree_path("feat"));
+        let main_path = canon(repo.root());
+        assert_eq!(canon(Path::new(lines[0])), feat_path, "{shell} add --cd");
+        assert_eq!(canon(Path::new(lines[1])), main_path, "{shell} switch main");
+        assert_eq!(
+            canon(Path::new(lines[2])),
+            feat_path,
+            "{shell} -C <dir> switch feat"
+        );
+        assert_eq!(
+            canon(Path::new(lines[3])),
+            main_path,
+            "{shell} --repo=<dir> switch main"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn zsh_init_caches_completions_when_newer_than_binary() {
+    if !available_shells().contains(&"zsh") {
+        return;
+    }
+    let repo = TestRepo::new();
+    let wtm_bin = Path::new(env!("CARGO_BIN_EXE_wtm"));
+    let wtm_dir = wtm_bin.parent().expect("wtm binary parent dir");
+    let path_env = shell_path_with(&[wtm_dir]);
+    let cache_dir = repo.base().join("xdg-cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    // First init populates the cache file.
+    let out = std::process::Command::new("zsh")
+        .args(["-f", "-c", r#"eval "$(command wtm init zsh)""#])
+        .env("PATH", &path_env)
+        .env("XDG_CACHE_HOME", &cache_dir)
+        .output()
+        .expect("spawn zsh");
+    assert!(out.status.success());
+
+    let comp_file = cache_dir.join("wtm").join("_wtm");
+    let first = std::fs::read_to_string(&comp_file).expect("cached completion file");
+    assert!(first.contains("_wtm"), "first init must generate _wtm");
+
+    // Overwrite with a newer sentinel; second init must reuse the cached file.
+    std::fs::write(&comp_file, "# cached-sentinel\n").unwrap();
+    let out = std::process::Command::new("zsh")
+        .args(["-f", "-c", r#"eval "$(command wtm init zsh)""#])
+        .env("PATH", &path_env)
+        .env("XDG_CACHE_HOME", &cache_dir)
+        .output()
+        .expect("spawn zsh");
+    assert!(out.status.success());
+    assert_eq!(
+        std::fs::read_to_string(&comp_file).unwrap(),
+        "# cached-sentinel\n",
+        "warm zsh init must skip regenerating completions when cache is up to date"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // cd-on-exit (WTM_CD_FILE) mechanism
 // ---------------------------------------------------------------------------

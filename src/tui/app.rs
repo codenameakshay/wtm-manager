@@ -277,9 +277,9 @@ impl App {
     /// Recompute `filtered` and restore the cursor to `keep` when that row
     /// still matches, clamping otherwise.
     fn apply_filter(&mut self, keep: Option<&Path>) {
-        self.filtered = (0..self.rows.len())
-            .filter(|&i| row_matches(&self.rows[i], &self.filter))
-            .collect();
+        self.filtered.clear();
+        self.filtered
+            .extend((0..self.rows.len()).filter(|&i| row_matches(&self.rows[i], &self.filter)));
         self.cursor = keep
             .and_then(|p| self.filtered.iter().position(|&i| self.rows[i].path == p))
             .unwrap_or_else(|| self.cursor.min(self.filtered.len().saturating_sub(1)));
@@ -694,25 +694,40 @@ impl App {
 }
 
 /// Case-insensitive subsequence match of the filter against the row's
-/// display name, registry name, and path.
+/// display name, registry name, and path (zero heap allocations for UTF-8).
 fn row_matches(info: &WorktreeInfo, filter: &str) -> bool {
     if filter.is_empty() {
         return true;
     }
-    let filter = filter.to_lowercase();
-    [
-        info.display_name().to_lowercase(),
-        info.name.to_lowercase(),
-        info.path.to_string_lossy().to_lowercase(),
-    ]
-    .iter()
-    .any(|hay| is_subsequence(&filter, hay))
+    let display = info.display_name();
+    if is_subsequence_ignore_case(filter, display) {
+        return true;
+    }
+    if info.name != display && is_subsequence_ignore_case(filter, &info.name) {
+        return true;
+    }
+    match info.path.to_str() {
+        Some(path) => is_subsequence_ignore_case(filter, path),
+        None => is_subsequence_ignore_case(filter, &info.path.to_string_lossy()),
+    }
 }
 
-/// Is `needle` a subsequence of `hay` (all chars appear, in order)?
-fn is_subsequence(needle: &str, hay: &str) -> bool {
-    let mut chars = hay.chars();
-    needle.chars().all(|n| chars.any(|h| h == n))
+/// Is `needle` a case-insensitive subsequence of `hay` (all chars appear, in
+/// order)? Uses a byte-level ASCII fast path and a zero-allocation Unicode
+/// fallback.
+fn is_subsequence_ignore_case(needle: &str, hay: &str) -> bool {
+    if needle.is_ascii() && hay.is_ascii() {
+        let mut hay_bytes = hay.bytes();
+        return needle.bytes().all(|n| {
+            let n = n.to_ascii_lowercase();
+            hay_bytes.any(|h| h.to_ascii_lowercase() == n)
+        });
+    }
+    let mut hay_chars = hay.chars().flat_map(char::to_lowercase);
+    needle
+        .chars()
+        .flat_map(char::to_lowercase)
+        .all(|n| hay_chars.any(|h| h == n))
 }
 
 #[cfg(test)]
@@ -1214,5 +1229,23 @@ mod tests {
             assert!(fx.is_empty());
             assert!(app.message.as_ref().unwrap().text.contains("missing"));
         }
+    }
+
+    #[test]
+    fn row_matches_case_insensitive_ascii_and_unicode() {
+        let mut row = info("reg-id-99", false);
+        row.branch = Some("Feat/Café-Über".to_string());
+        row.path = PathBuf::from("/Users/dev/Worktrees/reg-id-99");
+
+        assert!(row_matches(&row, ""));
+        assert!(row_matches(&row, "FTC"));
+        assert!(row_matches(&row, "café"));
+        assert!(row_matches(&row, "CAFÉ"));
+        assert!(row_matches(&row, "über"));
+        assert!(row_matches(&row, "ÜB"));
+        assert!(row_matches(&row, "REG99"));
+        assert!(row_matches(&row, "USRWK99"));
+        assert!(!row_matches(&row, "zzz"));
+        assert!(!row_matches(&row, "éfa")); // wrong order
     }
 }

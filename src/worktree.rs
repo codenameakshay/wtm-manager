@@ -1024,41 +1024,52 @@ pub fn dirty_status_options() -> git2::StatusOptions {
 pub fn details(path: &Path) -> Option<WorktreeDetails> {
     let repo = git2::Repository::open(path).ok()?;
 
-    let upstream = repo
-        .head()
-        .ok()
-        .filter(|h| h.is_branch())
-        .and_then(|h| h.shorthand().ok().map(str::to_owned))
-        .and_then(|name| repo.find_branch(&name, git2::BranchType::Local).ok())
-        .and_then(|b| b.upstream().ok())
-        .and_then(|u| u.name().ok().flatten().map(str::to_owned));
+    let (upstream, head_oid) = match repo.head() {
+        Ok(head) => {
+            let head_oid = head.peel_to_commit().ok().map(|c| c.id());
+            let upstream = if head.is_branch() {
+                git2::Branch::wrap(head)
+                    .upstream()
+                    .ok()
+                    .and_then(|u| u.name().ok().flatten().map(str::to_owned))
+            } else {
+                None
+            };
+            (upstream, head_oid)
+        }
+        Err(_) => (None, None),
+    };
 
     let mut status_opts = dirty_status_options();
     let (dirty_files, dirty_total) = match repo.statuses(Some(&mut status_opts)) {
         Ok(statuses) => {
-            let files = statuses
-                .iter()
-                .take(DETAIL_DIRTY_CAP)
-                .filter_map(|e| e.path().ok().map(str::to_owned))
-                .collect();
-            (files, Some(statuses.len()))
+            let total = statuses.len();
+            let mut files = Vec::with_capacity(total.min(DETAIL_DIRTY_CAP));
+            for entry in statuses.iter().take(DETAIL_DIRTY_CAP) {
+                if let Ok(path) = entry.path() {
+                    files.push(path.to_owned());
+                }
+            }
+            (files, Some(total))
         }
         Err(_) => (Vec::new(), None),
     };
 
     // Recent history from HEAD; an unborn branch yields no commits.
     let mut commits = Vec::new();
-    if let Ok(mut walk) = repo.revwalk() {
-        if walk.push_head().is_ok() {
-            commits = walk
-                .take(DETAIL_COMMIT_CAP)
-                .filter_map(|oid| oid.ok())
-                .filter_map(|oid| repo.find_commit(oid).ok())
-                .map(|c| CommitLine {
-                    id: short_id(&repo, c.id()).unwrap_or_else(|| c.id().to_string()),
-                    summary: c.summary().ok().flatten().unwrap_or("").to_string(),
-                })
-                .collect();
+    if let Some(head_oid) = head_oid {
+        if let Ok(mut walk) = repo.revwalk() {
+            if walk.push(head_oid).is_ok() {
+                commits.reserve(DETAIL_COMMIT_CAP);
+                for oid in walk.take(DETAIL_COMMIT_CAP).flatten() {
+                    if let Ok(c) = repo.find_commit(oid) {
+                        commits.push(CommitLine {
+                            id: short_hex(oid),
+                            summary: c.summary().ok().flatten().unwrap_or("").to_string(),
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -1068,6 +1079,23 @@ pub fn details(path: &Path) -> Option<WorktreeDetails> {
         dirty_total,
         commits,
     })
+}
+
+/// Fast 7-character lowercase hex abbreviation of `oid` without an ODB prefix
+/// disambiguation scan.
+fn short_hex(oid: git2::Oid) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let b = oid.as_bytes();
+    let buf = [
+        HEX[(b[0] >> 4) as usize],
+        HEX[(b[0] & 0x0f) as usize],
+        HEX[(b[1] >> 4) as usize],
+        HEX[(b[1] & 0x0f) as usize],
+        HEX[(b[2] >> 4) as usize],
+        HEX[(b[2] & 0x0f) as usize],
+        HEX[(b[3] >> 4) as usize],
+    ];
+    String::from_utf8(buf.to_vec()).expect("hex ASCII bytes are valid UTF-8")
 }
 
 /// Base tip resolved once in the main repository; shared read-only across the

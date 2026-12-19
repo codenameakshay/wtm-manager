@@ -7,38 +7,71 @@ use crate::error::{Error, Result};
 
 /// The wrapper function. Valid in both zsh and bash.
 ///
-/// It creates a temp file, exports its path as `$WTM_CD_FILE`, and cd's into
-/// whatever path the binary wrote there. Unlike stdout capture, this works
-/// for the full-screen TUI too (which owns the terminal).
+/// Commands that never request a directory change bypass temp-file creation
+/// completely (zero `mktemp`/`rm` forks). Commands that can write
+/// `$WTM_CD_FILE` (`switch`, `add`, `tui`, bare `wtm`, or anything
+/// unrecognized) create a temp file, export its path as `$WTM_CD_FILE`, and
+/// `cd` into whatever path the binary wrote there via the shell's built-in
+/// `$(<file)` read (zero `cat` fork).
 const WRAPPER: &str = r#"wtm() {
-  local cdfile; cdfile="$(mktemp -t wtm-cd.XXXXXX)" || return
-  WTM_CD_FILE="$cdfile" command wtm "$@"; local status=$?
-  if [ "$status" -eq 0 ] && [ -s "$cdfile" ]; then
-    local target; target="$(cat "$cdfile")"; target="${target%.}"
-    builtin cd -- "$target" || status=$?
+  local _wtm_arg _wtm_skip=0 _wtm_cmd=""
+  for _wtm_arg do
+    if [ "$_wtm_skip" -eq 1 ]; then
+      _wtm_skip=0
+      continue
+    fi
+    case "$_wtm_arg" in
+      -C|--repo|--color) _wtm_skip=1 ;;
+      -C*|--repo=*|--color=*|-v|--verbose|-q|--quiet) ;;
+      -h|--help|-V|--version) _wtm_cmd="$_wtm_arg"; break ;;
+      -*) _wtm_cmd=""; break ;;
+      *) _wtm_cmd="$_wtm_arg"; break ;;
+    esac
+  done
+  case "$_wtm_cmd" in
+    list|ls|path|remove|rm|prune|clean|fetch|host|config|open|app|gui|init|completions|help|-h|--help|-V|--version)
+      command wtm "$@"
+      return $?
+      ;;
+  esac
+  local cdfile
+  cdfile="$(mktemp -t wtm-cd.XXXXXX)" || return
+  WTM_CD_FILE="$cdfile" command wtm "$@"
+  local _wtm_rc=$?
+  if [ "$_wtm_rc" -eq 0 ] && [ -s "$cdfile" ]; then
+    local target
+    target="$(<"$cdfile")"
+    target="${target%.}"
+    builtin cd -- "$target" || _wtm_rc=$?
   fi
-  rm -f "$cdfile"; return $status
+  rm -f "$cdfile"
+  return "$_wtm_rc"
 }"#;
 
 /// Completion loading for zsh. `eval "$(wtm completions zsh)"` alone does not
 /// work: the script is a `#compdef` file that must be discovered via `$fpath`
 /// (or registered with `compdef` after compinit). So: write it to a cache
-/// file, put that directory on `$fpath`, and if compinit already ran,
-/// register the function explicitly.
+/// file (only when missing, empty, or older than the `wtm` binary), put that
+/// directory on `$fpath`, and if compinit already ran, register the function
+/// explicitly.
 const ZSH_COMPLETIONS: &str = r#"# Completions: cache the script and register it with the completion system.
 _wtm_comp_dir="${XDG_CACHE_HOME:-$HOME/.cache}/wtm"
-if command mkdir -p "$_wtm_comp_dir" 2>/dev/null; then
-  command wtm completions zsh >| "$_wtm_comp_dir/_wtm" 2>/dev/null
+if [[ -d "$_wtm_comp_dir" ]] || command mkdir -p "$_wtm_comp_dir" 2>/dev/null; then
+  _wtm_comp_file="$_wtm_comp_dir/_wtm"
+  _wtm_bin="${commands[wtm]:-}"
+  if [[ ! -s "$_wtm_comp_file" || ( -n "$_wtm_bin" && "$_wtm_bin" -nt "$_wtm_comp_file" ) ]]; then
+    command wtm completions zsh >| "$_wtm_comp_file" 2>/dev/null
+  fi
   fpath=("$_wtm_comp_dir" $fpath)
   if (( ${+functions[compdef]} )); then
-    # compinit already ran; (re)load the freshly written completion now.
+    # compinit already ran; (re)load the cached completion now.
     unfunction _wtm 2>/dev/null
     autoload -Uz _wtm
     compdef _wtm wtm
   fi
   # Otherwise compinit will pick _wtm up from fpath when it runs.
 fi
-unset _wtm_comp_dir"#;
+unset _wtm_comp_dir _wtm_comp_file _wtm_bin"#;
 
 /// Completion loading for bash: the generated script is directly evalable.
 const BASH_COMPLETIONS: &str = r#"# Completions.

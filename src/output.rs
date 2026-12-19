@@ -2,7 +2,7 @@
 //! JSON output.
 
 use std::ffi::OsStr;
-use std::io::IsTerminal;
+use std::io::{self, BufWriter, IsTerminal, Write};
 use std::path::Path;
 
 use comfy_table::{Cell, Color, ContentArrangement, Table};
@@ -59,7 +59,9 @@ pub fn render_table(items: &[WorktreeInfo], color: bool, with_status: bool) -> S
         table.force_no_tty();
     }
 
-    let mut header = vec!["NAME", "PATH", "HEAD"];
+    let cols = if with_status { 5 } else { 3 };
+    let mut header = Vec::with_capacity(cols);
+    header.extend(["NAME", "PATH", "HEAD"]);
     if with_status {
         header.push("AHEAD/BEHIND");
         header.push("STATUS");
@@ -72,11 +74,10 @@ pub fn render_table(items: &[WorktreeInfo], color: bool, with_status: bool) -> S
         } else {
             info.display_name().to_string()
         };
-        let mut row = vec![
-            Cell::new(name),
-            Cell::new(abbreviate_path(&info.path, home.as_deref())),
-            Cell::new(info.head.as_deref().unwrap_or("-")),
-        ];
+        let mut row = Vec::with_capacity(cols);
+        row.push(Cell::new(name));
+        row.push(Cell::new(abbreviate_path(&info.path, home.as_deref())));
+        row.push(Cell::new(info.head.as_deref().unwrap_or("-")));
         if with_status {
             row.push(ahead_behind_cell(info));
             row.push(status_cell(info));
@@ -87,20 +88,54 @@ pub fn render_table(items: &[WorktreeInfo], color: bool, with_status: bool) -> S
     table.to_string()
 }
 
+/// Write the rendered human-readable table to stdout via a locked buffered
+/// writer in a single write + flush.
+pub fn print_table(items: &[WorktreeInfo], color: bool, with_status: bool) {
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    let _ = write_table(&mut out, items, color, with_status);
+    let _ = out.flush();
+}
+
+fn write_table<W: Write>(
+    writer: &mut W,
+    items: &[WorktreeInfo],
+    color: bool,
+    with_status: bool,
+) -> io::Result<()> {
+    let rendered = render_table(items, color, with_status);
+    writer.write_all(rendered.as_bytes())?;
+    writer.write_all(b"\n")
+}
+
 /// Render the `--json` output: a pretty-printed array of [`WorktreeInfo`]
 /// with the stable field names declared in `model.rs`.
 pub fn render_json(items: &[WorktreeInfo]) -> String {
-    serde_json::to_string_pretty(items).expect(
+    let mut buf = Vec::with_capacity(items.len().saturating_mul(320).max(2));
+    serde_json::to_writer_pretty(&mut buf, items).expect(
         "WorktreeInfo serialization is infallible (plain data, no maps with non-string keys)",
-    )
+    );
+    String::from_utf8(buf).expect("serde_json always emits valid UTF-8")
 }
 
-/// Pretty-print a mutation `--json` object to stdout.
+/// Pretty-print a mutation `--json` object to stdout via a locked buffered
+/// writer (zero intermediate `String` allocation).
 pub fn print_json(value: &impl serde::Serialize) {
-    println!(
-        "{}",
-        serde_json::to_string_pretty(value).expect("mutation JSON is plain data with string keys")
-    );
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    write_json(&mut out, value);
+    let _ = out.flush();
+}
+
+fn write_json<W: Write>(writer: &mut W, value: &impl serde::Serialize) {
+    if let Err(err) = serde_json::to_writer_pretty(&mut *writer, value) {
+        assert!(
+            err.is_io(),
+            "mutation JSON is plain data with string keys: {err}"
+        );
+        return;
+    }
+    let _ = writer.write_all(b"\n");
 }
 
 /// Replace a leading `$HOME` prefix with `~`.
@@ -123,14 +158,8 @@ fn ahead_behind_cell(info: &WorktreeInfo) -> Cell {
     match &info.status {
         Some(s) if s.upstream_gone => Cell::new("gone").fg(Color::Red),
         Some(s) => match (s.ahead, s.behind) {
-            (Some(a), Some(b)) => {
-                let cell = Cell::new(format!("↑{a} ↓{b}"));
-                if a > 0 || b > 0 {
-                    cell.fg(Color::Cyan)
-                } else {
-                    cell
-                }
-            }
+            (Some(0), Some(0)) => Cell::new("↑0 ↓0"),
+            (Some(a), Some(b)) => Cell::new(format!("↑{a} ↓{b}")).fg(Color::Cyan),
             _ => Cell::new("-"),
         },
         None if info.is_missing => Cell::new("-"),
@@ -145,28 +174,33 @@ fn status_cell(info: &WorktreeInfo) -> Cell {
     if info.status.is_none() && !info.is_missing {
         return Cell::new("unavailable").fg(Color::Red);
     }
-    let mut badges: Vec<&str> = Vec::new();
+    let mut badges = [""; 5];
+    let mut len = 0usize;
     if let Some(s) = &info.status {
         if s.dirty {
-            badges.push("dirty");
+            badges[len] = "dirty";
+            len += 1;
         }
         if s.merged {
-            badges.push("merged");
+            badges[len] = "merged";
+            len += 1;
         }
     }
     if info.is_missing {
-        badges.push("missing");
+        badges[len] = "missing";
+        len += 1;
     }
     if info.is_locked {
-        badges.push("locked");
+        badges[len] = "locked";
+        len += 1;
     }
     if info.is_prunable {
-        badges.push("prunable");
+        badges[len] = "prunable";
+        len += 1;
     }
-    if badges.is_empty() {
+    if len == 0 {
         return Cell::new("-");
     }
-    let text = badges.join(" ");
     let color = if info.is_missing {
         Color::Red
     } else if info.status.as_ref().is_some_and(|s| s.dirty) {
@@ -179,7 +213,11 @@ fn status_cell(info: &WorktreeInfo) -> Cell {
         // Only "merged" remains possible here.
         Color::Green
     };
-    Cell::new(text).fg(color)
+    if len == 1 {
+        Cell::new(badges[0]).fg(color)
+    } else {
+        Cell::new(badges[..len].join(" ")).fg(color)
+    }
 }
 
 #[cfg(test)]
@@ -327,5 +365,22 @@ mod tests {
     #[test]
     fn json_of_empty_list_is_empty_array() {
         assert_eq!(render_json(&[]), "[]");
+    }
+
+    #[test]
+    fn buffered_writers_emit_trailing_newline() {
+        let items = vec![info("main", Some("main"), true)];
+        let mut table_buf = Vec::new();
+        write_table(&mut table_buf, &items, false, false).unwrap();
+        let table_str = String::from_utf8(table_buf).unwrap();
+        assert_eq!(
+            table_str,
+            format!("{}\n", render_table(&items, false, false))
+        );
+
+        let mut json_buf = Vec::new();
+        write_json(&mut json_buf, &items);
+        let json_str = String::from_utf8(json_buf).unwrap();
+        assert_eq!(json_str, format!("{}\n", render_json(&items)));
     }
 }
