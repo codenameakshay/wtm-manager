@@ -139,6 +139,7 @@ fn read_one_entry(git_dir: &Path, name: String, entry_path: PathBuf) -> Option<P
     }
 
     let (branch, pre_resolved_oid) = pre_resolve_head(git_dir, &head_content);
+    let (is_locked, lock_reason) = read_lock_status(&entry_path.join("locked"));
     let dotgit_path = parse_gitdir_target(&entry_path, &gitdir_raw);
 
     let Some(raw_wt_path) = dotgit_path
@@ -151,16 +152,15 @@ fn read_one_entry(git_dir: &Path, name: String, entry_path: PathBuf) -> Option<P
             raw_path: entry_path,
             needs_parent_canon: false,
             is_missing: true,
-            is_locked: false,
-            lock_reason: None,
-            is_prunable: true,
+            is_locked,
+            lock_reason,
+            is_prunable: !is_locked,
             head_content: Some(head_content),
             branch,
             pre_resolved_oid,
         });
     };
 
-    let (is_locked, lock_reason) = read_lock_status(&entry_path.join("locked"));
     let (raw_path, needs_parent_canon, is_missing, is_dir) =
         match fs::symlink_metadata(&raw_wt_path) {
             Err(_) => (raw_wt_path, false, true, false),
@@ -391,5 +391,29 @@ mod tests {
                 entry.name
             );
         }
+    }
+
+    #[test]
+    fn malformed_gitdir_respects_locked_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let main = tmp.path().join("main");
+        init_repo(&main);
+
+        let admin = main.join(".git").join("worktrees").join("malformed-locked");
+        fs::create_dir_all(&admin).unwrap();
+        fs::write(admin.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(admin.join("commondir"), "../..\n").unwrap();
+        // Empty gitdir has no parent path.
+        fs::write(admin.join("gitdir"), "\n").unwrap();
+        fs::write(admin.join("locked"), "keep\n").unwrap();
+
+        let entries = read_linked_entries(&main.join(".git"));
+        let entry = entries
+            .iter()
+            .find(|e| e.name == "malformed-locked")
+            .unwrap();
+        assert!(entry.is_locked);
+        assert_eq!(entry.lock_reason.as_deref(), Some("keep"));
+        assert!(!entry.is_prunable);
     }
 }

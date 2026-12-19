@@ -151,8 +151,10 @@ impl RepoConfig {
                                 Some(value);
                         }
                         "merge" => {
-                            self.branches.entry(branch.to_string()).or_default().merge =
-                                Some(value);
+                            let entry = self.branches.entry(branch.to_string()).or_default();
+                            if entry.merge.is_none() {
+                                entry.merge = Some(value);
+                            }
                         }
                         _ => {}
                     }
@@ -424,5 +426,22 @@ mod tests {
         let wtc = RepoConfig::parse("[extensions]\n\tworktreeConfig = true\n");
         assert!(wtc.worktree_config);
         assert!(wtc.needs_git2_config_fallback());
+    }
+
+    #[test]
+    fn multi_valued_branch_merge_keeps_first_value() {
+        let raw = r#"
+[remote "origin"]
+    fetch = +refs/heads/*:refs/remotes/origin/*
+[branch "main"]
+    remote = origin
+    merge = refs/heads/first
+    merge = refs/heads/second
+"#;
+        let cfg = RepoConfig::parse(raw);
+        assert_eq!(
+            cfg.resolve_upstream_ref("main"),
+            UpstreamConfig::Ref("refs/remotes/origin/first".to_string())
+        );
     }
 }

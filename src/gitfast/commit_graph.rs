@@ -25,11 +25,32 @@ pub(crate) struct CommitGraph {
     num_commits: u32,
 }
 
+/// Match git's `commit_graph_compatible`: refuse the commit-graph when
+/// shallow clones, grafts, or replace refs alter parent relationships.
+fn commit_graph_compatible(git_dir: &Path) -> bool {
+    if fs::symlink_metadata(git_dir.join("shallow")).is_ok() {
+        return false;
+    }
+    if fs::symlink_metadata(git_dir.join("info").join("grafts")).is_ok() {
+        return false;
+    }
+    if let Ok(mut entries) = fs::read_dir(git_dir.join("refs").join("replace")) {
+        if entries.next().is_some() {
+            return false;
+        }
+    }
+    true
+}
+
 impl CommitGraph {
     /// Load `<git_dir>/objects/info/commit-graph` if present and supported
-    /// (format v1, SHA-1, single-layer). Returns `None` if absent or
-    /// unsupported so callers fall back seamlessly to `git2`.
+    /// (format v1, SHA-1, single-layer, no shallow/grafts/replace refs).
+    /// Returns `None` if absent or unsupported so callers fall back seamlessly
+    /// to `git2`.
     pub(crate) fn load(git_dir: &Path) -> Option<Self> {
+        if !commit_graph_compatible(git_dir) {
+            return None;
+        }
         let data = fs::read(git_dir.join("objects").join("info").join("commit-graph")).ok()?;
         Self::parse(data)
     }
@@ -465,5 +486,43 @@ mod tests {
                 assert_eq!(got, expected, "ahead_behind mismatch for ({x:?}, {y:?})");
             }
         }
+    }
+
+    #[test]
+    fn commit_graph_load_rejects_shallow_grafts_and_replace_refs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let main = tmp.path().join("main");
+        init_repo(&main);
+        git(&main, &["commit-graph", "write", "--reachable"]);
+        let git_dir = main.join(".git");
+        assert!(CommitGraph::load(&git_dir).is_some());
+
+        // shallow
+        fs::write(
+            git_dir.join("shallow"),
+            "0000000000000000000000000000000000000000\n",
+        )
+        .unwrap();
+        assert!(CommitGraph::load(&git_dir).is_none());
+        fs::remove_file(git_dir.join("shallow")).unwrap();
+        assert!(CommitGraph::load(&git_dir).is_some());
+
+        // info/grafts
+        fs::create_dir_all(git_dir.join("info")).unwrap();
+        fs::write(git_dir.join("info").join("grafts"), "").unwrap();
+        assert!(CommitGraph::load(&git_dir).is_none());
+        fs::remove_file(git_dir.join("info").join("grafts")).unwrap();
+        assert!(CommitGraph::load(&git_dir).is_some());
+
+        // refs/replace/*
+        let replace_dir = git_dir.join("refs").join("replace");
+        fs::create_dir_all(&replace_dir).unwrap();
+        assert!(CommitGraph::load(&git_dir).is_some());
+        fs::write(
+            replace_dir.join("abc"),
+            "0000000000000000000000000000000000000000\n",
+        )
+        .unwrap();
+        assert!(CommitGraph::load(&git_dir).is_none());
     }
 }
