@@ -5,6 +5,65 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.0] - 2026-12-19
+
+### Performance (NTR — Neon Time Reduction)
+
+- **Native Git fast-path engine (`src/gitfast/`).** Replaces repeated `git2`
+  repository opens, `repo.statuses()`, and `git` subprocess spawns with pure-Rust
+  readers and native OS primitives (falling back transparently to `git2`/`git`
+  whenever hooks, filters, attributes, submodules, or exotic repo extensions are
+  present):
+  - Pure-filesystem repository discovery (with CVE-2022-24765 ownership checks)
+    and O(1) worktree lookup (`wtm path`, `wtm switch`, `wtm open`, `wtm remove`)
+    (#19).
+  - Direct worktree registry, `packed-refs`/loose ref table, single-pass
+    `.git/config`, and binary `commit-graph` readers with OID/graph memoization
+    (#24).
+  - Binary `.git/index` (v2/v3/v4 + O(1) `TREE` cache-tree proof), compiled
+    4-layer `.gitignore` (including ASCII case-insensitive matching under
+    `core.ignorecase`), macOS `getattrlistbulk(2)` / Linux `openat`+`fstatat`
+    directory walks, bounded streaming SHA-1 checks, and stat-validated in-process
+    caches (#25, #28).
+  - Native worktree creation using subtree-level APFS `clonefile(2)` on macOS
+    (and CoW `fclonefileat`/`FICLONE` for `setup.copy`), cutting 100 MiB
+    `setup.copy` from ~171 ms to ~6.2 ms and 1,000-file `wtm add` by ~8.4×
+    (#26).
+  - Native parallel `unlinkat`/`rmdir` removal, uncapped rayon bulk `wtm prune`,
+    batch branch deletion with lock-safe config cleanup, and an opt-in
+    `remove_worktree_async_reap` helper (#27).
+- **Faster remote VPS & `wtm fetch`.** Batches remote `for-each-ref`, runs
+  bounded parallel POSIX `sh` `status`/`du`, targets single-path `wtm host rm`
+  directly (~30× faster), batches multi-repo `wtm host prune` into a single SSH
+  round trip, adds a `/tmp/wtm-ssh-<euid>` ControlMaster fallback for long home
+  paths, and parses `.git/config` remotes directly in `wtm fetch` (#20).
+- **Faster shell wrapper, CLI dispatch, and TUI.** `wtm init` skips `mktemp`/`rm`
+  on non-cd commands and caches zsh completions by binary mtime; `src/main.rs`
+  adds a zero-`clap` hot-path dispatcher; the TUI uses an adaptive 16 ms / 250 ms
+  event loop and zero-alloc filtering; `wtm list` uses buffered, `BrokenPipe`-safe
+  writers (#29).
+- **Faster macOS & desktop app (`wtm-gui`).**
+  - Precompiled Metal shaders (`shaders.metallib`) in macOS release bundles and
+    gated Linux-only static Geist font cuts (-376 KB on macOS) (#21).
+  - Eliminates the permanent 3.8 Hz idle cursor-blink repaint loop and per-frame
+    `stat()` syscalls in `render()`, moves startup persistence off the UI thread,
+    and speeds up + caches fuzzy filtering (~16× faster) (#21).
+  - Virtualizes Diff view (with per-file collapse), File browser, Run/Create
+    logs, and Remote Host pane via GPUI `uniform_list` for locked 120 FPS (#23).
+  - Reuses `WorktreeInfo.head_time` (eliminating 2N sequential `git2` opens per
+    reload), switches to a zero-crawl `NoCache` watcher with O(1) single-worktree
+    refresh, makes Detail/Files/Changes loading tab-gated, debounced, cancellable,
+    and LRU-cached, unifies `⌘N` branch/ref loading, and adds stale-while-revalidate
+    caching + sizes-only Pass 2 scans for Remote Hosts (#22).
+
+### Fixed
+
+- **`wtm prune --json` stdout corruption.** Non-dry-run `wtm prune --json` no
+  longer prints human status lines ahead of the JSON payload (#27).
+- **Zsh `status` variable conflict in `wtm init zsh`.** Replaced `local status=$?`
+  with `local _wtm_rc=$?` so the shell wrapper never collides with zsh's
+  read-only `$status` parameter (#29).
+
 ## [0.11.1] - 2026-09-16
 
 ### Fixed
