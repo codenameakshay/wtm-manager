@@ -608,13 +608,18 @@ impl WtmApp {
     // Selection and scanning
     // -------------------------------------------------------------
 
-    /// Show `host` in place of the worktree list. Reuses the cached last scan
-    /// immediately (0ms, no SSH) when available for the same host config, or
-    /// kicks off a two-pass scan on first visit.
+    /// Show `host` in place of the worktree list. When a cached scan is
+    /// available for the same host config, displays the cached rows and sizes
+    /// immediately (0ms) and triggers a background stale-while-revalidate
+    /// refresh so external CLI changes and unfinished sizing passes always
+    /// catch up.
     pub(super) fn select_host(&mut self, host: Host, cx: &mut Context<Self>) {
         if self.host.as_ref().is_some_and(|view| view.host == host) {
+            self.open_generation += 1;
             return;
         }
+        // Discard any in-flight async `open_repo` before switching to a host.
+        self.open_generation += 1;
         self.clear_active_repo(cx);
         self.dialog = None;
         self.host_dialog = None;
@@ -622,17 +627,13 @@ impl WtmApp {
         self.context_menu_target = None;
         self.loading = false;
 
-        if let Some(cached) = self.host_cache.get(&host.name) {
-            if cached.host == host {
-                // Bump generation so any in-flight repo open/listing is discarded.
-                self.generation += 1;
-                self.host = Some(HostView::from_cached(cached));
-                cx.notify();
-                return;
-            }
-        }
+        let cached_view = self
+            .host_cache
+            .get(&host.name)
+            .filter(|cached| cached.host == host)
+            .map(HostView::from_cached);
 
-        self.host = Some(HostView::new(host));
+        self.host = Some(cached_view.unwrap_or_else(|| HostView::new(host)));
         self.scan_host(cx);
     }
 

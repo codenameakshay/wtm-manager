@@ -175,6 +175,29 @@ pub fn list_worktrees(repo: &OpenRepo, with_status: bool) -> Result<Vec<Worktree
     worktree::list(&repo.ctx, &ListOptions { with_status, base }).map_err(|e| e.to_string())
 }
 
+/// Refresh cached repository metadata (`default_base`, `remote_urls`) and run
+/// a full with-status listing using the freshly resolved `default_base`.
+/// Executed on the background listing thread during full reloads so CLI
+/// `git fetch`, `git remote set-url`, or `git push -u` changes take effect
+/// without opening git on the UI thread.
+pub fn list_worktrees_refreshing_metadata(
+    repo: &OpenRepo,
+) -> (
+    Result<Vec<WorktreeInfo>, String>,
+    (Option<String>, RemoteUrlCache),
+) {
+    let (default_base, remote_urls) = refresh_repo_metadata(repo);
+    let rows = worktree::list(
+        &repo.ctx,
+        &ListOptions {
+            with_status: true,
+            base: default_base.clone(),
+        },
+    )
+    .map_err(|e| e.to_string());
+    (rows, (default_base, remote_urls))
+}
+
 /// Recompute status for a single worktree in O(1) without scanning the rest
 /// of the repository. Used by the watcher's targeted `WorktreeDirty` refresh.
 pub fn refresh_worktree_status(repo: &OpenRepo, row: &WorktreeInfo) -> Option<WorktreeStatus> {

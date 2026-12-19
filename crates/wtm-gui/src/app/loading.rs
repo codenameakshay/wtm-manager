@@ -267,11 +267,22 @@ impl WtmApp {
                     .ok();
             }
 
-            let full = cx
-                .background_spawn(async move { data::list_worktrees(&repo, true) })
+            let repo_path = repo.path().to_path_buf();
+            let (full, (default_base, remote_urls)) = cx
+                .background_spawn(async move { data::list_worktrees_refreshing_metadata(&repo) })
                 .await;
-            this.update(cx, |this, cx| this.apply_rows(generation, full, true, cx))
-                .ok();
+            this.update(cx, |this, cx| {
+                if generation == this.generation {
+                    if let Some(active) = this.active.as_mut() {
+                        if active.path() == repo_path {
+                            active.default_base = default_base;
+                            active.remote_urls = remote_urls;
+                        }
+                    }
+                }
+                this.apply_rows(generation, full, true, cx);
+            })
+            .ok();
         })
         .detach();
     }
@@ -556,10 +567,15 @@ impl WtmApp {
         if generation != self.generation {
             return;
         }
+        let Some(status) = status else {
+            // Preserve the previous `row.status` on a transient refresh
+            // failure instead of wiping the row's pills back to `None`.
+            return;
+        };
         let Some(row) = self.rows.iter_mut().find(|r| r.path == path) else {
             return;
         };
-        row.status = status;
+        row.status = Some(status);
 
         if self.sort_mode == SortMode::Status {
             self.resort_preserving_selection(cx);
@@ -621,6 +637,9 @@ impl WtmApp {
         self.changes_task = None;
         self.file_diff_task = None;
         self.dir_load_tasks.clear();
+        for tree in self.file_trees.values_mut() {
+            tree.forget_pending_loads();
+        }
         self.details_cancel_gen.fetch_add(1, Ordering::AcqRel);
         self.file_diff_cancel_gen.fetch_add(1, Ordering::AcqRel);
     }

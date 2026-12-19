@@ -745,21 +745,26 @@ impl WtmApp {
 
     /// Open a repository chosen from the sidebar asynchronously on a
     /// background thread so clicking a sidebar entry never stalls the UI.
+    ///
+    /// Uses `open_generation` (not listing `generation`) so a failed open
+    /// never orphans an in-flight listing for the currently active repo, and
+    /// a background watcher/⌘R reload never silently drops the user's click.
     pub(super) fn select_repo(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if self.active.as_ref().is_some_and(|r| r.path() == path) {
+            self.open_generation += 1;
             return;
         }
         self.host = None;
         self.host_dialog = None;
-        self.generation += 1;
-        let open_gen = self.generation;
+        self.open_generation += 1;
+        let open_gen = self.open_generation;
         cx.spawn(async move |this, cx| {
             let open_path = path.clone();
             let result = cx
                 .background_spawn(async move { data::open_repo(&open_path) })
                 .await;
             this.update(cx, |this, cx| {
-                if this.generation != open_gen {
+                if this.open_generation != open_gen {
                     return;
                 }
                 match result {
@@ -942,15 +947,15 @@ impl WtmApp {
     /// for the full explanation), so this is the testable core of "Add
     /// Repository" reached directly, skipping only the picker itself.
     pub(super) fn finish_add_repository(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        self.generation += 1;
-        let open_gen = self.generation;
+        self.open_generation += 1;
+        let open_gen = self.open_generation;
         cx.spawn(async move |this, cx| {
             let open_path = path.clone();
             let result = cx
                 .background_spawn(async move { data::open_repo(&open_path) })
                 .await;
             this.update(cx, |this, cx| {
-                if this.generation != open_gen {
+                if this.open_generation != open_gen {
                     return;
                 }
                 match result {

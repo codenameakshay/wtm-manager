@@ -602,6 +602,37 @@ mod tests {
 
     // -- start_watching: real files, real notify/notify-debouncer-full with NoCache --
 
+    /// macOS FSEvents can deliver recent setup events (directory creation /
+    /// `.git` file writes performed just before `start_watching`) once the
+    /// first debounce window elapses. Wait out two debounce windows and drain
+    /// any startup noise before performing the mutation under test.
+    fn drain_startup_events(rx: &mpsc::Receiver<WatchEvent>) {
+        std::thread::sleep(DEBOUNCE_WINDOW * 2);
+        while rx.try_recv().is_ok() {}
+    }
+
+    fn wait_for_event(
+        rx: &mpsc::Receiver<WatchEvent>,
+        expected: &WatchEvent,
+        timeout: Duration,
+    ) -> Result<(), Vec<WatchEvent>> {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut seen = Vec::new();
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return Err(seen);
+            };
+            if remaining.is_zero() {
+                return Err(seen);
+            }
+            match rx.recv_timeout(remaining) {
+                Ok(ev) if &ev == expected => return Ok(()),
+                Ok(ev) => seen.push(ev),
+                Err(_) => return Err(seen),
+            }
+        }
+    }
+
     #[test]
     fn watching_git_dir_reports_a_relevant_change() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -615,13 +646,12 @@ mod tests {
             worktrees: Vec::new(),
         };
         let (_debouncer, rx) = start_watching(&target).expect("watch should succeed");
+        drain_startup_events(&rx);
 
         fs::write(git_dir.join("refs/heads/main"), b"deadbeef\n").unwrap();
 
-        let event = rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("a relevant change under refs/ should produce a notification");
-        assert_eq!(event, WatchEvent::RefsChanged);
+        wait_for_event(&rx, &WatchEvent::RefsChanged, Duration::from_secs(5))
+            .expect("a relevant change under refs/ should produce RefsChanged");
     }
 
     #[test]
@@ -677,13 +707,13 @@ mod tests {
             worktrees: vec![("main".to_string(), main), ("feat".to_string(), wt.clone())],
         };
         let (_debouncer, rx) = start_watching(&target).expect("watch should succeed");
+        drain_startup_events(&rx);
 
         fs::write(wt.join("touched.txt"), b"hello\n").unwrap();
 
-        let event = rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("a root edit in feat should emit WorktreeDirty");
-        assert_eq!(event, WatchEvent::WorktreeDirty(wt));
+        let expected = WatchEvent::WorktreeDirty(wt);
+        wait_for_event(&rx, &expected, Duration::from_secs(5))
+            .unwrap_or_else(|seen| panic!("expected {expected:?}, received {seen:?}"));
     }
 
     #[test]
@@ -698,6 +728,7 @@ mod tests {
             worktrees: Vec::new(),
         };
         let (_debouncer, rx) = start_watching(&target).expect("watch should succeed");
+        drain_startup_events(&rx);
 
         fs::write(git_dir.join("objects/ab/cdef0123456789"), b"blob").unwrap();
 

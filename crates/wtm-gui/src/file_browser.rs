@@ -262,6 +262,19 @@ impl FileBrowserState {
         self.cached_rows.clear();
     }
 
+    /// Remove any `DirState::Loading` entries whose background load tasks were
+    /// cancelled (e.g. rapid selection change away from this worktree) so
+    /// returning to the worktree re-requests them instead of staying stuck in
+    /// "Loading files…". Already-loaded and errored directories stay intact.
+    pub fn forget_pending_loads(&mut self) {
+        let before = self.dirs.len();
+        self.dirs
+            .retain(|_, state| !matches!(state, DirState::Loading));
+        if self.dirs.len() != before {
+            self.rebuild_flat_rows();
+        }
+    }
+
     /// The root, plus every expanded directory, that has never been
     /// requested — `dirs` holding *any* [`DirState`] (loading, loaded, or
     /// even an error) counts as "already requested" and is left alone here;
@@ -761,6 +774,24 @@ mod tests {
             state.dirs_needing_load(),
             vec![PathBuf::new(), PathBuf::from("src")]
         );
+    }
+
+    #[test]
+    fn forget_pending_loads_clears_only_loading_dirs_and_rebuilds_rows() {
+        let mut state = FileBrowserState::default();
+        state.set_loaded(PathBuf::new(), vec![entry("src", true, None)]);
+        state.toggle_expanded(PathBuf::from("src"));
+        state.set_loading(PathBuf::from("src"));
+        assert!(state.flat_rows()[0].dir.as_ref().unwrap().loading);
+
+        state.forget_pending_loads();
+        assert!(matches!(
+            state.dir_state(Path::new("")),
+            Some(DirState::Loaded(_))
+        ));
+        assert!(state.dir_state(Path::new("src")).is_none());
+        assert!(!state.flat_rows()[0].dir.as_ref().unwrap().loading);
+        assert_eq!(state.dirs_needing_load(), vec![PathBuf::from("src")]);
     }
 
     // ---------------- status_label ----------------

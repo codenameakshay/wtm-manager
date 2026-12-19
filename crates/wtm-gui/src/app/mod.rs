@@ -219,6 +219,11 @@ pub struct WtmApp {
     /// already navigated away from is discarded instead of overwriting the
     /// current listing.
     generation: u64,
+    /// Dedicated staleness counter for async `open_repo` calls (`select_repo`,
+    /// `finish_add_repository`), kept separate from listing `generation` so a
+    /// failed open never orphans an in-flight listing for the active repo and
+    /// a watcher/⌘R reload never silently drops a pending repo click.
+    open_generation: u64,
     loading: bool,
     focus_handle: FocusHandle,
     /// Where focus lands when a confirmation dialog with no text field
@@ -537,6 +542,7 @@ impl WtmApp {
             fetching: false,
             sidebar_visible: prefs.sidebar_visible,
             generation: 0,
+            open_generation: 0,
             loading: false,
             focus_handle: cx.focus_handle(),
             dialog_safe_focus: cx.focus_handle().tab_stop(true).tab_index(0),

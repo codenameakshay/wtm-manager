@@ -3587,6 +3587,7 @@ fn activation_within_cooldown_skips_reload_unless_stale(cx: &mut TestAppContext)
 #[gpui::test]
 fn cached_host_view_reuses_scan_instantly_on_switch_back(cx: &mut TestAppContext) {
     let fx = Fixture::new();
+    let extra_wt = fx.add_worktree("wt-external-cli");
     let ssh_counter = fx.base.join("ssh-count");
     fx.fake_ssh(&format!(
         "echo 1 >> '{}'\n{}",
@@ -3606,36 +3607,49 @@ fn cached_host_view_reuses_scan_instantly_on_switch_back(cx: &mut TestAppContext
         .count();
     assert_eq!(calls_after_first, 2, "Pass 1 + Pass 2 sizes-only = 2 calls");
 
-    // Switch back to local repo, then back to the host: MUST restore from
-    // host_cache synchronously with 0 additional SSH calls.
+    // Switch back to local repo, then remove a worktree externally via CLI.
     view.update_in(cx, |app, _window, cx| {
         app.select_repo(fx.root().to_path_buf(), cx);
     });
     cx.run_until_parked();
+    git(
+        fx.root(),
+        &["worktree", "remove", "--force", extra_wt.to_str().unwrap()],
+    );
 
+    // Returning to the host restores cached rows/sizes synchronously (0ms)
+    // AND kicks off a background stale-while-revalidate refresh.
     view.update_in(cx, |app, _window, cx| app.select_host(host.clone(), cx));
     view.read_with(cx, |app, _| {
         let shown = shown_host(app);
         assert!(
-            !shown.scanning && shown.sized,
-            "returning to a cached host must be instant and already sized"
+            shown.scanning && shown.sized,
+            "returning to a cached host must display cached sizes immediately while refreshing in the background"
         );
         assert!(shown.repos.as_ref().is_some_and(|r| !r.is_empty()));
         assert!(
             !shown.display_rows.is_empty(),
-            "returning to a cached host must populate virtualized display_rows"
+            "returning to a cached host must populate virtualized display_rows immediately"
         );
     });
     cx.run_until_parked();
 
-    let calls_after_return = std::fs::read_to_string(&ssh_counter)
-        .unwrap_or_default()
-        .lines()
-        .count();
-    assert_eq!(
-        calls_after_return, calls_after_first,
-        "switching back to a cached host must perform 0 SSH calls"
-    );
+    // After the background refresh finishes, the external CLI removal is reflected.
+    view.read_with(cx, |app, _| {
+        let shown = shown_host(app);
+        assert!(!shown.scanning && shown.sized);
+        let still_listed = shown
+            .repos
+            .as_ref()
+            .unwrap()
+            .iter()
+            .flat_map(|r| &r.worktrees)
+            .any(|w| w.info.path == extra_wt);
+        assert!(
+            !still_listed,
+            "stale-while-revalidate refresh must pick up external CLI worktree removals"
+        );
+    });
 }
 
 #[gpui::test]
@@ -3765,6 +3779,184 @@ fn selecting_file_in_files_tab_slices_synchronously_from_loaded_changes(cx: &mut
         assert!(
             app.file_diff_task.is_none(),
             "no background diff task should be spawned on a cache/Changes hit"
+        );
+    });
+}
+
+#[gpui::test]
+fn rapid_selection_on_files_tab_does_not_leave_cancelled_worktree_stuck_loading(
+    cx: &mut TestAppContext,
+) {
+    let fx = Fixture::new();
+    let wt_b = fx.add_worktree("wt-b");
+    fx.add_worktree("wt-c");
+    let repo = fx.open();
+    let (view, cx) = open_app(cx, Some(repo));
+    cx.run_until_parked();
+
+    // Open Files tab on worktree A (main) and let A finish loading.
+    cx.simulate_keystrokes("cmd-2");
+    cx.run_until_parked();
+
+    let (ix_b, ix_c) = view.read_with(cx, |app, _| {
+        let b = app
+            .rows
+            .iter()
+            .position(|r| r.display_name() == "wt-b")
+            .unwrap();
+        let c = app
+            .rows
+            .iter()
+            .position(|r| r.display_name() == "wt-c")
+            .unwrap();
+        (b, c)
+    });
+
+    // Rapid A -> B -> C without letting B's dir load complete: cancelling B's
+    // tasks must clear B's `DirState::Loading` entry so B is not wedged.
+    view.update_in(cx, |app, _window, cx| {
+        app.select(ix_b, cx);
+        app.select(ix_c, cx);
+    });
+    view.read_with(cx, |app, _| {
+        if let Some(tree) = app.file_trees.get(&wt_b) {
+            assert!(
+                !matches!(
+                    tree.dir_state(Path::new("")),
+                    Some(crate::file_browser::DirState::Loading)
+                ),
+                "cancelling B's dir load on switch to C must clear DirState::Loading"
+            );
+        }
+    });
+    cx.run_until_parked();
+
+    // Now select B again and let it settle: B must load cleanly instead of
+    // remaining stuck in "Loading files…".
+    view.update_in(cx, |app, _window, cx| {
+        app.select(ix_b, cx);
+    });
+    cx.run_until_parked();
+
+    view.read_with(cx, |app, _| {
+        let tree = app
+            .file_trees
+            .get(&wt_b)
+            .expect("B must have a file tree entry");
+        assert!(
+            matches!(
+                tree.dir_state(Path::new("")),
+                Some(crate::file_browser::DirState::Loaded(_))
+            ),
+            "re-selecting B after a cancelled load must finish loading root entries"
+        );
+        assert!(
+            !tree.flat_rows().is_empty(),
+            "B's loaded file tree must expose visible rows"
+        );
+    });
+}
+
+#[gpui::test]
+fn failed_open_repo_does_not_orphan_inflight_listing_and_reload_does_not_drop_repo_click(
+    cx: &mut TestAppContext,
+) {
+    let fx = Fixture::new();
+    let other = fx.sibling_repo("other");
+    let missing = fx.base.join("does-not-exist-repo");
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+
+    // 1. Start a reload on the active repo, then click a missing sidebar repo
+    // while that listing is in flight. `select_repo` uses `open_generation`,
+    // not `generation`, so the active listing finishes cleanly instead of
+    // leaving `loading`/`awaiting_status` wedged forever.
+    view.update_in(cx, |app, _window, cx| {
+        app.reload(cx);
+        assert!(app.loading);
+        app.select_repo(missing.clone(), cx);
+    });
+    cx.run_until_parked();
+
+    view.read_with(cx, |app, _| {
+        assert!(
+            !app.loading,
+            "in-flight listing must not stay wedged loading"
+        );
+        assert!(
+            !app.awaiting_status,
+            "in-flight listing must not stay wedged awaiting_status"
+        );
+        assert_eq!(app.active.as_ref().unwrap().path(), fx.root());
+        assert!(
+            app.status.as_ref().is_some_and(|s| s.error),
+            "failed open must report an error status"
+        );
+    });
+
+    // 2. Click a valid sidebar repo while a watcher/⌘R reload fires in the
+    // same turn: `reload` bumps `generation`, not `open_generation`, so the
+    // user's repo click still activates `other`.
+    view.update_in(cx, |app, _window, cx| {
+        app.select_repo(other.clone(), cx);
+        app.reload(cx);
+    });
+    cx.run_until_parked();
+
+    view.read_with(cx, |app, _| {
+        assert_eq!(
+            app.active.as_ref().unwrap().path(),
+            other.as_path(),
+            "a concurrent reload must not silently drop a pending select_repo"
+        );
+        assert!(!app.loading);
+    });
+}
+
+#[gpui::test]
+fn full_reload_refreshes_cached_remote_urls_after_external_git_remote_change(
+    cx: &mut TestAppContext,
+) {
+    let fx = Fixture::new();
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+
+    view.read_with(cx, |app, _| {
+        assert!(
+            app.active
+                .as_ref()
+                .unwrap()
+                .remote_branch_url("main")
+                .is_none(),
+            "fixture starts with no origin remote"
+        );
+    });
+
+    // Simulate an external CLI `git remote add origin ...` followed by a
+    // watcher RefsChanged / full reload.
+    git(
+        fx.root(),
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example/wtm-demo.git",
+        ],
+    );
+    view.update_in(cx, |app, _window, cx| {
+        app.on_watcher_event(WatchEvent::RefsChanged, cx);
+    });
+    cx.run_until_parked();
+
+    view.read_with(cx, |app, _| {
+        assert_eq!(
+            app.active
+                .as_ref()
+                .unwrap()
+                .remote_branch_url("main")
+                .as_deref(),
+            Some("https://github.com/example/wtm-demo/tree/main"),
+            "full reload must refresh cached remote_urls on OpenRepo"
         );
     });
 }
