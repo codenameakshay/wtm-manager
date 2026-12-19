@@ -5,22 +5,22 @@
 //! Everything here is pure rendering over already-loaded data — no git, no
 //! background spawn, no `Context<WtmApp>` — in the same spirit as
 //! [`crate::detail_panel`] and [`crate::file_browser`]'s tree rendering.
-//! Nothing in a diff is clickable today, so unlike `file_browser::render_row`
-//! there is no click handler for a caller to attach; `render_diff`/
-//! `render_changes` are ready to drop straight into an element tree.
+//! Pre-flattened [`DiffDisplayRow`] items are rendered at fixed
+//! [`DIFF_ROW_HEIGHT`] by [`render_display_row`] (and [`render_file_header`]
+//! when a caller attaches click-to-collapse) inside a caller-owned
+//! `gpui::uniform_list`.
 //!
 //! ## Long lines
 //!
-//! A diff line is rendered `whitespace_nowrap()` with no `min_w_0()`/
-//! `truncate()` — unlike nearly every other row in this app — so its
-//! intrinsic content width can exceed its row's flex-computed width. Rows
-//! sit inside a `.overflow_x_scroll()` container, so a long line scrolls
-//! into view horizontally instead of wrapping (which would make the gutter's
-//! line numbers stop lining up with their own line) or getting silently
-//! clipped (which would hide real content). Vertical scrolling is left to
-//! the caller (`crate::app::chrome`), which wraps the whole tab in one
-//! `.overflow_y_scroll()` — the Changes tab needs that to span every file's
-//! diff, not just one.
+//! Each diff code line renders at fixed [`DIFF_ROW_HEIGHT`] with its text
+//! column set to `.flex_1().min_w_0().overflow_x_scroll().whitespace_nowrap()`
+//! and `restrict_scroll_to_axis = Some(true)` (see
+//! [`restrict_scroll_to_horizontal_axis`]). That keeps every row a uniform
+//! height for `uniform_list` virtualization while letting long lines scroll
+//! horizontally in place instead of wrapping (which would break fixed-height
+//! virtualization and misalign the line-number gutter) or silently clipping,
+//! and ensures vertical wheel input always bubbles to the enclosing
+//! `uniform_list`.
 
 use std::collections::HashSet;
 
