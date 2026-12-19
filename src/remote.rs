@@ -419,6 +419,12 @@ pub(crate) fn remove_worktree_targeted(
     force: bool,
     with_branch: bool,
 ) -> Result<TargetedRemove> {
+    if !path.to_string_lossy().starts_with('/') {
+        return Err(Error::Other(format!(
+            "remote worktree path '{}' must be an absolute path (starting with '/')",
+            path.display()
+        )));
+    }
     let global_protected = if with_branch {
         config::load_with_repo_files(Path::new(""), None, None)?
             .prune
@@ -796,8 +802,8 @@ oneline() { printf '%s' "$1" | tr '\t\n' '  '; }
 /// - `W<TAB>…` is one worktree in [`parse_worktree`] order, computed via a
 ///   bounded parallel job pool (up to 8 concurrent jobs writing per-job files
 ///   so lines never interleave and git's worktree order is preserved).
-const SCAN_HELPERS: &str = r#"tmp=$(mktemp -d "${TMPDIR:-/tmp}/wtm-scan.XXXXXX" 2>/dev/null) || { tmp="${TMPDIR:-/tmp}/wtm-scan-$$"; mkdir -m 700 "$tmp"; }
-trap 'rm -rf "$tmp"' EXIT INT TERM
+const SCAN_HELPERS: &str = r#"tmp=$(mktemp -d "${TMPDIR:-/tmp}/wtm-scan.XXXXXX") || { echo "wtm: cannot create a temp directory on the host" >&2; exit 1; }
+trap 'rm -rf "$tmp"' EXIT; trap 'exit 130' INT TERM HUP
 reset() { wt=; head=; branch=; locked=0; lockr=; prunable=0; }
 scan_wt_job() {
   _out=$1; _main=$2; _wt=$3; _head=$4; _branch=$5; _locked=$6; _lockr=$7; _prunable=$8
@@ -949,8 +955,8 @@ done < "$tmp/repos"
 
 /// Lightweight status-less, size-less scan across host roots: reads only
 /// repo configs and `git worktree list --porcelain` (for missing-dir `host rm`).
-const SCAN_LIGHT_BODY: &str = r#"tmp=$(mktemp -d "${TMPDIR:-/tmp}/wtm-lscan.XXXXXX" 2>/dev/null) || { tmp="${TMPDIR:-/tmp}/wtm-lscan-$$"; mkdir -m 700 "$tmp"; }
-trap 'rm -rf "$tmp"' EXIT INT TERM
+const SCAN_LIGHT_BODY: &str = r#"tmp=$(mktemp -d "${TMPDIR:-/tmp}/wtm-lscan.XXXXXX") || { echo "wtm: cannot create a temp directory on the host" >&2; exit 1; }
+trap 'rm -rf "$tmp"' EXIT; trap 'exit 130' INT TERM HUP
 reset() { wt=; head=; branch=; locked=0; lockr=; prunable=0; }
 emit_light() {
   [ -n "$wt" ] || return 0
@@ -995,8 +1001,8 @@ done < "$tmp/repos"
 
 /// Bounded parallel `du -sk` over explicit directory paths. Emits
 /// `S<TAB>kb<TAB>path` in input order.
-const SIZES_ONLY_BODY: &str = r#"tmp=$(mktemp -d "${TMPDIR:-/tmp}/wtm-du.XXXXXX" 2>/dev/null) || { tmp="${TMPDIR:-/tmp}/wtm-du-$$"; mkdir -m 700 "$tmp"; }
-trap 'rm -rf "$tmp"' EXIT INT TERM
+const SIZES_ONLY_BODY: &str = r#"tmp=$(mktemp -d "${TMPDIR:-/tmp}/wtm-du.XXXXXX") || { echo "wtm: cannot create a temp directory on the host" >&2; exit 1; }
+trap 'rm -rf "$tmp"' EXIT; trap 'exit 130' INT TERM HUP
 du_job() {
   _out=$1; _p=$2
   [ -d "$_p" ] || return 0
@@ -1335,8 +1341,8 @@ fn subtract_nested_sizes(repo: &mut RemoteRepo) {
 /// one batched `git branch -D` call, falling back to per-branch deletion if
 /// the batch fails.
 const REMOVE_BATCH_BODY: &str = r#"flag=$1; shift
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/wtm-rmb.XXXXXX" 2>/dev/null) || { tmp="${TMPDIR:-/tmp}/wtm-rmb-$$"; mkdir -m 700 "$tmp"; }
-trap 'rm -rf "$tmp"' EXIT INT TERM
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/wtm-rmb.XXXXXX") || { echo "wtm: cannot create a temp directory on the host" >&2; exit 1; }
+trap 'rm -rf "$tmp"' EXIT; trap 'exit 130' INT TERM HUP
 delete_branches() {
   _repo=$1; _del=$2; _td=$3
   set --
@@ -1456,6 +1462,10 @@ fn remove_script(repo_path: &Path, targets: &[&PruneCandidate], force: bool) -> 
 /// - `OK<TAB>note<TAB>branch<TAB>path` — removed in one round trip.
 /// - `ERR<TAB>message<TAB>branch<TAB>path` — `git worktree remove` failed.
 const TARGETED_RM_BODY: &str = r#"target=$1; flag=$2; with_branch=$3; shift 3
+case $target in
+  /*) ;;
+  *) printf 'NOTFOUND\n'; exit 0 ;;
+esac
 if [ ! -d "$target" ]; then
   printf 'MISSING\n'
   exit 0
@@ -1469,8 +1479,8 @@ case $common in
   *) common=$(cd "$target/$common" 2>/dev/null && pwd -P) || { printf 'NOTFOUND\n'; exit 0; } ;;
 esac
 [ "$real_target" = "$toplevel" ] || { printf 'NOTFOUND\n'; exit 0; }
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/wtm-trm.XXXXXX" 2>/dev/null) || { tmp="${TMPDIR:-/tmp}/wtm-trm-$$"; mkdir -m 700 "$tmp"; }
-trap 'rm -rf "$tmp"' EXIT INT TERM
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/wtm-trm.XXXXXX") || { echo "wtm: cannot create a temp directory on the host" >&2; exit 1; }
+trap 'rm -rf "$tmp"' EXIT; trap 'exit 130' INT TERM HUP
 { git -C "$common" worktree list --porcelain 2>/dev/null; echo; } > "$tmp/wt"
 repo=; wt=; head=; branch=; locked=0; lockr=; prunable=0
 found=0; f_main=0; f_wt=; f_head=; f_branch=; f_locked=0; f_lockr=; f_prunable=0
@@ -2366,5 +2376,125 @@ mod tests {
         assert_eq!(resolve_mux_control_path(None, &short_fallback, euid), None);
 
         let _ = fs::remove_dir_all(&short_fallback);
+    }
+
+    fn run_local_with_env(
+        script: &str,
+        cwd: Option<&Path>,
+        envs: &[(&str, &str)],
+    ) -> std::process::Output {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-s")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    #[test]
+    fn mktemp_failure_aborts_scripts_without_deleting_worktrees() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let main = base.join("repo");
+        init_repo(&main);
+        git(&main, &["worktree", "add", "-b", "keepme", "../keepme"]);
+        let wt_path = base.join("keepme");
+
+        let repo = &scan_local(&base)[0];
+        let cand = candidate(worktree(repo, "keepme"), true);
+
+        let scripts = [
+            (
+                "scan",
+                scan_script(&[base.to_string_lossy().into_owned()], false),
+            ),
+            ("scan_repo", scan_repo_script(&main, false)),
+            (
+                "scan_light",
+                scan_light_script(&[base.to_string_lossy().into_owned()]),
+            ),
+            (
+                "sizes_only",
+                sizes_only_script(std::slice::from_ref(&wt_path)),
+            ),
+            (
+                "remove_batch",
+                remove_batch_script(&[(&main, &[&cand])], false),
+            ),
+            (
+                "targeted_rm",
+                targeted_rm_script(&wt_path, false, true, &[]),
+            ),
+        ];
+
+        for (label, script) in scripts {
+            let out = run_local_with_env(&script, None, &[("TMPDIR", "/nonexistent")]);
+            assert!(
+                !out.status.success(),
+                "{label}: expected non-zero exit when TMPDIR=/nonexistent"
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("cannot create a temp directory on the host"),
+                "{label}: unexpected stderr: {stderr}"
+            );
+        }
+
+        // Neither remove_batch nor targeted_rm deleted the worktree or branch.
+        assert!(wt_path.exists());
+        assert!(git(&main, &["branch", "--list", "keepme"]).contains("keepme"));
+    }
+
+    #[test]
+    fn targeted_rm_rejects_relative_paths() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let main = base.join("repo");
+        init_repo(&main);
+        git(&main, &["worktree", "add", "-b", "wt", "../wt"]);
+        let wt_path = base.join("wt");
+
+        // Even when the remote shell's cwd contains `wt`, TARGETED_RM_BODY
+        // must reject relative paths rather than resolving against `$HOME`.
+        let out = run_local_with_env(
+            &targeted_rm_script(Path::new("wt"), false, true, &[]),
+            Some(&base),
+            &[],
+        );
+        assert!(out.status.success());
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(matches!(
+            parse_targeted_rm(&stdout),
+            TargetedRmReply::NotFound
+        ));
+        assert!(wt_path.exists());
+
+        // Rust pre-check rejects relative paths before invoking ssh at all.
+        let host = Host {
+            name: "vps".to_string(),
+            destination: "invalid.invalid".to_string(),
+            roots: Vec::new(),
+        };
+        let err = remove_worktree_targeted(&host, Path::new("wt"), false, false).unwrap_err();
+        assert!(
+            err.to_string().contains("absolute path"),
+            "unexpected error: {err}"
+        );
+        assert!(wt_path.exists());
     }
 }

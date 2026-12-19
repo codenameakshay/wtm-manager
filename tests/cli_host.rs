@@ -762,3 +762,84 @@ fn host_ssh_mux_falls_back_to_private_tmp_dir_on_long_home() {
     let dash_dash = args.iter().position(|a| *a == "--").unwrap();
     assert_eq!(&args[dash_dash + 1..], ["ubuntu@example.com", "sh -s"]);
 }
+
+#[test]
+fn host_prune_fails_cleanly_without_deleting_worktrees_when_remote_mktemp_fails() {
+    let repo = TestRepo::new();
+    let count_file = repo.base().join("ssh-mktemp-count");
+    let ssh = repo.base().join("fake-ssh-mktemp-fail");
+    // Call 1 is `scan` (runs normally); call 2 is `remove_worktrees_batch`,
+    // where TMPDIR=/nonexistent forces `mktemp -d` to fail on the host.
+    common::write_executable_script(
+        &ssh,
+        &format!(
+            "#!/bin/sh\necho 1 >> '{0}'\ncalls=$(wc -l < '{0}')\nif [ \"$((calls))\" -ge 2 ]; then\n  TMPDIR=/nonexistent exec sh -s\nfi\nexec sh -s\n",
+            count_file.display()
+        ),
+    );
+
+    repo.wtm().args(["add", "merged-safe"]).assert().success();
+    let wt_path = repo.default_worktree_path("merged-safe");
+    host_add(&repo, &ssh, "ubuntu@example.com", &[repo.base()]).success();
+
+    let assert = repo
+        .wtm()
+        .env("WTM_SSH", &ssh)
+        .args(["host", "prune", "vps", "--merged", "--json"])
+        .assert()
+        .failure();
+    let v: serde_json::Value = serde_json::from_str(&stdout_str(&assert)).expect("valid JSON");
+    assert_eq!(v["ok"], false, "{v}");
+    assert_eq!(v["removed"], 0, "{v}");
+    let failures = v["failures"].as_array().expect("failures array");
+    assert!(
+        failures.iter().any(|f| f
+            .as_str()
+            .unwrap_or("")
+            .contains("cannot create a temp directory on the host")),
+        "expected mktemp failure message, got {v}"
+    );
+    assert!(
+        wt_path.exists(),
+        "worktree must not be deleted on mktemp failure"
+    );
+    assert!(repo
+        .git(repo.root(), &["branch", "--list", "merged-safe"])
+        .contains("merged-safe"));
+}
+
+#[test]
+fn host_rm_rejects_relative_path_without_invoking_ssh() {
+    let repo = TestRepo::new();
+    let count_file = repo.base().join("ssh-rel-count");
+    let ssh = repo.base().join("fake-ssh-rel");
+    common::write_executable_script(
+        &ssh,
+        &format!(
+            "#!/bin/sh\necho 1 >> '{}'\nexec sh -s\n",
+            count_file.display()
+        ),
+    );
+
+    // Create a worktree at `<fake-HOME>/wt` so a relative `wt` would resolve
+    // to a real worktree if passed unchecked to remote `sh -s` in `$HOME`.
+    let home_wt = repo.base().join("home").join("wt");
+    repo.git(
+        repo.root(),
+        &["worktree", "add", "-b", "rel-wt", home_wt.to_str().unwrap()],
+    );
+    host_add(&repo, &ssh, "ubuntu@example.com", &[repo.base()]).success();
+
+    repo.wtm()
+        .env("WTM_SSH", &ssh)
+        .args(["host", "rm", "vps", "wt", "--with-branch"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("absolute path"));
+
+    assert!(!count_file.exists(), "must reject relative path before ssh");
+    assert!(home_wt.exists(), "worktree in $HOME must remain untouched");
+    assert!(repo
+        .git(repo.root(), &["branch", "--list", "rel-wt"])
+        .contains("rel-wt"));
+}

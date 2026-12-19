@@ -106,8 +106,14 @@ fn fast_remote_names_from_config(config_path: &Path) -> Option<Vec<String>> {
 }
 
 /// Fast parser for `[remote "<name>"]` sections in a `.git/config` file.
+/// Only counts a remote when it defines `url` or `pushurl`, matching
+/// `libgit2::Repository::remotes()`.
+///
 /// Returns `None` whenever the file uses includes, worktreeConfig, or syntax
 /// we prefer to delegate to `git2`, or when no remotes are found locally.
+/// Caveat: this reads only `<git_dir>/config`, so a remote defined solely in
+/// global/system git config is only seen when the repo has no local remotes
+/// (which falls back to `git2`).
 fn parse_remote_names_from_git_config(contents: &str) -> Option<Vec<String>> {
     enum Section {
         Other,
@@ -170,7 +176,7 @@ fn parse_remote_names_from_git_config(contents: &str) -> Option<Vec<String>> {
                     return None;
                 }
                 Section::Remote(name)
-                    if (key.eq_ignore_ascii_case("url") || key.eq_ignore_ascii_case("fetch"))
+                    if (key.eq_ignore_ascii_case("url") || key.eq_ignore_ascii_case("pushurl"))
                         && !names.iter().any(|existing| existing == name) =>
                 {
                     names.push(name.clone());
@@ -354,11 +360,57 @@ Fetching origin
         let with_wt_cfg = format!("{cfg}\n[extensions]\n\tworktreeConfig = true\n");
         assert_eq!(parse_remote_names_from_git_config(&with_wt_cfg), None);
 
-        // Empty remote section (no url/fetch) -> None
+        // Empty remote section (no url/pushurl) -> None
         assert_eq!(
             parse_remote_names_from_git_config("[remote \"empty\"]\n\tprune = true\n"),
             None
         );
+
+        // Matches libgit2::Repository::remotes(): fetch-only sections are
+        // ignored, while pushurl-only sections are included.
+        let keyed = "\
+[remote \"fetchonly\"]
+\tfetch = +refs/heads/*:refs/remotes/fetchonly/*
+[remote \"pushonly\"]
+\tpushurl = https://example.invalid/push.git
+";
+        assert_eq!(
+            parse_remote_names_from_git_config(keyed),
+            Some(vec!["pushonly".to_string()])
+        );
+        assert_eq!(
+            parse_remote_names_from_git_config(
+                "[remote \"fetchonly\"]\n\tfetch = +refs/heads/*:refs/remotes/fetchonly/*\n"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn fast_remote_parser_matches_libgit2_for_fetch_only_and_pushurl_only() {
+        let (_tmp, main) = fixture();
+        let cfg_path = main.join(".git/config");
+        let mut cfg = std::fs::read_to_string(&cfg_path).unwrap();
+        cfg.push_str(
+            "\n[remote \"aaa-fetchonly\"]\n\tfetch = +refs/heads/*:refs/remotes/aaa-fetchonly/*\n\
+             [remote \"zzz-pushonly\"]\n\tpushurl = https://example.invalid/push.git\n",
+        );
+        std::fs::write(&cfg_path, cfg).unwrap();
+
+        let ctx = crate::repo::discover(Some(&main)).unwrap();
+        let git2_names: Vec<String> = ctx
+            .open_main()
+            .unwrap()
+            .remotes()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e.ok().flatten())
+            .map(str::to_owned)
+            .collect();
+        let fast_names = fast_remote_names_from_config(&cfg_path).unwrap();
+        assert_eq!(fast_names, ["zzz-pushonly"]);
+        assert_eq!(fast_names, git2_names);
+        assert_eq!(default_remote_name(&ctx).unwrap(), "zzz-pushonly");
     }
 
     #[test]
