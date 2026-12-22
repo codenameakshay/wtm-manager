@@ -517,10 +517,16 @@ mod entries_from_another_system {
     }
 
     /// This setting makes wtm hand the tidy-up to `git worktree prune`, which
-    /// would drop the entry.
+    /// would drop the entry. A stray file in `.git/worktrees/` ensures
+    /// `worktree_prune_native` has something to prune and hits the expiry guard.
     #[test]
     fn prune_keeps_them_when_git_prune_expiry_is_configured() {
         let (repo, foreign, _) = fixture(false);
+        fs::write(
+            repo.root().join(".git").join("worktrees").join("stray"),
+            "x\n",
+        )
+        .unwrap();
         repo.git(repo.root(), &["config", "gc.worktreePruneExpire", "now"]);
         repo.wtm().arg("prune").assert().success();
         repo.wtm().args(["prune", "--force"]).assert().success();
@@ -644,5 +650,64 @@ mod entries_from_another_system {
         repo.wtm().arg("prune").assert().success();
         assert!(foreign.join("HEAD").is_file());
         assert!(admin_rel.join("HEAD").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backslash_drive_root_and_unc_entries_are_protected() {
+        let (repo, foreign, gone) = fixture(false);
+        let cases = [
+            ("wt-foreign", r"C:\Users\me\wt-foreign\.git", r"C:\Users\me\wt-foreign"),
+            ("wt-root", "C:/.git", "C:/"),
+            (
+                "wt-unc",
+                "//wsl.localhost/Ubuntu/home/me/wt-unc/.git",
+                "//wsl.localhost/Ubuntu/home/me/wt-unc",
+            ),
+            (
+                "wt-bsunc",
+                r"\\wsl.localhost\Ubuntu\home\me\wt-bsunc\.git",
+                r"\\wsl.localhost\Ubuntu\home\me\wt-bsunc",
+            ),
+        ];
+        let admin = repo.root().join(".git").join("worktrees");
+        for &(name, gitdir, _) in &cases[1..] {
+            let p = repo.base().join(name);
+            repo.add_worktree_raw(name, &p);
+            fs::remove_dir_all(&p).unwrap();
+            fs::write(admin.join(name).join("gitdir"), format!("{gitdir}\n")).unwrap();
+        }
+        fs::write(foreign.join("gitdir"), format!("{}\n", cases[0].1)).unwrap();
+
+        let items = repo.list_json(&[]);
+        for (name, _, expected_path) in cases {
+            let entry = find_entry(&items, name).unwrap();
+            assert_eq!(entry["path"], expected_path, "{name}");
+            assert_eq!(entry["is_missing"], false, "{name}");
+            assert_eq!(entry["is_prunable"], false, "{name}");
+            assert_eq!(entry["is_locked"], true, "{name}");
+            assert_eq!(entry["lock_reason"], REASON, "{name}");
+        }
+
+        repo.wtm()
+            .args(["prune", "--merged", "--gone", "--detached", "--force"])
+            .assert()
+            .success();
+        assert!(!gone.exists());
+        for (name, _, _) in cases {
+            assert!(admin.join(name).join("HEAD").is_file(), "{name}");
+            repo.wtm()
+                .args(["remove", name, "--force", "--with-branch"])
+                .assert()
+                .failure()
+                .stderr(predicates::str::contains(REASON));
+            repo.wtm()
+                .args(["open", name, "--with", "echo ran"])
+                .assert()
+                .failure()
+                .stderr(predicates::str::contains(REASON));
+            assert!(admin.join(name).join("HEAD").is_file(), "{name}");
+            assert!(repo.branch_exists(name), "{name}");
+        }
     }
 }

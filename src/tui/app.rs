@@ -1246,19 +1246,35 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     #[test]
-    fn worktrees_from_linux_are_never_opened() {
-        let mut linux = info("linux", false);
-        linux.path = PathBuf::from("/home/me/wt");
-        let mut app = app_with(vec![info("main", true), linux]);
+    fn worktrees_from_another_system_are_never_opened() {
+        let mut foreign = info("foreign", false);
+        foreign.path = PathBuf::from(if cfg!(windows) {
+            "/home/me/wt"
+        } else {
+            "C:/Users/me/wt"
+        });
+        let mut app = app_with(vec![info("main", true), foreign]);
         app.update(key(KeyCode::Char('j')));
-        for code in [KeyCode::Enter, KeyCode::Char('o')] {
+        for code in [KeyCode::Enter, KeyCode::Char('o'), KeyCode::Char('y')] {
             let fx = app.update(key(code));
             assert!(fx.is_empty());
             let message = &app.message.as_ref().unwrap().text;
-            assert!(message.contains("created on Linux or WSL"), "{message}");
+            assert!(
+                message.contains(crate::platform::FOREIGN_LOCK_REASON),
+                "{message}"
+            );
         }
+        app.update(key(KeyCode::Char('x')));
+        app.update(key(KeyCode::Char('l')));
+        app.update(key(KeyCode::Char('s')));
+        let fx = app.update(key(KeyCode::Enter));
+        assert!(fx.is_empty());
+        let message = &app.message.as_ref().unwrap().text;
+        assert!(
+            message.contains(crate::platform::FOREIGN_LOCK_REASON),
+            "{message}"
+        );
     }
 
     #[test]

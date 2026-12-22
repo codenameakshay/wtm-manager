@@ -61,13 +61,19 @@ pub(crate) fn is_foreign_path(path: &Path) -> bool {
     bytes.first() == Some(&b'/') && !is_unc_forward_slash(bytes)
 }
 
-/// The macOS and Linux side: `C:/...`, or `//server/share` as Windows writes
-/// `\\wsl.localhost\...`. Git never writes either for a path on this system.
+/// The macOS and Linux side: `C:/...`, `C:\...`, `//server/share` (as git on
+/// Windows writes `\\wsl.localhost\...`), or `\\server\share`. Git never writes
+/// any of these for a path on Unix.
 #[cfg(not(windows))]
 pub(crate) fn is_foreign_path(path: &Path) -> bool {
-    let bytes = path.as_os_str().as_encoded_bytes();
+    is_foreign_unix_bytes(path.as_os_str().as_encoded_bytes())
+}
+
+#[cfg(any(not(windows), test))]
+pub(crate) fn is_foreign_unix_bytes(bytes: &[u8]) -> bool {
     matches!(bytes, [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
         || is_unc_forward_slash(bytes)
+        || is_unc_backslash(bytes)
 }
 
 /// `//server/share` (and `//?/C:/...`, `//./...`) as git writes it on Windows:
@@ -81,6 +87,19 @@ fn is_unc_forward_slash(bytes: &[u8]) -> bool {
         return false;
     };
     sep > 0 && rest.get(sep + 1).is_some_and(|&b| b != b'/' && b != b'\\')
+}
+
+/// `\\server\share` (and `\\?\C:\...`, `\\.\...`) as Windows tools write UNC
+/// paths. Bare `\\wt` or `\\\foo` are not UNC.
+#[cfg(any(not(windows), test))]
+fn is_unc_backslash(bytes: &[u8]) -> bool {
+    let Some(rest) = bytes.strip_prefix(b"\\\\") else {
+        return false;
+    };
+    let Some(sep) = rest.iter().position(|&b| b == b'\\' || b == b'/') else {
+        return false;
+    };
+    sep > 0 && rest.get(sep + 1).is_some_and(|&b| b != b'\\' && b != b'/')
 }
 
 /// Refuse to open a local worktree that only another operating system can see.
@@ -158,14 +177,56 @@ fn search_dirs(path: &OsStr) -> impl Iterator<Item = PathBuf> + '_ {
 mod tests {
     use super::*;
 
+    #[test]
+    fn is_foreign_unix_bytes_accepts_only_windows_paths() {
+        for foreign in [
+            "C:/Users/me/wt",
+            "d:/wt",
+            "C:/",
+            r"C:\wt",
+            r"C:\",
+            "//wsl.localhost/Ubuntu/home/me/wt",
+            "//?/C:/wt",
+            r"\\wsl.localhost\Ubuntu\home\me\wt",
+            r"\\?\C:\Users\me\wt",
+            r"\\server\share",
+        ] {
+            assert!(is_foreign_unix_bytes(foreign.as_bytes()), "{foreign}");
+        }
+        for local in [
+            "/home/me/wt",
+            "/mnt/c/wt",
+            "/tmp/C:/repo",
+            "foo/C:/bar",
+            "./C:/bar",
+            "/",
+            "//",
+            "//wt",
+            "///home/me/wt",
+            r"\\",
+            r"\\wt",
+            r"\\\server\share",
+            "../wt",
+            "C:",
+            "CC:/x",
+            "",
+        ] {
+            assert!(!is_foreign_unix_bytes(local.as_bytes()), "{local}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn is_foreign_path_accepts_only_windows_paths() {
         for foreign in [
             "C:/Users/me/wt",
             "d:/wt",
+            "C:/",
             r"C:\wt",
+            r"C:\",
             "//wsl.localhost/Ubuntu/home/me/wt",
+            r"\\wsl.localhost\Ubuntu\home\me\wt",
+            r"\\?\C:\Users\me\wt",
         ] {
             assert!(is_foreign_path(Path::new(foreign)), "{foreign}");
             assert!(ensure_local(Path::new(foreign)).is_err(), "{foreign}");
@@ -173,9 +234,15 @@ mod tests {
         for local in [
             "/home/me/wt",
             "/mnt/c/wt",
+            "/tmp/C:/repo",
+            "foo/C:/bar",
+            "./C:/bar",
             "/",
             "//",
             "//wt",
+            "///home/me/wt",
+            r"\\",
+            r"\\wt",
             "../wt",
             "C:",
             "CC:/x",

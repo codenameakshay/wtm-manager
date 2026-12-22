@@ -325,6 +325,9 @@ pub fn worktree_details_with_known_dirty(
     path: &Path,
     known_dirty_count: Option<usize>,
 ) -> Option<WorktreeDetails> {
+    if wtm::platform::ensure_local(path).is_err() {
+        return None;
+    }
     let Some(dirty_count) = known_dirty_count else {
         return worktree::details(path);
     };
@@ -1271,6 +1274,7 @@ pub struct FileEntry {
 /// expanding N directories in [`crate::file_browser::FileBrowserState`] runs
 /// 1 status scan instead of N.
 pub fn worktree_file_statuses(worktree: &Path) -> Result<HashMap<String, FileStatus>, String> {
+    wtm::platform::ensure_local(worktree).map_err(|e| e.to_string())?;
     let repo = git2::Repository::open(worktree).map_err(|e| e.to_string())?;
     let mut status_opts = git2::StatusOptions::new();
     status_opts
@@ -1306,6 +1310,7 @@ pub fn list_files_with_statuses(
     rel_dir: &Path,
     status_by_path: &HashMap<String, FileStatus>,
 ) -> Result<Vec<FileEntry>, String> {
+    wtm::platform::ensure_local(worktree).map_err(|e| e.to_string())?;
     if escapes_worktree(rel_dir) {
         return Err(format!("'{}' escapes the worktree", rel_dir.display()));
     }
@@ -1380,6 +1385,7 @@ pub fn list_dirs_batch(
     rel_dirs: &[PathBuf],
     cached_statuses: Option<Arc<HashMap<String, FileStatus>>>,
 ) -> Result<DirBatchResult, String> {
+    wtm::platform::ensure_local(worktree).map_err(|e| e.to_string())?;
     let repo = git2::Repository::open(worktree).map_err(|e| e.to_string())?;
     let statuses = match cached_statuses {
         Some(map) => map,
@@ -1564,6 +1570,7 @@ pub fn worktree_diff_cancellable(
     worktree: &Path,
     cancel: Option<(&AtomicU64, u64)>,
 ) -> Result<WorktreeDiffResult, String> {
+    wtm::platform::ensure_local(worktree).map_err(|e| e.to_string())?;
     let repo = git2::Repository::open(worktree).map_err(|e| e.to_string())?;
     build_diffs(&repo, None, cancel)
 }
@@ -1581,6 +1588,7 @@ pub fn file_diff_cancellable(
     rel_path: &Path,
     cancel: Option<(&AtomicU64, u64)>,
 ) -> Result<Option<FileDiff>, String> {
+    wtm::platform::ensure_local(worktree).map_err(|e| e.to_string())?;
     if escapes_worktree(rel_path) {
         return Err(format!("'{}' escapes the worktree", rel_path.display()));
     }
@@ -2341,21 +2349,37 @@ mod tests {
         assert!(terminal_args("some-custom-term", path).is_empty());
     }
 
-    /// Windows would resolve `/home/me/wt` to `C:\home\me\wt` and act on an
-    /// unrelated folder.
-    #[cfg(windows)]
+    /// Worktrees registered on another OS must never be opened, browsed, or
+    /// diffed (Windows would resolve `/home/me/wt` to an unrelated `C:\home\me\wt`).
     #[test]
-    fn worktrees_from_linux_are_never_opened() {
-        let path = Path::new("/home/me/wt");
+    fn worktrees_from_another_system_are_never_opened_or_inspected() {
+        let (_tmp, foreign_str, reason) = if cfg!(windows) {
+            let (tmp, main) = fixture();
+            let canon = wtm::platform::canonicalize(&main).unwrap();
+            let s = canon.to_string_lossy();
+            let foreign = s.get(2..).unwrap().replace('\\', "/");
+            (Some(tmp), foreign, "created on Linux or WSL")
+        } else {
+            (None, "C:/Users/me/wt".to_string(), "created on Windows")
+        };
+        let path = Path::new(&foreign_str);
         let mut events = 0;
+        let empty = HashMap::new();
         for result in [
             reveal_in_finder(path),
             open_in_terminal(path, None),
             run_command_streaming(path, "exit 0", &mut |_| events += 1),
+            worktree_file_statuses(path).map(drop),
+            list_files_with_statuses(path, Path::new(""), &empty).map(drop),
+            list_dirs_batch(path, &[PathBuf::new()], None).map(drop),
+            worktree_diff_cancellable(path, None).map(drop),
+            file_diff_cancellable(path, Path::new("README.md"), None).map(drop),
         ] {
             let error = result.unwrap_err();
-            assert!(error.contains("created on Linux or WSL"), "{error}");
+            assert!(error.contains(reason), "{error}");
         }
+        assert!(worktree_details_with_known_dirty(path, Some(0)).is_none());
+        assert!(worktree_details_with_known_dirty(path, None).is_none());
         assert_eq!(events, 0, "the command must not start");
     }
 

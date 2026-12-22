@@ -1342,23 +1342,32 @@ fn main_info(ctx: &RepoContext, repo: &git2::Repository) -> WorktreeInfo {
 /// entries degrade to `is_missing: true` with whatever metadata can still be
 /// recovered textually from the registry.
 fn linked_info(ctx: &RepoContext, main_repo: &git2::Repository, name: &str) -> WorktreeInfo {
-    let (path, is_locked, lock_reason, is_prunable) = match main_repo.find_worktree(name) {
-        Ok(wt) => {
-            let (locked, reason) = match wt.is_locked() {
-                Ok(git2::WorktreeLockStatus::Locked(reason)) => {
-                    let reason = reason.map(|s| s.trim_end().to_string());
-                    (true, reason)
-                }
-                _ => (false, None),
-            };
-            let prunable = wt.is_prunable(None).unwrap_or(false);
-            (Some(wt.path().to_path_buf()), locked, reason, prunable)
-        }
-        Err(_) => (registered_path(&ctx.git_dir, name), false, None, true),
-    };
+    let (path, is_locked, lock_reason, is_prunable, registered) =
+        match main_repo.find_worktree(name) {
+            Ok(wt) => {
+                let (locked, reason) = match wt.is_locked() {
+                    Ok(git2::WorktreeLockStatus::Locked(reason)) => {
+                        let reason = reason.map(|s| s.trim_end().to_string());
+                        (true, reason)
+                    }
+                    _ => (false, None),
+                };
+                let prunable = wt.is_prunable(None).unwrap_or(false);
+                (
+                    Some(wt.path().to_path_buf()),
+                    locked,
+                    reason,
+                    prunable,
+                    registered_path(&ctx.git_dir, name),
+                )
+            }
+            Err(_) => {
+                let reg = registered_path(&ctx.git_dir, name);
+                (reg.clone(), false, None, true, reg)
+            }
+        };
 
-    let foreign =
-        registered_path(&ctx.git_dir, name).filter(|p| crate::platform::is_foreign_path(p));
+    let foreign = registered.filter(|p| crate::platform::is_foreign_path(p));
     let (is_locked, lock_reason, is_prunable) = if foreign.is_some() {
         let reason = lock_reason
             .filter(|r| !r.is_empty())
@@ -1368,11 +1377,13 @@ fn linked_info(ctx: &RepoContext, main_repo: &git2::Repository, name: &str) -> W
         (is_locked, lock_reason, is_prunable)
     };
 
-    let (path, is_missing) = match foreign.clone().or(path) {
-        Some(p) if foreign.is_some() => (p, false),
-        Some(p) if p.exists() => (crate::repo::canonicalize_lossy(&p), false),
-        Some(p) => (p, true),
-        None => (ctx.git_dir.join("worktrees").join(name), true),
+    let (path, is_missing) = match foreign {
+        Some(p) => (p, false),
+        None => match path {
+            Some(p) if p.exists() => (crate::repo::canonicalize_lossy(&p), false),
+            Some(p) => (p, true),
+            None => (ctx.git_dir.join("worktrees").join(name), true),
+        },
     };
 
     let (branch, head, head_time) = head_info(ctx, main_repo, name);
@@ -1398,9 +1409,7 @@ fn linked_info(ctx: &RepoContext, main_repo: &git2::Repository, name: &str) -> W
 fn registered_path(git_dir: &Path, name: &str) -> Option<PathBuf> {
     let entry_dir = git_dir.join("worktrees").join(name);
     let content = fs::read_to_string(entry_dir.join("gitdir")).ok()?;
-    crate::repo::parse_worktree_gitdir(&entry_dir, &content)?
-        .parent()
-        .map(Path::to_path_buf)
+    crate::repo::parse_worktree_path(&entry_dir, &content)
 }
 
 /// Resolve a linked worktree's canonical path (when present on disk) and
@@ -2367,6 +2376,58 @@ mod tests {
         let light = find_light(&ctx, "wt-foreign").unwrap();
         assert_eq!(light.path.as_os_str(), foreign);
         assert!(!light.is_missing);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_backslash_drive_root_and_unc_entries_are_locked_not_missing() {
+        let (tmp, ctx) = fixture();
+        let cases = [
+            ("wt-bs", r"C:\Users\me\wt-bs\.git", r"C:\Users\me\wt-bs"),
+            ("wt-root", "C:/.git", "C:/"),
+            (
+                "wt-unc",
+                "//wsl.localhost/Ubuntu/home/me/wt-unc/.git",
+                "//wsl.localhost/Ubuntu/home/me/wt-unc",
+            ),
+            (
+                "wt-bsunc",
+                r"\\wsl.localhost\Ubuntu\home\me\wt-bsunc\.git",
+                r"\\wsl.localhost\Ubuntu\home\me\wt-bsunc",
+            ),
+        ];
+        for (name, gitdir, _) in cases {
+            let dest = tmp.path().join(name);
+            add_worktree(&ctx, &dest, name);
+            fs::remove_dir_all(&dest).unwrap();
+            let entry = ctx.git_dir.join("worktrees").join(name);
+            fs::write(entry.join("gitdir"), format!("{gitdir}\n")).unwrap();
+        }
+
+        let opts = ListOptions {
+            with_status: true,
+            base: None,
+        };
+        for items in [
+            list(&ctx, &opts).unwrap(),
+            list_via_git2(&ctx, &opts).unwrap(),
+        ] {
+            for (name, _, expected_path) in cases {
+                let info = items.iter().find(|i| i.name == name).unwrap();
+                assert_eq!(info.path.as_os_str(), expected_path, "{name}");
+                assert!(!info.is_missing && !info.is_prunable && info.is_locked);
+                assert!(info.status.is_none());
+                assert_eq!(
+                    info.lock_reason.as_deref(),
+                    Some(crate::platform::FOREIGN_LOCK_REASON)
+                );
+            }
+        }
+        for (name, _, expected_path) in cases {
+            let light = find_light(&ctx, name).unwrap();
+            assert_eq!(light.path.as_os_str(), expected_path, "{name}");
+            assert!(!light.is_missing);
+        }
     }
 
     #[cfg(windows)]

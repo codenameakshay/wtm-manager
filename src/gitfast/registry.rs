@@ -200,10 +200,7 @@ fn read_one_entry(
         let head_content = read_small_text(&entry_path.join("HEAD"))?;
         let gitdir_raw = read_small_text(&entry_path.join("gitdir"))?;
         let (branch, head_refname, detached_oid) = parse_head_fields(&head_content);
-        let raw_wt_path = crate::repo::parse_worktree_gitdir(&entry_path, &gitdir_raw)
-            .as_deref()
-            .and_then(Path::parent)
-            .map(Path::to_path_buf);
+        let raw_wt_path = crate::repo::parse_worktree_path(&entry_path, &gitdir_raw);
         let (is_locked, lock_reason) = if probe.locked_stamp.is_some() {
             read_lock_status(&entry_path.join("locked"))
         } else {
