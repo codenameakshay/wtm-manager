@@ -3980,3 +3980,23 @@ fn full_reload_refreshes_cached_remote_urls_after_external_git_remote_change(
         );
     });
 }
+
+#[cfg(windows)]
+#[gpui::test]
+fn watcher_stays_paused_until_every_overlapping_removal_ends(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let repo = fx.open();
+    let (view, cx) = open_app(cx, Some(repo));
+    cx.run_until_parked();
+
+    view.update_in(cx, |app, _window, cx| {
+        app.pause_watch_for_removal();
+        app.pause_watch_for_removal();
+        app.resume_watch_after_removal(cx);
+        assert_eq!(app.watch_pauses, 1, "one removal is still running");
+        app.resume_watch_after_removal(cx);
+        assert_eq!(app.watch_pauses, 0);
+        app.resume_watch_after_removal(cx);
+        assert_eq!(app.watch_pauses, 0, "an unpaired resume must not underflow");
+    });
+}

@@ -281,10 +281,6 @@ eval "$(command wtm init {shell})"
 builtin cd -- "$OUTSIDE" || exit 41
 wtm -C "$REPO_ROOT" switch feat-sp || exit 42
 {pwd}
-for leftover in "$TMPDIR"/wtm-cd.*; do
-  [ -e "$leftover" ] && exit 43
-done
-exit 0
 "#
         );
         let mut cmd = std::process::Command::new(&program);

@@ -585,7 +585,8 @@ Its desktop integrations use Windows mechanisms:
 - **Open in Terminal** tries the Settings sheet's "Terminal app", then
   `$WTM_TERMINAL`, then the first of `wt`, `pwsh`, `powershell` and `cmd` on
   `PATH`. The console shells open in a new console window.
-- **Open a branch on its remote** runs `explorer.exe <url>`.
+- **Open a branch on its remote** opens the URL with the default browser
+  (`rundll32.exe url.dll,FileProtocolHandler <url>`).
 - **Copy Path** uses the Win32 clipboard, through the same `wtm::clipboard`
   module the CLI uses.
 

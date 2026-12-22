@@ -462,19 +462,22 @@ impl WtmApp {
         if !cfg!(windows) {
             return;
         }
-        self.watch_paused = true;
+        self.watch_pauses += 1;
         self.watcher = None;
         self.watched = None;
     }
 
-    /// Re-arm the watcher once a removal has finished, on the worktrees that
-    /// are left.
+    /// Re-arm the watcher on the worktrees that are left, once every removal
+    /// that paused it has finished. A single remove can end while a bulk
+    /// remove is still deleting.
     pub(super) fn resume_watch_after_removal(&mut self, cx: &mut Context<Self>) {
         if !cfg!(windows) {
             return;
         }
-        self.watch_paused = false;
-        self.sync_watcher(cx);
+        self.watch_pauses = self.watch_pauses.saturating_sub(1);
+        if self.watch_pauses == 0 {
+            self.sync_watcher(cx);
+        }
     }
 
     /// (Re)target the zero-crawl watcher on a background thread whenever the
@@ -486,7 +489,7 @@ impl WtmApp {
             return;
         };
 
-        if self.watch_paused {
+        if self.watch_pauses > 0 {
             self.watcher = None;
             self.watched = None;
             return;

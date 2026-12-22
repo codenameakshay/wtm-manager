@@ -105,7 +105,7 @@ pub const CHAR_WIDTH_APPROX: f32 = 7.2;
 static HOME: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 fn home_dir() -> Option<&'static Path> {
-    HOME.get_or_init(|| std::env::var_os("HOME").map(PathBuf::from))
+    HOME.get_or_init(|| wtm::platform::home_env().map(PathBuf::from))
         .as_deref()
 }
 
@@ -1360,6 +1360,14 @@ mod scroll_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Windows has no `$HOME` outside Git Bash; the profile directory is home.
+    #[cfg(windows)]
+    #[test]
+    fn display_path_abbreviates_the_windows_profile_directory() {
+        let home = PathBuf::from(wtm::platform::home_env().expect("a home directory"));
+        assert_eq!(display_path(&home.join("code").join("x")), r"~\code\x");
+    }
 
     #[test]
     fn shade_clamps_lightness_to_the_unit_range() {

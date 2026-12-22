@@ -696,17 +696,13 @@ fn resolve_mux_control_path(
 
 /// The ssh program to run: `$WTM_SSH`, else `ssh`.
 pub fn ssh_program() -> OsString {
-    std::env::var_os("WTM_SSH")
-        .filter(|p| !p.is_empty())
-        // Lets `WTM_SSH=C:\tools\my-ssh` find `my-ssh.cmd`, as a shell would.
-        .map(|p| {
-            #[cfg(windows)]
-            if let Some(found) = crate::platform::with_executable_extension(Path::new(&p)) {
-                return found.into_os_string();
-            }
-            p
-        })
-        .unwrap_or_else(|| OsString::from("ssh"))
+    let program = std::env::var_os("WTM_SSH").filter(|p| !p.is_empty());
+    // Lets `WTM_SSH=C:\tools\my-ssh` find `my-ssh.cmd`, as a shell would.
+    #[cfg(windows)]
+    let program = program.map(|p| {
+        crate::platform::with_executable_extension(Path::new(&p)).map_or(p, PathBuf::into_os_string)
+    });
+    program.unwrap_or_else(|| OsString::from("ssh"))
 }
 
 #[cfg(unix)]

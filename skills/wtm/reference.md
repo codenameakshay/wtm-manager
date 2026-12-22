@@ -206,7 +206,8 @@ to `$PROFILE`.
 
 ### `wtm completions <zsh|bash|fish>`
 
-Print a shell completion script for the given shell. For Fish:
+Print a shell completion script for the given shell (`powershell` too, on
+Windows only). For Fish:
 
 ```sh
 mkdir -p ~/.config/fish/completions

@@ -81,14 +81,34 @@ pub fn is_executable_file(path: &Path) -> bool {
 /// extension (`code` finds `code.cmd`).
 pub fn find_program(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .find_map(|dir| {
-            #[cfg(windows)]
-            return windows::with_executable_extension(&dir.join(name));
-            #[cfg(not(windows))]
-            Some(dir.join(name)).filter(|candidate| is_executable_file(candidate))
-        })
+    let mut dirs = search_dirs(&path);
+    dirs.find_map(|dir| {
+        #[cfg(windows)]
+        return windows::with_executable_extension(&dir.join(name));
+        #[cfg(not(windows))]
+        Some(dir.join(name)).filter(|candidate| is_executable_file(candidate))
+    })
+}
+
+/// The directories in a `PATH` value. An empty entry means the current
+/// directory on macOS and Linux and is kept there; Windows skips it.
+fn search_dirs(path: &OsStr) -> impl Iterator<Item = PathBuf> + '_ {
+    std::env::split_paths(path).filter(|dir| cfg!(unix) || !dir.as_os_str().is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_dirs_keeps_an_empty_entry_on_unix_and_skips_it_on_windows() {
+        let path = std::env::join_paths(["a", "", "b"]).unwrap();
+        let dirs: Vec<PathBuf> = search_dirs(&path).collect();
+        #[cfg(unix)]
+        assert_eq!(dirs, ["a", "", "b"].map(PathBuf::from));
+        #[cfg(windows)]
+        assert_eq!(dirs, ["a", "b"].map(PathBuf::from));
+    }
 }
 
 #[cfg(windows)]

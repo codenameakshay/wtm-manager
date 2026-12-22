@@ -213,9 +213,6 @@ mod tests {
         }
     }
 
-    /// Windows keeps a process's working directory locked, so the worktree
-    /// cannot be moved aside; see the Windows test below for the refusal.
-    #[cfg(unix)]
     #[test]
     fn remove_worktree_does_not_refuse_process_cwd() {
         let _guard = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -238,9 +235,11 @@ mod tests {
         assert!(!dest.exists());
     }
 
+    /// Windows locks a process's working directory. A removal that is refused
+    /// for another reason must leave this process where it was.
     #[cfg(windows)]
     #[test]
-    fn remove_worktree_refuses_process_cwd_without_deleting_on_windows() {
+    fn refused_removal_keeps_the_process_cwd_on_windows() {
         let _guard = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::TempDir::new().unwrap();
         let main = tmp.path().join("main");
@@ -250,17 +249,18 @@ mod tests {
             &main,
             &["worktree", "add", "-b", "feat", dest.to_str().unwrap()],
         );
-        std::fs::write(dest.join("keep.txt"), "keep\n").unwrap();
-        git(&dest, &["add", "."]);
-        git(&dest, &["commit", "-m", "keep"]);
+        std::fs::write(dest.join("new.txt"), "uncommitted\n").unwrap();
         let ctx = crate::repo::discover(Some(&main)).unwrap();
         let target = worktree::find(&ctx, "feat").unwrap();
 
         let _restore = RestoreCwd(std::env::current_dir().unwrap());
         std::env::set_current_dir(&dest).unwrap();
         let err = remove_worktree(&ctx, &target, false, true).unwrap_err();
-        assert!(err.to_string().contains("Nothing was deleted"), "{err}");
-        assert!(dest.join("keep.txt").is_file());
-        assert!(main.join(".git/worktrees/wt-feat").is_dir());
+        assert!(matches!(err, Error::Dirty { .. }), "{err}");
+        assert!(
+            contains_cwd(&dest),
+            "a refused removal must not move the cwd"
+        );
+        assert!(dest.join("new.txt").is_file());
     }
 }

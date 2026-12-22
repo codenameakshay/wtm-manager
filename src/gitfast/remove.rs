@@ -223,6 +223,14 @@ fn remove_worktree_core(
         }
     }
 
+    // Windows locks a process's working directory, so the app started from
+    // inside this worktree (`wtm app`) would block its own removal. Nothing
+    // refuses the removal past this point, so step out to the main worktree.
+    #[cfg(windows)]
+    if crate::commands::remove::contains_cwd(target.path) {
+        let _ = std::env::set_current_dir(&ctx.main_root);
+    }
+
     if async_reap {
         if let Some(staged_dir) = stage_for_async_reap(target.path) {
             // Ensure a failed admin removal can never leak the staged directory.

@@ -583,13 +583,14 @@ installed; elsewhere it prints help.
 
 ### `wtm init <shell>`
 
-Print the shell integration snippet for `zsh` or `bash` — see
-[Shell setup](#shell-setup). Fish has no wrapper yet; `wtm init fish`
-exits with a pointer to `wtm completions fish`.
+Print the shell integration snippet for `zsh` or `bash` (and, on Windows,
+`powershell`) — see [Shell setup](#shell-setup). Fish has no wrapper yet;
+`wtm init fish` exits with a pointer to `wtm completions fish`.
 
 ### `wtm completions <shell>`
 
-Print a shell completion script for `zsh`, `bash`, or `fish`.
+Print a shell completion script for `zsh`, `bash`, or `fish` (and, on
+Windows, `powershell`).
 
 ### `wtm config path` / `wtm config init`
 
