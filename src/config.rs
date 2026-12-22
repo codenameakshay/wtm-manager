@@ -576,8 +576,9 @@ protected_branches = ["main", "master", "develop"]
         assert_eq!(cfg.path_template, "../x/{branch}");
 
         let error = load_with_repo_files(root, Some("not toml [[["), None).unwrap_err();
+        let named = root.join(REPO_CONFIG_FILENAME);
         assert!(
-            error.to_string().contains("/srv/app/.worktree.toml"),
+            error.to_string().contains(&named.display().to_string()),
             "{error}"
         );
     }

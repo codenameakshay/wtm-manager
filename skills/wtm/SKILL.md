@@ -14,7 +14,9 @@ app — neither of which an agent should ever launch (see the warning in
 ## 1. Install
 
 First check `git` is available (`git --version`); if not, tell the user to
-install Git before continuing — wtm requires it.
+install Git before continuing — wtm requires it. On Windows that means Git
+for Windows, which also provides the `sh` that wtm runs editor and setup
+commands through.
 
 Then check whether `wtm` is already installed: `wtm --version`. If present,
 skip to shell integration below.
@@ -29,6 +31,10 @@ Otherwise pick the best available method, in order:
    ```sh
    curl --proto '=https' --tlsv1.2 -LsSf https://github.com/codenameakshay/wtm-manager/releases/latest/download/wtm-installer.sh | sh
    ```
+   On Windows, use PowerShell instead:
+   ```powershell
+   powershell -ExecutionPolicy Bypass -c "irm https://github.com/codenameakshay/wtm-manager/releases/latest/download/wtm-installer.ps1 | iex"
+   ```
 
 Homebrew formula name will be `wtm-manager` (the crates.io name `wtm` is a
 different project). Until a tap is published, install from git or the
@@ -36,7 +42,9 @@ shell installer as above.
 
 `skills/wtm/scripts/install.sh` automates the available installation paths
 (detection, install, and shell integration) — prefer running it over doing
-these steps by hand. After installing, verify with `wtm --version`.
+these steps by hand. On Windows, run `skills/wtm/scripts/install.ps1` with the
+PowerShell you use (`pwsh` or `powershell`) and `-ExecutionPolicy Bypass -File`
+instead. After installing, verify with `wtm --version`.
 
 ### Shell integration
 
@@ -47,7 +55,8 @@ detect the user's shell (`$SHELL`), then idempotently append to the
 matching rc file (grep first — never duplicate):
 
 - zsh (`~/.zshrc`): `eval "$(command wtm init zsh)"`
-- bash (`~/.bashrc`): `eval "$(command wtm init bash)"`
+- bash (`~/.bashrc`): `eval "$(command wtm init bash)"`, including Git Bash on Windows
+- PowerShell on Windows (`$PROFILE`, the CurrentUserCurrentHost profile): `wtm init powershell | Out-String | Invoke-Expression`
 
 Tell the user exactly what line was added to which file, and that they need
 to open a new shell (or `source` the rc file) for it to take effect.
@@ -92,7 +101,9 @@ to open a new shell (or `source` the rc file) for it to take effect.
   user's shell wrapper (see above) is installed and active — which is never
   the case inside an agent's own subprocess. From an agent, resolve the
   path with `wtm path <name>` and `cd` yourself instead of running
-  `wtm switch`.
+  `wtm switch`. In PowerShell: `Set-Location (wtm path <name>)`.
+- On Windows, paths in JSON are native (`C:\...`). Pass them as given;
+  don't convert the separators.
 
 ## 3. Full reference
 

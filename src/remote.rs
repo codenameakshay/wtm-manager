@@ -19,7 +19,9 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+#[cfg(unix)]
+use std::process::Command;
+use std::process::Stdio;
 
 use serde::{Deserialize, Serialize};
 
@@ -623,10 +625,14 @@ const SSH_OPTIONS: &[&str] = &[
 /// owned by the current effective UID and not a symlink.
 /// ssh first binds `<ControlPath>.<16 random chars>`: `%C` is 40 hex chars
 /// plus 17 bytes for the `.` and 16 random chars.
+#[cfg(unix)]
 const MUX_PATH_OVERHEAD: usize = "/.ssh/wtm-".len() + 40 + 17;
+#[cfg(unix)]
 const MUX_FALLBACK_SUFFIX_OVERHEAD: usize = "/".len() + 40 + 17;
+#[cfg(unix)]
 const SOCKET_PATH_MAX: usize = 104;
 
+#[cfg(unix)]
 fn ensure_private_mux_dir(dir: &Path, euid: u32) -> bool {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
@@ -663,6 +669,7 @@ fn ensure_private_mux_dir(dir: &Path, euid: u32) -> bool {
     true
 }
 
+#[cfg(unix)]
 fn resolve_mux_control_path(
     home_dir: Option<&Path>,
     fallback_base: &Path,
@@ -687,16 +694,19 @@ fn resolve_mux_control_path(
     }
 }
 
-fn ssh_program() -> OsString {
-    std::env::var_os("WTM_SSH")
-        .filter(|p| !p.is_empty())
-        .unwrap_or_else(|| OsString::from("ssh"))
+/// The ssh program to run: `$WTM_SSH`, else `ssh`.
+pub fn ssh_program() -> OsString {
+    let program = std::env::var_os("WTM_SSH").filter(|p| !p.is_empty());
+    // Lets `WTM_SSH=C:\tools\my-ssh` find `my-ssh.cmd`, as a shell would.
+    #[cfg(windows)]
+    let program = program.map(|p| {
+        crate::platform::with_executable_extension(Path::new(&p)).map_or(p, PathBuf::into_os_string)
+    });
+    program.unwrap_or_else(|| OsString::from("ssh"))
 }
 
-fn run_script(host: &Host, script: &str) -> Result<String> {
-    let program = ssh_program();
-    let mut cmd = Command::new(&program);
-    cmd.args(SSH_OPTIONS);
+#[cfg(unix)]
+fn share_connection(cmd: &mut Command) {
     let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());
     // SAFETY: `geteuid()` is always safe to call and has no preconditions.
     let euid = unsafe { libc::geteuid() };
@@ -710,6 +720,16 @@ fn run_script(host: &Host, script: &str) -> Result<String> {
             "ControlPersist=60",
         ]);
     }
+}
+
+fn run_script(host: &Host, script: &str) -> Result<String> {
+    let program = ssh_program();
+    let mut cmd = crate::platform::command(&program);
+    cmd.args(SSH_OPTIONS);
+    // Connection sharing needs Unix sockets, which Windows OpenSSH lacks; each
+    // script opens its own connection there.
+    #[cfg(unix)]
+    share_connection(&mut cmd);
     cmd.arg("--")
         .arg(&host.destination)
         .arg("sh -s")
@@ -718,7 +738,14 @@ fn run_script(host: &Host, script: &str) -> Result<String> {
         .stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| Error::Remote {
         host: host.name.clone(),
-        message: format!("could not run {}: {e}", program.to_string_lossy()),
+        message: if cfg!(windows) && e.kind() == std::io::ErrorKind::NotFound {
+            format!(
+                "could not run {}: {e} (install the OpenSSH client, or set WTM_SSH to its ssh.exe)",
+                program.to_string_lossy()
+            )
+        } else {
+            format!("could not run {}: {e}", program.to_string_lossy())
+        },
     })?;
 
     let mut stdin = child.stdin.take().expect("stdin is piped");
@@ -1671,25 +1698,55 @@ mod tests {
     use crate::testgit::{commit_file, git, init_repo};
     use std::fs;
 
+    /// `path` in the form the POSIX shell on this machine uses (`/c/…` on
+    /// Windows). The scripts take remote paths in that form, as a POSIX host
+    /// would.
+    fn posix(path: &Path) -> PathBuf {
+        #[cfg(windows)]
+        {
+            let text = path.to_string_lossy().replace('\\', "/");
+            let mut chars = text.chars();
+            match (chars.next(), chars.next()) {
+                (Some(drive), Some(':')) if drive.is_ascii_alphabetic() => {
+                    PathBuf::from(format!("/{}{}", drive.to_ascii_lowercase(), &text[2..]))
+                }
+                _ => PathBuf::from(text),
+            }
+        }
+        #[cfg(not(windows))]
+        path.to_path_buf()
+    }
+
+    /// The environment that gives the local `sh` a POSIX-style `git`, or
+    /// nothing on Unix. On Windows git prints drive paths as `C:/…`, where a
+    /// POSIX host prints `/…`, and the scripts compare the two (`pwd -P` gives
+    /// `/c/…`). An exported `git` function reaches every `sh` the scripts
+    /// start, including one run through the fake-ssh launcher. A `PATH` entry
+    /// loses to MSYS's own `bin` directories, and `BASH_ENV` is ignored by
+    /// `sh`.
+    fn posix_git_env() -> Option<(String, String)> {
+        #[cfg(windows)]
+        {
+            static FUNCTION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            let function = FUNCTION.get_or_init(|| {
+                let real = crate::platform::shell()
+                    .args(["-c", "command -v git"])
+                    .output()
+                    .unwrap();
+                let real = String::from_utf8(real.stdout).unwrap();
+                r#"() { _wtm_out=$("REAL" "$@"); _wtm_rc=$?; if [ -n "$_wtm_out" ]; then printf '%s\n' "$_wtm_out" | sed 's#\(^\|[[:space:]]\)\([A-Za-z]\):/#\1/\L\2/#g'; fi; return $_wtm_rc; }"#
+                    .replace("REAL", real.trim())
+            });
+            Some(("BASH_FUNC_git%%".to_string(), function.clone()))
+        }
+        #[cfg(not(windows))]
+        None
+    }
+
     /// Run a generated script with the local `sh`, as `ssh host sh -s` would
     /// on the host.
     fn run_local(script: &str) -> String {
-        let mut child = Command::new("sh")
-            .arg("-s")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(script.as_bytes())
-            .unwrap();
-        let out = child.wait_with_output().unwrap();
+        let out = run_local_with_env(script, None, &[]);
         assert!(
             out.status.success(),
             "script failed: {}",
@@ -1700,7 +1757,7 @@ mod tests {
 
     fn scan_local(root: &Path) -> Vec<RemoteRepo> {
         parse_scan(&run_local(&scan_script(
-            &[root.to_string_lossy().into_owned()],
+            &[posix(root).to_string_lossy().into_owned()],
             true,
         )))
         .into_iter()
@@ -1729,7 +1786,7 @@ mod tests {
     #[test]
     fn scan_reports_repos_worktrees_status_and_sizes() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let base = tmp.path().canonicalize().unwrap();
+        let base = crate::platform::canonicalize(tmp.path()).unwrap();
         let main = base.join("code").join("app");
         init_repo(&main);
         git(&main, &["worktree", "add", "-b", "done", "../app-done"]);
@@ -1759,7 +1816,7 @@ mod tests {
         assert_eq!(repos.len(), 1, "node_modules is skipped: {repos:#?}");
         let repo = &repos[0];
         assert_eq!(repo.name, "app");
-        assert_eq!(repo.path, main);
+        assert_eq!(repo.path, posix(&main));
         assert_eq!(repo.path, repo.worktrees[0].info.path);
         assert_eq!(repo.worktrees.len(), 5);
 
@@ -1806,7 +1863,7 @@ mod tests {
     #[test]
     fn scan_reports_upstream_ahead_behind_and_gone() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let base = tmp.path().canonicalize().unwrap();
+        let base = crate::platform::canonicalize(tmp.path()).unwrap();
         let upstream = base.join("upstream");
         init_repo(&upstream);
         git(&upstream, &["branch", "tracked"]);
@@ -1840,7 +1897,7 @@ mod tests {
     #[test]
     fn remove_script_removes_refuses_dirty_and_clears_missing() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let base = tmp.path().canonicalize().unwrap();
+        let base = crate::platform::canonicalize(tmp.path()).unwrap();
         let main = base.join("repo");
         init_repo(&main);
         git(&main, &["worktree", "add", "-b", "clean", "../clean"]);
@@ -1857,14 +1914,14 @@ mod tests {
             candidate(&repo.worktrees[0], false),
         ];
         let refs: Vec<&PruneCandidate> = targets.iter().filter(|t| !t.info.is_main).collect();
-        let outcomes = parse_remove(&run_local(&remove_script(&main, &refs, false)));
+        let outcomes = parse_remove(&run_local(&remove_script(&posix(&main), &refs, false)));
 
         assert_eq!(outcomes.len(), 3);
         assert!(outcomes[0].removed && outcomes[0].message.is_none());
         assert!(!base.join("clean").exists());
         assert!(git(&main, &["branch", "--list", "clean"]).is_empty());
         assert!(!outcomes[1].removed);
-        assert_eq!(outcomes[1].path, base.join("dir ty"));
+        assert_eq!(outcomes[1].path, posix(&base.join("dir ty")));
         assert!(
             outcomes[1].message.as_deref().unwrap().contains("--force"),
             "{:?}",
@@ -1882,7 +1939,11 @@ mod tests {
         assert_eq!(names, ["main", "dirty"]);
 
         let forced = [candidate(worktree(repo, "dirty"), true)];
-        let outcomes = parse_remove(&run_local(&remove_script(&main, &[&forced[0]], true)));
+        let outcomes = parse_remove(&run_local(&remove_script(
+            &posix(&main),
+            &[&forced[0]],
+            true,
+        )));
         assert!(outcomes[0].removed);
         assert!(!base.join("dir ty").exists());
     }
@@ -1890,7 +1951,7 @@ mod tests {
     #[test]
     fn remove_script_rechecks_missing_and_keeps_a_moved_branch() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let base = tmp.path().canonicalize().unwrap();
+        let base = crate::platform::canonicalize(tmp.path()).unwrap();
         let main = base.join("repo");
         init_repo(&main);
         git(&main, &["worktree", "add", "-b", "back", "../back"]);
@@ -1907,7 +1968,7 @@ mod tests {
         commit_file(&base.join("moved"), "later.txt");
 
         let outcomes = parse_remove(&run_local(&remove_script(
-            &main,
+            &posix(&main),
             &[&stale_missing, &stale_tip],
             false,
         )));
@@ -1929,22 +1990,26 @@ mod tests {
     #[test]
     fn scan_follows_a_symlinked_root_and_skips_broken_nested_git_dirs() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let base = tmp.path().canonicalize().unwrap();
+        let base = crate::platform::canonicalize(tmp.path()).unwrap();
         let main = base.join("real").join("app");
         init_repo(&main);
         fs::create_dir_all(main.join("vendor/broken/.git")).unwrap();
+        // Windows needs Developer Mode or an elevated shell to make symlinks.
+        #[cfg(unix)]
         std::os::unix::fs::symlink(base.join("real"), base.join("link")).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(base.join("real"), base.join("link")).unwrap();
 
         let repos = scan_local(&base.join("link"));
 
         let paths: Vec<&Path> = repos.iter().map(|r| r.path.as_path()).collect();
-        assert_eq!(paths, [main.as_path()]);
+        assert_eq!(paths, [posix(&main).as_path()]);
     }
 
     #[test]
     fn scan_captures_repo_config_files() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let base = tmp.path().canonicalize().unwrap();
+        let base = crate::platform::canonicalize(tmp.path()).unwrap();
         let main = base.join("app");
         init_repo(&main);
         fs::write(
@@ -1953,7 +2018,10 @@ mod tests {
         )
         .unwrap();
 
-        let output = run_local(&scan_script(&[base.to_string_lossy().into_owned()], false));
+        let output = run_local(&scan_script(
+            &[posix(&base).to_string_lossy().into_owned()],
+            false,
+        ));
         let parsed = parse_scan(&format!("banner without newline{output}"));
 
         assert_eq!(parsed.len(), 1);
@@ -2074,7 +2142,7 @@ mod tests {
     #[test]
     fn scan_reports_diverged_behind_detached_unmerged_and_preserves_order_in_parallel() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let base = tmp.path().canonicalize().unwrap();
+        let base = crate::platform::canonicalize(tmp.path()).unwrap();
         let upstream = base.join("upstream");
         init_repo(&upstream);
         git(&upstream, &["branch", "behind-br"]);
@@ -2154,29 +2222,32 @@ mod tests {
     #[test]
     fn scan_repo_targets_single_repo_and_skips_linked_worktrees() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let base = tmp.path().canonicalize().unwrap();
+        let base = crate::platform::canonicalize(tmp.path()).unwrap();
         let app = base.join("app");
         let linked = base.join("app-feat");
         init_repo(&app);
         git(&app, &["worktree", "add", "-b", "feat", "../app-feat"]);
 
-        let parsed = parse_scan(&run_local(&scan_repo_script(&app, false)));
+        let parsed = parse_scan(&run_local(&scan_repo_script(&posix(&app), false)));
         assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].0.path, app);
+        assert_eq!(parsed[0].0.path, posix(&app));
         assert_eq!(parsed[0].0.worktrees.len(), 2);
 
         // Linked worktree has a `.git` file, not a main repo `.git` dir.
-        let linked_parsed = parse_scan(&run_local(&scan_repo_script(&linked, false)));
+        let linked_parsed = parse_scan(&run_local(&scan_repo_script(&posix(&linked), false)));
         assert!(linked_parsed.is_empty());
 
-        let non_repo = parse_scan(&run_local(&scan_repo_script(&base.join("missing"), false)));
+        let non_repo = parse_scan(&run_local(&scan_repo_script(
+            &posix(&base.join("missing")),
+            false,
+        )));
         assert!(non_repo.is_empty());
     }
 
     #[test]
     fn scan_sizes_only_returns_sizes_in_order_and_skips_missing() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let base = tmp.path().canonicalize().unwrap();
+        let base = crate::platform::canonicalize(tmp.path()).unwrap();
         let mut paths = Vec::new();
         for i in 0..10 {
             let d = base.join(format!("dir-{i:02}"));
@@ -2187,19 +2258,20 @@ mod tests {
         let missing = base.join("does-not-exist");
         paths.push(missing.clone());
 
-        let sizes = parse_sizes_only(&run_local(&sizes_only_script(&paths)));
+        let remote: Vec<PathBuf> = paths.iter().map(|p| posix(p)).collect();
+        let sizes = parse_sizes_only(&run_local(&sizes_only_script(&remote)));
         assert_eq!(sizes.len(), 10);
         for (i, (p, bytes)) in sizes.iter().enumerate() {
-            assert_eq!(*p, base.join(format!("dir-{i:02}")));
+            assert_eq!(*p, posix(&base.join(format!("dir-{i:02}"))));
             assert!(*bytes > 0);
         }
-        assert!(!sizes.iter().any(|(p, _)| *p == missing));
+        assert!(!sizes.iter().any(|(p, _)| *p == posix(&missing)));
     }
 
     #[test]
     fn remove_batch_script_removes_across_multiple_repos_and_batches_branches() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let base = tmp.path().canonicalize().unwrap();
+        let base = crate::platform::canonicalize(tmp.path()).unwrap();
         let repo_a = base.join("repo-a");
         let repo_b = base.join("repo-b");
         init_repo(&repo_a);
@@ -2212,8 +2284,8 @@ mod tests {
         git(&repo_b, &["worktree", "add", "-b", "b2", "../b2"]);
 
         let scanned = scan_local(&base);
-        let sa = scanned.iter().find(|r| r.path == repo_a).unwrap();
-        let sb = scanned.iter().find(|r| r.path == repo_b).unwrap();
+        let sa = scanned.iter().find(|r| r.path == posix(&repo_a)).unwrap();
+        let sb = scanned.iter().find(|r| r.path == posix(&repo_b)).unwrap();
 
         let ta = [
             candidate(worktree(sa, "a1"), true),
@@ -2227,15 +2299,18 @@ mod tests {
         let ta_refs: Vec<&PruneCandidate> = ta.iter().collect();
         let tb_refs: Vec<&PruneCandidate> = tb.iter().collect();
 
-        let script = remove_batch_script(&[(&repo_a, &ta_refs), (&repo_b, &tb_refs)], false);
+        let script = remove_batch_script(
+            &[(&posix(&repo_a), &ta_refs), (&posix(&repo_b), &tb_refs)],
+            false,
+        );
         let outcomes = parse_remove(&run_local(&script));
 
         assert_eq!(outcomes.len(), 5);
-        assert!(outcomes[0].removed && outcomes[0].path == base.join("a1"));
-        assert!(!outcomes[1].removed && outcomes[1].path == base.join("a-dirty"));
-        assert!(outcomes[2].removed && outcomes[2].path == base.join("a2"));
-        assert!(outcomes[3].removed && outcomes[3].path == base.join("b1"));
-        assert!(outcomes[4].removed && outcomes[4].path == base.join("b2"));
+        assert!(outcomes[0].removed && outcomes[0].path == posix(&base.join("a1")));
+        assert!(!outcomes[1].removed && outcomes[1].path == posix(&base.join("a-dirty")));
+        assert!(outcomes[2].removed && outcomes[2].path == posix(&base.join("a2")));
+        assert!(outcomes[3].removed && outcomes[3].path == posix(&base.join("b1")));
+        assert!(outcomes[4].removed && outcomes[4].path == posix(&base.join("b2")));
 
         assert!(git(&repo_a, &["branch", "--list", "a1"]).is_empty());
         assert!(git(&repo_a, &["branch", "--list", "a2"]).is_empty());
@@ -2247,7 +2322,7 @@ mod tests {
     #[test]
     fn targeted_rm_script_handles_ok_main_notfound_missing_protected_and_config() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let base = tmp.path().canonicalize().unwrap();
+        let base = crate::platform::canonicalize(tmp.path()).unwrap();
         let main = base.join("repo");
         init_repo(&main);
         git(&main, &["worktree", "add", "-b", "feat", "../feat"]);
@@ -2258,7 +2333,7 @@ mod tests {
 
         // Missing directory -> MISSING
         let out = run_local(&targeted_rm_script(
-            &base.join("no-such-dir"),
+            &posix(&base.join("no-such-dir")),
             false,
             false,
             &[],
@@ -2266,16 +2341,16 @@ mod tests {
         assert!(matches!(parse_targeted_rm(&out), TargetedRmReply::Missing));
 
         // Subdirectory inside a worktree -> NOTFOUND
-        let out = run_local(&targeted_rm_script(&subdir, false, false, &[]));
+        let out = run_local(&targeted_rm_script(&posix(&subdir), false, false, &[]));
         assert!(matches!(parse_targeted_rm(&out), TargetedRmReply::NotFound));
 
         // Main worktree -> MAIN
-        let out = run_local(&targeted_rm_script(&main, false, false, &[]));
+        let out = run_local(&targeted_rm_script(&posix(&main), false, false, &[]));
         assert!(matches!(parse_targeted_rm(&out), TargetedRmReply::Main));
 
         // Globally protected branch without repo config -> PROTECTED
         let out = run_local(&targeted_rm_script(
-            &base.join("dev"),
+            &posix(&base.join("dev")),
             false,
             true,
             &["main".to_string(), "develop".to_string()],
@@ -2293,7 +2368,7 @@ mod tests {
         )
         .unwrap();
         let out = run_local(&targeted_rm_script(
-            &base.join("keep"),
+            &posix(&base.join("keep")),
             false,
             true,
             &["main".to_string()],
@@ -2309,7 +2384,12 @@ mod tests {
 
         // Without --with-branch, removes in 1 RTT even when .worktree.toml exists
         fs::remove_dir_all(&subdir).unwrap();
-        let out = run_local(&targeted_rm_script(&base.join("feat"), false, false, &[]));
+        let out = run_local(&targeted_rm_script(
+            &posix(&base.join("feat")),
+            false,
+            false,
+            &[],
+        ));
         assert!(matches!(
             parse_targeted_rm(&out),
             TargetedRmReply::Ok {
@@ -2321,12 +2401,14 @@ mod tests {
         assert!(!base.join("feat").exists());
     }
 
+    // Windows OpenSSH has no connection sharing, so there is no ControlPath.
     #[test]
+    #[cfg(unix)]
     fn mux_control_path_falls_back_to_private_dir_and_rejects_symlinks() {
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = tempfile::TempDir::new().unwrap();
-        let base = tmp.path().canonicalize().unwrap();
+        let base = crate::platform::canonicalize(tmp.path()).unwrap();
         // SAFETY: `geteuid()` is always safe to call.
         let euid = unsafe { libc::geteuid() };
 
@@ -2383,13 +2465,16 @@ mod tests {
         cwd: Option<&Path>,
         envs: &[(&str, &str)],
     ) -> std::process::Output {
-        let mut cmd = Command::new("sh");
+        let mut cmd = crate::platform::shell();
         cmd.arg("-s")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some((name, value)) = posix_git_env() {
+            cmd.env(name, value);
+        }
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
@@ -2407,9 +2492,24 @@ mod tests {
     }
 
     #[test]
+    fn scripts_are_sent_with_lf_line_endings_only() {
+        let scripts = [
+            scan_script(&["/srv".to_string()], true),
+            scan_repo_script(Path::new("/srv/app"), false),
+            scan_light_script(&["/srv".to_string()]),
+            sizes_only_script(&[PathBuf::from("/srv/a")]),
+            remove_batch_script(&[], false),
+            targeted_rm_script(Path::new("/srv/a"), false, true, &["main".to_string()]),
+        ];
+        for script in scripts {
+            assert!(!script.contains('\r'), "{script}");
+        }
+    }
+
+    #[test]
     fn mktemp_failure_aborts_scripts_without_deleting_worktrees() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let base = tmp.path().canonicalize().unwrap();
+        let base = crate::platform::canonicalize(tmp.path()).unwrap();
         let main = base.join("repo");
         init_repo(&main);
         git(&main, &["worktree", "add", "-b", "keepme", "../keepme"]);
@@ -2421,24 +2521,21 @@ mod tests {
         let scripts = [
             (
                 "scan",
-                scan_script(&[base.to_string_lossy().into_owned()], false),
+                scan_script(&[posix(&base).to_string_lossy().into_owned()], false),
             ),
-            ("scan_repo", scan_repo_script(&main, false)),
+            ("scan_repo", scan_repo_script(&posix(&main), false)),
             (
                 "scan_light",
-                scan_light_script(&[base.to_string_lossy().into_owned()]),
+                scan_light_script(&[posix(&base).to_string_lossy().into_owned()]),
             ),
-            (
-                "sizes_only",
-                sizes_only_script(std::slice::from_ref(&wt_path)),
-            ),
+            ("sizes_only", sizes_only_script(&[posix(&wt_path)])),
             (
                 "remove_batch",
-                remove_batch_script(&[(&main, &[&cand])], false),
+                remove_batch_script(&[(&posix(&main), &[&cand])], false),
             ),
             (
                 "targeted_rm",
-                targeted_rm_script(&wt_path, false, true, &[]),
+                targeted_rm_script(&posix(&wt_path), false, true, &[]),
             ),
         ];
 
@@ -2463,7 +2560,7 @@ mod tests {
     #[test]
     fn targeted_rm_rejects_relative_paths() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let base = tmp.path().canonicalize().unwrap();
+        let base = crate::platform::canonicalize(tmp.path()).unwrap();
         let main = base.join("repo");
         init_repo(&main);
         git(&main, &["worktree", "add", "-b", "wt", "../wt"]);

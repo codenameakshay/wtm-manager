@@ -103,3 +103,25 @@ container (`dpkg -i`, `dpkg -c`, `desktop-file-validate`, extracting the
 tarball and running `install.sh`). Treat both as unverified beyond "the
 files land in the right place" until someone runs the actual app on a
 Linux desktop.
+
+## `package-windows.ps1`
+
+The Windows counterpart. It runs `cargo build --release -p wtm-gui --locked`
+(unless `-SkipBuild`), checks that the exe is an x86_64 PE file, and writes
+`wtm-gui-<version>-x86_64-windows.zip` plus a `.sha256` file to `-Output`
+(default `target/package-windows`). The zip holds one folder with
+`wtm-gui.exe`, `LICENSE-APACHE`, `LICENSE-MIT` and `install.ps1`.
+
+```powershell
+scripts\package-windows.ps1                 # release build -> target\package-windows\
+scripts\package-windows.ps1 -Configuration debug -SkipBuild
+```
+
+Run it on Windows; it does not cross-compile. `install.ps1` comes from
+`scripts/windows/install.ps1`. It copies `wtm-gui.exe` to
+`%LOCALAPPDATA%\Programs\wtm`, where `wtm app` looks, and adds a Start menu
+shortcut. Run it with `-Uninstall` to remove both. It needs no administrator
+rights, and it works in Windows PowerShell 5.1 and PowerShell 7.
+
+The release workflow runs this script on `windows-latest` and attaches the
+zip and checksum to the GitHub Release. The build is not code-signed.

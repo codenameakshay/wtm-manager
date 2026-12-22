@@ -1,0 +1,2 @@
+// Resource id 1 is the window icon gpui loads when it registers its window class.
+1 ICON "resources/windows/wtm.ico"

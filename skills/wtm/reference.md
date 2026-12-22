@@ -21,6 +21,9 @@ installed — and in a non-TTY context (agent shells, pipes, CI) prints help
 and exits `0` instead. Agents should never invoke bare `wtm`; always use an
 explicit subcommand.
 
+Paths in JSON output are absolute and in the platform's native form: `/...`
+on macOS and Linux, `C:\...` on Windows. See [Windows](#windows).
+
 ## Commands
 
 ### `wtm add [branch]` (aliases: `new`, `create`)
@@ -193,15 +196,18 @@ invoke `wtm tui`, `wtm ui`, `wtm app`, `wtm gui`, or bare `wtm` in a
 non-TTY context (agents, pipes, CI) — or from an agent at all — expecting
 a UI.
 
-### `wtm init <zsh|bash>`
+### `wtm init <zsh|bash|powershell>`
 
 Print the shell integration snippet: the `wtm` wrapper function plus
 completion loading. See [Shell wrapper](#shell-wrapper). `wtm init fish`
-exits: there is no Fish cd wrapper yet.
+exits: there is no Fish cd wrapper yet. `powershell` (alias `pwsh`) is
+available on Windows only; add `wtm init powershell | Out-String | Invoke-Expression`
+to `$PROFILE`.
 
 ### `wtm completions <zsh|bash|fish>`
 
-Print a shell completion script for the given shell. For Fish:
+Print a shell completion script for the given shell (`powershell` too, on
+Windows only). For Fish:
 
 ```sh
 mkdir -p ~/.config/fish/completions
@@ -339,7 +345,8 @@ yourself first so the host key is in `known_hosts`) and
 (plus `-a -x`), so forwards and remote commands in your ssh config do not
 apply to these calls. It reuses one connection
 for 60 seconds via `ControlPath=~/.ssh/wtm-%C` when `~/.ssh` exists and
-the socket path fits. Set `$WTM_SSH` to use a different ssh program. `scan` searches each root (default: the remote
+the socket path fits. On Windows no connection is shared (OpenSSH there has
+no Unix sockets), so each operation opens its own connection. Set `$WTM_SSH` to use a different ssh program. `scan` searches each root (default: the remote
 home) up to 4 directory levels deep for `.git` directories, skipping
 `node_modules`, `.cache`, `.npm`, `.cargo`, `.rustup`, `.local`, `.venv`,
 and `.pub-cache`. A root given as a symlink is followed. Status follows the
@@ -367,7 +374,7 @@ replaced wholesale by whichever layer last sets them, not merged):
 
 1. Built-in defaults
 2. `~/.config/wtm/config.toml` (global; honors `$WTM_CONFIG_DIR` and
-   `$XDG_CONFIG_HOME/wtm`)
+   `$XDG_CONFIG_HOME/wtm`; on Windows `%USERPROFILE%\.config\wtm\config.toml`)
 3. `<repo>/.worktree.toml` (checked in, shared with the team)
 4. `<repo>/.worktree.local.toml` (git-ignored, machine-local)
 5. Command-line flags
@@ -462,6 +469,11 @@ the terminal and can't have its stdout captured that way.
 The function also wires up completions (loaded via `$fpath` for zsh,
 `eval`'d directly for bash).
 
+On Windows, `wtm init powershell` defines the same kind of `wtm` function for
+PowerShell 5.1 and 7. It sets `$env:WTM_CD_FILE`, runs the binary, and calls
+`Set-Location` on the path it wrote. It uses the same subcommand list, so
+`wtm list` and the other non-cd commands pass straight through.
+
 ## Common workflows
 
 **Spin up a throwaway worktree (agents):**
@@ -486,6 +498,11 @@ wtm switch feature/login   # or: wtm cd feature/login / wtm sw feature/login
 cd "$(wtm path feature/login)"
 ```
 
+In PowerShell (Windows), the same thing is:
+```powershell
+Set-Location (wtm path feature/login)
+```
+
 **Clean up merged/gone/detached worktrees:**
 ```sh
 wtm prune --merged --gone --detached --json --dry-run
@@ -500,3 +517,25 @@ path = ".env"
 mode = "copy"
 ```
 Then `wtm add <branch>` copies it in after creation (skip with `--no-setup`).
+
+## Windows
+
+- **Git for Windows is required.** wtm runs `editor`, `setup.commands` and
+  `wtm open --with` through its `sh.exe`. It looks in the Git for Windows
+  folder first, then `sh` on `PATH`.
+- **Paths** in JSON and text output are native (`C:\...`). Quote them in
+  PowerShell, or pass them with `-LiteralPath`.
+- **Config and state** live in `%USERPROFILE%\.config\wtm` (the same
+  `$WTM_CONFIG_DIR` and `$XDG_CONFIG_HOME` overrides apply).
+- **Worktrees created on Linux or WSL** (paths like `/home/me/wt`) show as
+  locked. Windows can't see whether they still exist, so `prune` keeps them
+  and `remove` refuses. Clean them up from the system that made them.
+- **`setup.copy` with `mode = "symlink"`** needs Developer Mode, or an
+  elevated shell. `mode = "copy"` works without either.
+- **A worktree that another program has open** is refused by `wtm remove`
+  and `wtm prune` (no `--force`), and nothing is deleted. With `--force`,
+  wtm deletes in place, and a locked file can stop it partway through.
+- **`wtm host`** uses the Windows OpenSSH client (`ssh`, or `$WTM_SSH`).
+  Each operation opens its own connection.
+- **Status and creation** use libgit2 and `git`, not the native fast path,
+  so expect them to be slower than on macOS and Linux.

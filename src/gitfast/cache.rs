@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -32,6 +33,46 @@ pub(crate) struct FileStamp {
     pub(crate) ctime_nsec: i64,
 }
 
+#[cfg(windows)]
+impl FileStamp {
+    /// Weaker than [`Self::of_path`]: plain metadata carries no file index.
+    pub(crate) fn from_metadata(meta: &fs::Metadata) -> Self {
+        use std::os::windows::fs::MetadataExt;
+        Self::from_ticks(
+            0,
+            0,
+            meta.file_size(),
+            meta.last_write_time() as i64,
+            meta.creation_time() as i64,
+        )
+    }
+
+    pub(crate) fn of_path(path: &Path) -> Option<Self> {
+        let id = crate::platform::file_identity(path).ok()?;
+        Some(Self::from_ticks(
+            id.volume,
+            id.index,
+            id.size,
+            id.modified,
+            id.changed,
+        ))
+    }
+
+    fn from_ticks(dev: u64, ino: u64, size: u64, modified: i64, changed: i64) -> Self {
+        const TICKS_PER_SEC: i64 = 10_000_000;
+        Self {
+            dev,
+            ino,
+            size,
+            mtime_sec: modified / TICKS_PER_SEC,
+            mtime_nsec: modified % TICKS_PER_SEC * 100,
+            ctime_sec: changed / TICKS_PER_SEC,
+            ctime_nsec: changed % TICKS_PER_SEC * 100,
+        }
+    }
+}
+
+#[cfg(unix)]
 impl FileStamp {
     pub(crate) fn from_metadata(meta: &fs::Metadata) -> Self {
         Self {

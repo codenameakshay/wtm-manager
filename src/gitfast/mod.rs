@@ -7,15 +7,27 @@
 //! includes), hooks, attribute filters, submodules, custom prune expiry, or
 //! commits absent from the commit-graph.
 
+// Windows reads status and creates worktrees through libgit2 and `git`, so
+// parts of the shared parsers have no caller there.
+#![cfg_attr(windows, allow(dead_code))]
+
 pub(crate) mod cache;
 pub(crate) mod commit_graph;
 pub(crate) mod config;
+#[cfg(unix)]
+pub(crate) mod create;
+#[cfg(windows)]
+#[path = "create_windows.rs"]
 pub(crate) mod create;
 pub(crate) mod gitignore;
 pub(crate) mod index;
 pub(crate) mod refs;
 pub(crate) mod registry;
 pub(crate) mod remove;
+#[cfg(unix)]
+pub(crate) mod status;
+#[cfg(windows)]
+#[path = "status_windows.rs"]
 pub(crate) mod status;
 
 // Shared macOS `getattrlistbulk(2)` FFI declaration so all `gitfast` callers

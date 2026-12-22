@@ -8,12 +8,17 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Component, Path};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc;
 use std::thread;
 
 use crate::config::{Config, CopyMode};
 use crate::error::{Error, Result};
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::materialize_at;
 
 /// Run post-create automation in this order:
 /// 1. For each setup.copy entry, validate that the relative source remains
@@ -33,7 +38,7 @@ pub fn run(config: &Config, main_root: &Path, worktree: &Path, quiet: bool) -> R
         if !quiet {
             eprintln!("wtm: running setup command: {command}");
         }
-        let status = Command::new("sh")
+        let status = crate::platform::shell()
             .arg("-c")
             .arg(command)
             .current_dir(worktree)
@@ -119,7 +124,7 @@ fn run_command_streaming(
     worktree: &Path,
     sink: &mut dyn FnMut(SetupEvent),
 ) -> Result<()> {
-    let mut child = Command::new("sh")
+    let mut child = crate::platform::shell()
         .arg("-c")
         .arg(command)
         .current_dir(worktree)
@@ -194,8 +199,8 @@ fn copy_entry(
     quiet: bool,
 ) -> Result<()> {
     let rel_path = validate_relative_path(rel)?;
-    let main_root = fs::canonicalize(main_root)?;
-    let worktree = fs::canonicalize(worktree)?;
+    let main_root = crate::platform::canonicalize(main_root)?;
+    let worktree = crate::platform::canonicalize(worktree)?;
     let source = main_root.join(rel_path);
 
     match fs::symlink_metadata(&source) {
@@ -212,7 +217,7 @@ fn copy_entry(
         Err(e) => return Err(Error::Io(e)),
     }
 
-    let canonical_source = fs::canonicalize(&source).map_err(|e| {
+    let canonical_source = crate::platform::canonicalize(&source).map_err(|e| {
         Error::Setup(format!(
             "setup.copy path '{rel}' cannot be resolved safely: {e}"
         ))
@@ -253,6 +258,7 @@ fn validate_relative_path(path: &str) -> Result<&Path> {
     Ok(path)
 }
 
+#[cfg(unix)]
 fn materialize_at(
     main_root: &Path,
     worktree: &Path,
@@ -284,7 +290,7 @@ fn materialize_at(
         CopyMode::Copy => copy_recursive_at(&source, &parent, name)?,
         CopyMode::Symlink => {
             let meta = fs::symlink_metadata(&source)?;
-            let target = fs::canonicalize(&source)?;
+            let target = crate::platform::canonicalize(&source)?;
             if meta.file_type().is_symlink() || !meta.is_file() || !target.starts_with(main_root) {
                 return Err(Error::Setup(format!(
                     "setup.copy symlink source '{display}' must be a contained regular file"
@@ -296,6 +302,7 @@ fn materialize_at(
     Ok(true)
 }
 
+#[cfg(unix)]
 fn copy_recursive_at(
     source: &Path,
     dest_parent: &std::os::fd::OwnedFd,
@@ -338,6 +345,7 @@ fn copy_recursive_at(
     Ok(())
 }
 
+#[cfg(unix)]
 fn copy_file_at(
     source: &Path,
     dest_parent: &std::os::fd::OwnedFd,
@@ -461,6 +469,7 @@ fn try_linux_ficlone(src_fd: std::os::fd::RawFd, dst_fd: std::os::fd::RawFd) -> 
     unsafe { libc::ioctl(dst_fd, FICLONE, src_fd) == 0 }
 }
 
+#[cfg(unix)]
 fn open_dir_path(path: &Path) -> Result<std::os::fd::OwnedFd> {
     use std::os::fd::FromRawFd;
     use std::os::unix::ffi::OsStrExt;
@@ -479,6 +488,7 @@ fn open_dir_path(path: &Path) -> Result<std::os::fd::OwnedFd> {
     Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) })
 }
 
+#[cfg(unix)]
 fn open_or_create_dir_at(
     parent: &std::os::fd::OwnedFd,
     name: &std::ffi::OsStr,
@@ -496,6 +506,7 @@ fn open_or_create_dir_at(
     }
 }
 
+#[cfg(unix)]
 fn open_dir_at(
     parent: &std::os::fd::OwnedFd,
     name: &std::ffi::OsStr,
@@ -516,6 +527,7 @@ fn open_dir_at(
     Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) })
 }
 
+#[cfg(unix)]
 fn mkdir_at(
     parent: &std::os::fd::OwnedFd,
     name: &std::ffi::OsStr,
@@ -530,6 +542,7 @@ fn mkdir_at(
     Ok(())
 }
 
+#[cfg(unix)]
 fn entry_exists_at(parent: &std::os::fd::OwnedFd, name: &std::ffi::OsStr) -> Result<bool> {
     use std::os::fd::AsRawFd;
 
@@ -555,6 +568,7 @@ fn entry_exists_at(parent: &std::os::fd::OwnedFd, name: &std::ffi::OsStr) -> Res
     }
 }
 
+#[cfg(unix)]
 fn symlink_at(target: &Path, parent: &std::os::fd::OwnedFd, name: &std::ffi::OsStr) -> Result<()> {
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
@@ -568,10 +582,12 @@ fn symlink_at(target: &Path, parent: &std::os::fd::OwnedFd, name: &std::ffi::OsS
     Ok(())
 }
 
+#[cfg(unix)]
 fn path_c_string(name: &std::ffi::OsStr) -> Result<std::ffi::CString> {
     path_c_string_io(name).map_err(Error::Io)
 }
 
+#[cfg(unix)]
 fn path_c_string_io(name: &std::ffi::OsStr) -> std::io::Result<std::ffi::CString> {
     use std::os::unix::ffi::OsStrExt;
 
@@ -607,19 +623,31 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn set_mode(path: &Path, mode: u32) {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     }
 
+    #[cfg(unix)]
     fn symlink(path: &Path, target: &Path) {
         std::os::unix::fs::symlink(target, path).unwrap();
+    }
+
+    #[cfg(windows)]
+    fn symlink(path: &Path, target: &Path) {
+        if target.is_dir() {
+            std::os::windows::fs::symlink_dir(target, path).unwrap();
+        } else {
+            std::os::windows::fs::symlink_file(target, path).unwrap();
+        }
     }
 
     #[test]
     fn copies_file_with_contents_and_permissions() {
         let (_tmp, main, wt) = fixture();
         fs::write(main.join(".env"), "SECRET=1\n").unwrap();
+        #[cfg(unix)]
         set_mode(&main.join(".env"), 0o600);
 
         let config = make_config(
@@ -632,6 +660,7 @@ mod tests {
         run(&config, &main, &wt, true).unwrap();
 
         assert_eq!(fs::read_to_string(wt.join(".env")).unwrap(), "SECRET=1\n");
+        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(wt.join(".env")).unwrap().permissions().mode();
@@ -746,6 +775,54 @@ mod tests {
         assert_setup_error(err, "contains a symlink");
     }
 
+    /// A junction is what `mklink /J` makes; Rust reports it as a directory,
+    /// not as a symlink, so it needs its own check.
+    #[cfg(windows)]
+    fn junction(path: &Path, target: &Path) {
+        let made = crate::platform::command("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(path)
+            .arg(target)
+            .status()
+            .unwrap();
+        assert!(made.success(), "mklink /J failed");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_junctions_in_copy_sources_and_destination_parents() {
+        let (_tmp, main, wt) = fixture();
+        let outside = tempfile::tempdir().unwrap();
+        fs::create_dir(main.join("config")).unwrap();
+        fs::write(main.join("config").join("local.toml"), "a = 1\n").unwrap();
+        junction(&main.join("config").join("linked"), outside.path());
+        let config = make_config(
+            vec![CopyEntry {
+                path: "config".to_string(),
+                mode: CopyMode::Copy,
+            }],
+            vec![],
+        );
+        let err = run(&config, &main, &wt, true).unwrap_err();
+        assert_setup_error(err, "contains a symlink");
+
+        let (_tmp, main, wt) = fixture();
+        let outside = tempfile::tempdir().unwrap();
+        fs::create_dir(main.join("nested")).unwrap();
+        fs::write(main.join("nested").join("config.toml"), "key = 1\n").unwrap();
+        junction(&wt.join("nested"), outside.path());
+        let config = make_config(
+            vec![CopyEntry {
+                path: "nested/config.toml".to_string(),
+                mode: CopyMode::Copy,
+            }],
+            vec![],
+        );
+        let err = run(&config, &main, &wt, true).unwrap_err();
+        assert_setup_error(err, "escapes the new worktree");
+        assert!(!outside.path().join("config.toml").exists());
+    }
+
     #[test]
     fn rejects_symlink_cycles_during_recursive_copy() {
         let (_tmp, main, wt) = fixture();
@@ -785,7 +862,10 @@ mod tests {
             .is_symlink());
         let target = fs::read_link(&link).unwrap();
         assert!(target.is_absolute());
-        assert_eq!(target, fs::canonicalize(main.join(".env")).unwrap());
+        assert_eq!(
+            target,
+            crate::platform::canonicalize(&main.join(".env")).unwrap()
+        );
         assert_eq!(fs::read_to_string(&link).unwrap(), "SECRET=1\n");
     }
 
@@ -990,11 +1070,10 @@ mod tests {
 
     #[test]
     fn cow_copy_preserves_contents_permissions_and_isolation() {
-        use std::os::unix::fs::PermissionsExt;
-
         let (_tmp, main, wt) = fixture();
         let payload = vec![0xABu8; 128 * 1024];
         fs::write(main.join("blob.bin"), &payload).unwrap();
+        #[cfg(unix)]
         set_mode(&main.join("blob.bin"), 0o640);
 
         let config = make_config(
@@ -1007,14 +1086,18 @@ mod tests {
         run(&config, &main, &wt, true).unwrap();
 
         assert_eq!(fs::read(wt.join("blob.bin")).unwrap(), payload);
-        assert_eq!(
-            fs::metadata(wt.join("blob.bin"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o640
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(wt.join("blob.bin"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o640
+            );
+        }
 
         // Mutating the copied file must not mutate the source (true CoW isolation).
         fs::write(wt.join("blob.bin"), b"modified").unwrap();

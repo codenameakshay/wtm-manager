@@ -1,7 +1,7 @@
 # The wtm desktop app
 
 A deeper guide to the wtm desktop app (`crates/wtm-gui`; `WTM.app` on
-macOS), which now runs on both macOS and Linux — see
+macOS), which runs on macOS, Linux and Windows — see
 [Platform support](#platform-support) below for what differs between them.
 See the [README](../README.md#app) for the short version — installing it,
 the keyboard shortcut table, and where its state lives. This document covers
@@ -424,8 +424,11 @@ registry entry, the same guarantee as the sidebar's own row menu above.
   preference for it.
 - **Terminal app** — a text field stored in `gui.json`. Empty means
   `$WTM_TERMINAL`, then the platform default (`Terminal` on macOS; the
-  fallback list under [Platform support](#platform-support) on Linux).
-  On macOS type an app name (`iTerm`). On Linux type a binary on `PATH`.
+  fallback list under [Platform support](#platform-support) on Linux and
+  Windows).
+  On macOS type an app name (`iTerm`). On Linux and Windows type a binary on
+  `PATH` (on Windows, `wt`, `pwsh`, `wezterm`, `alacritty` and `git-bash` get
+  the right working-directory flag).
 - **Effective repository configuration** — a read-only view of `wtm`'s own
   layered TOML config as it applies to the open repository (path template,
   default base, editor, protected branches, setup commands/copy entries).
@@ -512,8 +515,8 @@ first launch.
 **Linux.** `wtm-gui` also builds and runs on Linux, against both X11 and
 Wayland sessions through GPUI's Linux backend, for `x86_64` and `aarch64`.
 The CI gate for `crates/wtm-gui` (`.github/workflows/ci.yml`'s `gui` job) is
-a matrix over `macos-latest` and `ubuntu-latest`, so every push and PR
-exercises both platforms equally, not just macOS.
+a matrix over `macos-latest`, `ubuntu-latest` and `windows-latest`, so every
+push and PR exercises all three platforms equally, not just macOS.
 
 **Installing it.** Two artifacts, both attached to GitHub Releases by
 `.github/workflows/release-app.yml`, built natively on `ubuntu-latest`
@@ -568,6 +571,30 @@ papered over:
   `xclip -selection clipboard`, or `xsel -ib` is installed, tried in that
   order.
 
+**Windows (`x86_64`).** The release zip `wtm-gui-<version>-x86_64-windows.zip`
+is built by `.github/workflows/release-app.yml` on `windows-latest`, by
+`scripts/package-windows.ps1`. It holds `wtm-gui.exe`, both licence files and
+`install.ps1`. `install.ps1` copies the exe to `%LOCALAPPDATA%\Programs\wtm`,
+where `wtm app` looks for it, and adds a "wtm" Start menu shortcut. It needs
+no administrator rights. The build is not code-signed, so SmartScreen may warn.
+
+Its desktop integrations use Windows mechanisms:
+
+- **Reveal in Explorer** runs `explorer.exe /select,"<path>"`, so the target
+  itself is selected.
+- **Open in Terminal** tries the Settings sheet's "Terminal app", then
+  `$WTM_TERMINAL`, then the first of `wt`, `pwsh`, `powershell` and `cmd` on
+  `PATH`. The console shells open in a new console window.
+- **Open a branch on its remote** opens the URL with the default browser
+  (`rundll32.exe url.dll,FileProtocolHandler <url>`).
+- **Copy Path** uses the Win32 clipboard, through the same `wtm::clipboard`
+  module the CLI uses.
+
+Git work runs through the same shared code as the CLI. Status and worktree
+creation use libgit2 and `git`, not the native fast path, so they are slower
+there (see [Windows](../README.md#windows) in the README). Remote hosts need
+the Windows OpenSSH client; each operation opens its own connection.
+
 **State** lives in exactly the same place as on macOS — see
 [Where its state lives](#where-its-state-lives) above — because the
 underlying config-directory resolution (`$WTM_CONFIG_DIR`, then
@@ -584,5 +611,8 @@ but nobody on the maintaining side has run the app on a real Linux desktop
 session yet. Treat it as unverified beyond "it builds, tests, and lints
 cleanly" until that changes.
 
-Windows is unsupported: GPUI has a Windows backend, but this app has never
-been built against it.
+**Windows, honesty check.** The `gui` job builds, lints and tests the app on
+`windows-latest`, and the release zip is built there. Nobody on the
+maintaining side has run the app on a Windows desktop yet, and the build is
+not code-signed. Treat it the same way as Linux: verified to build and test
+in CI, not yet exercised by hand.

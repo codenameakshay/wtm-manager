@@ -729,6 +729,7 @@ impl WtmApp {
         let Some(repo) = self.active.clone() else {
             return;
         };
+        self.pause_watch_for_removal();
         cx.spawn(async move |this, cx| {
             let remove_result = cx
                 .background_spawn({
@@ -773,6 +774,7 @@ impl WtmApp {
         branch_name: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.resume_watch_after_removal(cx);
         match remove_result {
             Ok(()) => {
                 self.dialog = None;
@@ -878,6 +880,7 @@ impl WtmApp {
         let Some(repo) = self.active.clone() else {
             return;
         };
+        self.pause_watch_for_removal();
         self.prune_in_flight = true;
         let (tx, rx) = mpsc::channel::<PruneMsg>();
         cx.background_spawn(async move {
@@ -922,6 +925,7 @@ impl WtmApp {
                         PruneTarget::Dialog => self.finish_prune_dialog(report, cx),
                         PruneTarget::BulkRemove => self.finish_bulk_remove(report, cx),
                     }
+                    self.resume_watch_after_removal(cx);
                 }
             }
         }
@@ -1151,7 +1155,7 @@ impl WtmApp {
         match event.keystroke.key.as_str() {
             "down" => self.palette_move_highlight(1, cx),
             "up" => self.palette_move_highlight(-1, cx),
-            "enter" if event.keystroke.modifiers.platform => {
+            "enter" if ui::primary_held(event.keystroke.modifiers) => {
                 self.palette_activate_highlighted(true, window, cx);
             }
             _ => {}

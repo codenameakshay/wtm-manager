@@ -14,16 +14,22 @@
 //!   extensions, or custom `gc.worktreePruneExpire`.
 
 use std::collections::HashSet;
-use std::ffi::{CStr, CString, OsStr};
+use std::ffi::OsStr;
+#[cfg(unix)]
+use std::ffi::{CStr, CString};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::JoinHandle;
 
+#[cfg(unix)]
 use rayon::prelude::*;
 
 use super::config::{ends_with_unescaped_backslash, parse_section_header, RepoConfig};
@@ -117,6 +123,15 @@ fn remove_worktree_core(
     parallel_subdirs: bool,
     cleanup_empty_worktrees_dir: bool,
 ) -> Result<Option<JoinHandle<()>>> {
+    if crate::platform::is_foreign_path(target.path) {
+        return Err(Error::Other(format!(
+            "cannot remove worktree '{}': it was {} ({}); remove it there",
+            target.display_name,
+            crate::platform::FOREIGN_LOCK_REASON,
+            target.path.display()
+        )));
+    }
+
     if paths_match_fast(target.path, &ctx.main_root) {
         return Err(Error::MainWorktree {
             action: "remove".to_string(),
@@ -217,6 +232,14 @@ fn remove_worktree_core(
         }
     }
 
+    // Windows locks a process's working directory, so the app started from
+    // inside this worktree (`wtm app`) would block its own removal. Nothing
+    // refuses the removal past this point, so step out to the main worktree.
+    #[cfg(windows)]
+    if crate::commands::remove::contains_cwd(target.path) {
+        let _ = std::env::set_current_dir(&ctx.main_root);
+    }
+
     if async_reap {
         if let Some(staged_dir) = stage_for_async_reap(target.path) {
             // Ensure a failed admin removal can never leak the staged directory.
@@ -267,6 +290,40 @@ fn remove_worktree_core(
                 }
             };
         }
+    }
+
+    // Windows cannot delete files that another process holds open, so deleting
+    // in place could stop halfway through a worktree. It also refuses to move
+    // a directory with open files inside, so moving it aside first proves the
+    // whole tree can go before anything is deleted.
+    #[cfg(windows)]
+    match stage_with_retry(target.path) {
+        Some(staged_dir) => {
+            // Same order as Unix: the tree goes first, so a failure keeps the
+            // admin entry and is reported instead of leaving a silent leftover.
+            remove_tree_fast_opts(&staged_dir, parallel_subdirs, UnlinkGate::Foreground).map_err(
+                |e| {
+                    Error::Other(format!(
+                        "could not finish deleting worktree '{}': {e}. What is left of it was moved to {}",
+                        target.display_name,
+                        staged_dir.display()
+                    ))
+                },
+            )?;
+            remove_admin_dir_fast(&admin_dir)?;
+            if cleanup_empty_worktrees_dir {
+                try_remove_empty_worktrees_dir(&ctx.git_dir);
+            }
+            return Ok(None);
+        }
+        None if !force => {
+            return Err(Error::Other(format!(
+                "cannot remove worktree '{}': {} is in use by another program (an editor, terminal, or build may be open in it); close it and try again. Nothing was deleted",
+                target.display_name,
+                target.path.display()
+            )));
+        }
+        None => {}
     }
 
     // Synchronous parallel unlink: remove working tree FIRST, then admin dir.
@@ -397,11 +454,24 @@ pub(crate) fn worktree_prune_native(git_dir: &Path, main_root: &Path) -> Result<
         Err(_) => return gitcmd::worktree_prune(main_root),
     };
 
+    let entry_is_foreign = |entry: &fs::DirEntry| {
+        let entry_path = entry.path();
+        fs::read_to_string(entry_path.join("gitdir")).is_ok_and(|raw| {
+            crate::repo::parse_worktree_gitdir(&entry_path, &raw)
+                .is_some_and(|p| crate::platform::is_foreign_path(&p))
+        })
+    };
+
     let mut raw_entries = Vec::new();
     for entry in entries {
         match entry {
             Ok(e) => raw_entries.push(e),
-            Err(_) => return gitcmd::worktree_prune(main_root),
+            Err(_) => {
+                if cfg!(windows) && raw_entries.iter().any(entry_is_foreign) {
+                    return Ok(());
+                }
+                return gitcmd::worktree_prune(main_root);
+            }
         }
     }
 
@@ -410,10 +480,17 @@ pub(crate) fn worktree_prune_native(git_dir: &Path, main_root: &Path) -> Result<
         return Ok(());
     }
 
+    // `git worktree prune` would drop entries that only another system can
+    // see, so git must not run when there are any.
+    let has_foreign = cfg!(windows) && raw_entries.iter().any(entry_is_foreign);
+
     let mut to_prune: Vec<(PathBuf, bool)> = Vec::new();
     for entry in raw_entries {
         let entry_path = entry.path();
         let Ok(ft) = entry.file_type() else {
+            if has_foreign {
+                continue;
+            }
             return gitcmd::worktree_prune(main_root);
         };
         if !ft.is_dir() {
@@ -432,10 +509,13 @@ pub(crate) fn worktree_prune_native(git_dir: &Path, main_root: &Path) -> Result<
             to_prune.push((entry_path, true));
             continue;
         };
-        let Some(dotgit_path) = parse_gitdir_target(&entry_path, &content) else {
+        let Some(dotgit_path) = crate::repo::parse_worktree_gitdir(&entry_path, &content) else {
             to_prune.push((entry_path, true));
             continue;
         };
+        if crate::platform::is_foreign_path(&dotgit_path) {
+            continue;
+        }
         if matches!(
             fs::symlink_metadata(&dotgit_path),
             Err(ref e) if e.kind() == io::ErrorKind::NotFound
@@ -445,6 +525,9 @@ pub(crate) fn worktree_prune_native(git_dir: &Path, main_root: &Path) -> Result<
     }
 
     if !to_prune.is_empty() && has_worktree_prune_expire_config(git_dir) {
+        if has_foreign {
+            return Ok(());
+        }
         return gitcmd::worktree_prune(main_root);
     }
 
@@ -508,9 +591,12 @@ fn admin_dir_owns_target(admin_dir: &Path, target_path: &Path, target_exists: bo
     let Ok(gitdir_raw) = fs::read_to_string(admin_dir.join("gitdir")) else {
         return false;
     };
-    let Some(dotgit_path) = parse_gitdir_target(admin_dir, &gitdir_raw) else {
+    let Some(dotgit_path) = crate::repo::parse_worktree_gitdir(admin_dir, &gitdir_raw) else {
         return false;
     };
+    if crate::platform::is_foreign_path(&dotgit_path) {
+        return false;
+    }
     if dotgit_path.file_name() != Some(OsStr::new(".git")) {
         return false;
     }
@@ -541,7 +627,7 @@ fn admin_dir_owns_target(admin_dir: &Path, target_path: &Path, target_exists: bo
             return false;
         };
         let pointed = pointed.trim();
-        if pointed.is_empty() {
+        if pointed.is_empty() || crate::platform::is_foreign_path(Path::new(pointed)) {
             return false;
         }
         let resolved_admin = if Path::new(pointed).is_absolute() {
@@ -564,20 +650,10 @@ fn paths_match_fast(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
+    if crate::platform::is_foreign_path(a) || crate::platform::is_foreign_path(b) {
+        return false;
+    }
     normalize_for_compare(a) == normalize_for_compare(b)
-}
-
-fn parse_gitdir_target(admin_dir: &Path, content: &str) -> Option<PathBuf> {
-    let trimmed = content.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let raw = Path::new(trimmed);
-    if raw.is_absolute() {
-        Some(raw.to_path_buf())
-    } else {
-        Some(crate::template::normalize(&admin_dir.join(raw)))
-    }
 }
 
 /// Canonicalize `path` if it exists; otherwise canonicalize its deepest
@@ -585,7 +661,7 @@ fn parse_gitdir_target(admin_dir: &Path, content: &str) -> Option<PathBuf> {
 /// Ensures `/tmp/...` and `/private/tmp/...` compare equal even for missing
 /// worktree directories on macOS.
 fn normalize_for_compare(path: &Path) -> PathBuf {
-    if let Ok(canon) = fs::canonicalize(path) {
+    if let Ok(canon) = crate::platform::canonicalize(path) {
         return canon;
     }
     let mut cur = path;
@@ -594,7 +670,7 @@ fn normalize_for_compare(path: &Path) -> PathBuf {
         if let Some(name) = cur.file_name() {
             suffix.push(name);
         }
-        if let Ok(canon_parent) = fs::canonicalize(parent) {
+        if let Ok(canon_parent) = crate::platform::canonicalize(parent) {
             let mut out = canon_parent;
             for part in suffix.into_iter().rev() {
                 out.push(part);
@@ -778,12 +854,7 @@ fn cleanup_stale_reap_dirs(parent: &Path, current_pid: u32) {
         if pid == 0 || pid == current_pid {
             continue;
         }
-        let Ok(pid_t) = libc::pid_t::try_from(pid) else {
-            continue;
-        };
-        // SAFETY: `kill(pid, 0)` only probes process existence without sending a signal.
-        let rc = unsafe { libc::kill(pid_t, 0) };
-        if rc == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+        if process_is_gone(pid) {
             if let Ok(ft) = entry.file_type() {
                 if ft.is_dir() && !ft.is_symlink() {
                     let _ = remove_tree_fast_opts(&entry.path(), false, UnlinkGate::Background);
@@ -791,6 +862,34 @@ fn cleanup_stale_reap_dirs(parent: &Path, current_pid: u32) {
             }
         }
     }
+}
+
+#[cfg(unix)]
+fn process_is_gone(pid: u32) -> bool {
+    let Ok(pid_t) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: `kill(pid, 0)` only probes process existence without sending a signal.
+    let rc = unsafe { libc::kill(pid_t, 0) };
+    rc == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(windows)]
+fn process_is_gone(pid: u32) -> bool {
+    !crate::platform::process_is_running(pid)
+}
+
+/// [`stage_for_async_reap`], waiting out the brief locks that virus scanners
+/// and search indexers take on recently written files.
+#[cfg(windows)]
+fn stage_with_retry(target: &Path) -> Option<PathBuf> {
+    for delay_ms in [0, 50, 150, 300] {
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        if let Some(staged) = stage_for_async_reap(target) {
+            return Some(staged);
+        }
+    }
+    None
 }
 
 /// Create a private (`0o700`) hidden sibling staging directory on the same
@@ -805,10 +904,19 @@ fn stage_for_async_reap(target: &Path) -> Option<PathBuf> {
     for _ in 0..16 {
         let seq = REAP_SEQ.fetch_add(1, Ordering::Relaxed);
         let stage_dir = parent.join(format!(".wtm-reap.{pid}.{seq}"));
+        #[cfg(windows)]
+        match fs::create_dir(&stage_dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+        #[cfg(unix)]
         let c_stage = path_to_cstring(&stage_dir)?;
         // SAFETY: `c_stage` is a valid NUL-terminated path; `mkdir` creates
         // exclusively with mode 0o700 and fails with EEXIST on collision.
+        #[cfg(unix)]
         let rc = unsafe { libc::mkdir(c_stage.as_ptr(), 0o700) };
+        #[cfg(unix)]
         if rc != 0 {
             let err = io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EEXIST) {
@@ -833,6 +941,7 @@ fn stage_for_async_reap(target: &Path) -> Option<PathBuf> {
 // ---------------------------------------------------------------------------
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(windows, allow(dead_code))]
 enum UnlinkGate {
     /// No concurrency slot (tiny admin directories).
     None,
@@ -923,6 +1032,20 @@ pub(crate) fn remove_tree_fast(root: &Path) -> io::Result<()> {
     remove_tree_fast_opts(root, true, UnlinkGate::Foreground)
 }
 
+/// `std` never follows symlinks or junctions here, and deletes read-only files.
+#[cfg(windows)]
+fn remove_tree_fast_opts(
+    root: &Path,
+    _parallel_subdirs: bool,
+    _gate: UnlinkGate,
+) -> io::Result<()> {
+    match fs::remove_dir_all(root) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+#[cfg(unix)]
 fn remove_tree_fast_opts(root: &Path, parallel_subdirs: bool, gate: UnlinkGate) -> io::Result<()> {
     let c_root = path_to_cstring(root)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte"))?;
@@ -976,12 +1099,14 @@ fn remove_tree_fast_opts(root: &Path, parallel_subdirs: bool, gate: UnlinkGate) 
     }
 }
 
+#[cfg(unix)]
 enum OpenRootResult {
     AlreadyGone,
     NotDir,
     Dir(OwnedFd),
 }
 
+#[cfg(unix)]
 fn open_dir_root_nofollow(c_root: &CStr) -> io::Result<OpenRootResult> {
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     // SAFETY: `c_root` is a valid NUL-terminated path.
@@ -1026,8 +1151,10 @@ fn open_dir_root_nofollow(c_root: &CStr) -> io::Result<OpenRootResult> {
     }
 }
 
+#[cfg(unix)]
 struct DirGuard(*mut libc::DIR);
 
+#[cfg(unix)]
 impl Drop for DirGuard {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -1040,6 +1167,7 @@ impl Drop for DirGuard {
     }
 }
 
+#[cfg(unix)]
 fn clear_dir_fd(owned_fd: OwnedFd, parallel_subdirs: bool, gate: UnlinkGate) -> io::Result<()> {
     let raw_fd = owned_fd.into_raw_fd();
     // SAFETY: `raw_fd` is an open directory fd; on success `fdopendir` takes
@@ -1126,6 +1254,7 @@ fn clear_dir_fd(owned_fd: OwnedFd, parallel_subdirs: bool, gate: UnlinkGate) -> 
     Ok(())
 }
 
+#[cfg(unix)]
 fn unlink_file_entry(
     dirfd: RawFd,
     name_ptr: *const libc::c_char,
@@ -1185,6 +1314,7 @@ fn unlink_file_entry(
     }
 }
 
+#[cfg(unix)]
 fn remove_subdir_at(
     parent_fd: RawFd,
     name: &CStr,
@@ -1261,6 +1391,7 @@ fn remove_subdir_at(
 
 /// Best-effort symlink-safe `chmod` on a directory or regular file during
 /// read-only unlink recovery. Never follows a symlink even under a TOCTOU swap.
+#[cfg(unix)]
 fn chmod_at_nofollow(dirfd: RawFd, name: &CStr, mode: libc::mode_t, expect_dir: bool) {
     // SAFETY: `dirfd` is valid (or `AT_FDCWD`), `name` is NUL-terminated.
     let rc = unsafe { libc::fchmodat(dirfd, name.as_ptr(), mode, libc::AT_SYMLINK_NOFOLLOW) };
@@ -1320,6 +1451,7 @@ fn chmod_at_nofollow(dirfd: RawFd, name: &CStr, mode: libc::mode_t, expect_dir: 
     }
 }
 
+#[cfg(unix)]
 fn is_dir_at_nofollow(dirfd: RawFd, name: &CStr) -> bool {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `dirfd` is valid, `name` is NUL-terminated, `st` is valid.
@@ -1328,6 +1460,7 @@ fn is_dir_at_nofollow(dirfd: RawFd, name: &CStr) -> bool {
     ok && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
 }
 
+#[cfg(unix)]
 fn is_reg_at_nofollow(dirfd: RawFd, name: &CStr) -> bool {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `dirfd` is valid, `name` is NUL-terminated, `st` is valid.
@@ -1336,6 +1469,7 @@ fn is_reg_at_nofollow(dirfd: RawFd, name: &CStr) -> bool {
     ok && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
 }
 
+#[cfg(unix)]
 fn path_to_cstring(path: &Path) -> Option<CString> {
     CString::new(path.as_os_str().as_bytes()).ok()
 }
@@ -1489,6 +1623,9 @@ fn has_reference_transaction_hook(
     };
 
     let hook = hooks_dir.join("reference-transaction");
+    #[cfg(windows)]
+    return hook.is_file();
+    #[cfg(unix)]
     fs::metadata(&hook)
         .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
         .unwrap_or(false)
@@ -1531,7 +1668,7 @@ fn collect_checked_out_branches(git_dir: &Path) -> std::collections::HashMap<Str
         let admin = entry.path();
         let wt_path = fs::read_to_string(admin.join("gitdir"))
             .ok()
-            .and_then(|c| parse_gitdir_target(&admin, &c))
+            .and_then(|c| crate::repo::parse_worktree_gitdir(&admin, &c))
             .and_then(|p| p.parent().map(Path::to_path_buf))
             .unwrap_or_else(|| admin.clone());
         collect_worktree_in_use_branches(&admin, &wt_path, &mut map);
@@ -1627,9 +1764,11 @@ fn cleanup_branch_config_sections(
             armed: true,
         };
 
+        #[cfg(unix)]
         let Ok(meta) = fs::metadata(&config_path) else {
             return;
         };
+        #[cfg(unix)]
         let orig_mode = (meta.permissions().mode() & 0o7777) as libc::mode_t;
         let Ok(content) = fs::read_to_string(&config_path) else {
             return;
@@ -1638,7 +1777,10 @@ fn cleanup_branch_config_sections(
             return;
         };
 
+        #[cfg(windows)]
+        let chmod_ok = true;
         // SAFETY: `file` holds a valid open descriptor for `config.lock`.
+        #[cfg(unix)]
         let chmod_ok = unsafe { libc::fchmod(file.as_raw_fd(), orig_mode) } == 0;
         if chmod_ok && file.write_all(rewritten.as_bytes()).is_ok() && file.flush().is_ok() && {
             drop(file);
@@ -1831,9 +1973,18 @@ mod tests {
         fs::create_dir_all(&ro_dir).unwrap();
         let ro_file = ro_dir.join("secret.txt");
         fs::write(&ro_file, "readonly\n").unwrap();
-        fs::set_permissions(&ro_file, fs::Permissions::from_mode(0o444)).unwrap();
-        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
-        fs::set_permissions(wt.join("locked_dir"), fs::Permissions::from_mode(0o555)).unwrap();
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&ro_file, fs::Permissions::from_mode(0o444)).unwrap();
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            fs::set_permissions(wt.join("locked_dir"), fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        #[cfg(windows)]
+        for path in [&ro_file, &ro_dir, &wt.join("locked_dir")] {
+            let mut perms = fs::metadata(path).unwrap().permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(path, perms).unwrap();
+        }
 
         let ctx = repo_ctx(&main);
         let target = RemoveTarget {
@@ -2006,6 +2157,7 @@ mod tests {
         let marker = tmp.path().join("hook-ran");
         let hook = main.join(".git/hooks/reference-transaction");
         fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
 
         let ctx = repo_ctx(&main);
@@ -2171,6 +2323,7 @@ mod tests {
 
         // Set a distinctive permission mode on `.git/config` and verify preservation.
         let cfg_path = git_dir.join("config");
+        #[cfg(unix)]
         fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o640)).unwrap();
 
         let failures = delete_branches_native(
@@ -2184,8 +2337,11 @@ mod tests {
         assert!(!failed_names.contains("deletable-br"));
 
         // Preserved config mode after rewriting out `branch.deletable-br`.
-        let mode_after = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o7777;
-        assert_eq!(mode_after, 0o640);
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o7777,
+            0o640
+        );
         let cfg_text = fs::read_to_string(&cfg_path).unwrap();
         assert!(!cfg_text.contains("deletable-br"));
     }
@@ -2248,5 +2404,153 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with(".wtm-reap."))
             .collect();
         assert!(leftovers.is_empty(), "leftover staging dirs: {leftovers:?}");
+    }
+
+    /// A linked worktree whose files are committed, so a non-forced removal
+    /// gets past the dirty check and reaches the directory itself.
+    #[cfg(windows)]
+    fn committed_worktree(tmp: &Path, name: &str) -> (PathBuf, PathBuf, RepoContext) {
+        let main = tmp.join("main");
+        init_repo(&main);
+        let wt = tmp.join(name);
+        git(
+            &main,
+            &["worktree", "add", "-b", name, wt.to_str().unwrap()],
+        );
+        fs::write(wt.join("held.txt"), "held\n").unwrap();
+        fs::write(wt.join("other.txt"), "other\n").unwrap();
+        git(&wt, &["add", "."]);
+        git(&wt, &["commit", "-m", "files"]);
+        let ctx = repo_ctx(&main);
+        (main, wt, ctx)
+    }
+
+    #[cfg(windows)]
+    fn no_staging_leftovers(parent: &Path) -> bool {
+        fs::read_dir(parent)
+            .unwrap()
+            .flatten()
+            .all(|e| !e.file_name().to_string_lossy().starts_with(".wtm-reap."))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_remove_refuses_while_a_file_inside_is_open_and_deletes_nothing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (main, wt, ctx) = committed_worktree(tmp.path(), "wt-open");
+        let held = fs::File::open(wt.join("held.txt")).unwrap();
+
+        let target = RemoveTarget {
+            registry_name: "wt-open",
+            display_name: "wt-open",
+            path: &wt,
+            is_missing: false,
+        };
+        let err = remove_worktree_native(&ctx, &target, false).unwrap_err();
+        assert!(
+            err.to_string().contains("Nothing was deleted"),
+            "expected an in-use refusal, got: {err}"
+        );
+        assert!(wt.join("held.txt").is_file());
+        assert!(wt.join("other.txt").is_file(), "no file may be deleted");
+        assert!(
+            main.join(".git/worktrees/wt-open").is_dir(),
+            "admin entry must survive a refused removal"
+        );
+        assert!(no_staging_leftovers(tmp.path()));
+
+        // (b) The same removal succeeds once the handle is closed.
+        drop(held);
+        remove_worktree_native(&ctx, &target, false).unwrap();
+        assert!(!wt.exists());
+        assert!(!main.join(".git/worktrees/wt-open").exists());
+        assert!(no_staging_leftovers(tmp.path()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_remove_unlinks_junctions_and_symlinks_without_touching_targets() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (main, wt, ctx) = committed_worktree(tmp.path(), "wt-links");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(outside.join("inner")).unwrap();
+        fs::write(outside.join("inner").join("precious.txt"), "keep\n").unwrap();
+        fs::write(outside.join("top.txt"), "keep\n").unwrap();
+
+        let junction = wt.join("junction");
+        let made = crate::platform::command("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&outside)
+            .status()
+            .unwrap();
+        assert!(made.success(), "mklink /J failed");
+        std::os::windows::fs::symlink_dir(&outside, wt.join("dirlink")).unwrap();
+        fs::create_dir(wt.join("nested")).unwrap();
+        std::os::windows::fs::symlink_dir(&outside, wt.join("nested").join("dirlink")).unwrap();
+
+        let target = RemoveTarget {
+            registry_name: "wt-links",
+            display_name: "wt-links",
+            path: &wt,
+            is_missing: false,
+        };
+        // Links are untracked, so this needs `force` to get past the dirty check.
+        remove_worktree_native(&ctx, &target, true).unwrap();
+
+        assert!(!wt.exists());
+        assert!(!main.join(".git/worktrees/wt-links").exists());
+        assert_eq!(
+            fs::read_to_string(outside.join("inner").join("precious.txt")).unwrap(),
+            "keep\n",
+            "a junction or symlink target must never be deleted"
+        );
+        assert!(outside.join("top.txt").is_file());
+        assert!(no_staging_leftovers(tmp.path()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn foreign_path_matching_main_or_missing_local_target_is_refused_safely() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let main = tmp.path().join("main");
+        init_repo(&main);
+        let ctx = repo_ctx(&main);
+
+        // (a) A foreign path whose drive-less spelling matches `ctx.main_root`
+        // must report the foreign-path refusal, not `Error::MainWorktree`.
+        let main_s = ctx.main_root.to_string_lossy();
+        let foreign_main = main_s.get(2..).unwrap().replace('\\', "/");
+        let target = RemoveTarget {
+            registry_name: "wt-main",
+            display_name: "wt-main",
+            path: Path::new(&foreign_main),
+            is_missing: false,
+        };
+        let err = remove_worktree_native(&ctx, &target, true).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(crate::platform::FOREIGN_LOCK_REASON),
+            "expected foreign refusal, got: {err}"
+        );
+
+        // (b) A foreign admin entry must never match a missing local Windows path
+        // sharing the same drive-less suffix.
+        let wt = tmp.path().join("wt-collide");
+        git(
+            &main,
+            &["worktree", "add", "-b", "wt-collide", wt.to_str().unwrap()],
+        );
+        let wt_canon = crate::platform::canonicalize(&wt).unwrap();
+        fs::remove_dir_all(&wt).unwrap();
+        let wt_s = wt_canon.to_string_lossy();
+        let foreign_wt = wt_s.get(2..).unwrap().replace('\\', "/");
+        let admin = ctx.git_dir.join("worktrees").join("wt-collide");
+        fs::write(admin.join("gitdir"), format!("{foreign_wt}/.git\n")).unwrap();
+
+        assert!(
+            !admin_dir_owns_target(&admin, &wt_canon, false),
+            "foreign admin entry must not match a Windows path"
+        );
     }
 }

@@ -4,6 +4,8 @@
 
 mod common;
 
+use std::path::Path;
+
 use common::{canon, find_entry, stdout_str, TestRepo};
 use predicates::prelude::*;
 
@@ -394,10 +396,25 @@ fn remove_with_branch_cleans_branch_config_section() {
     );
 }
 
+/// Mark `path` read-only: mode bits on Unix, the read-only attribute on Windows.
+fn set_read_only(path: &Path, is_dir: bool) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if is_dir { 0o555 } else { 0o444 };
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let _ = is_dir;
+        let mut permissions = std::fs::metadata(path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(path, permissions).unwrap();
+    }
+}
+
 #[test]
 fn remove_handles_readonly_files_and_dirs_with_force() {
-    use std::os::unix::fs::PermissionsExt;
-
     let repo = TestRepo::new();
     repo.wtm().args(["add", "ro-wt"]).assert().success();
     let wt = canon(&repo.default_worktree_path("ro-wt"));
@@ -405,9 +422,9 @@ fn remove_handles_readonly_files_and_dirs_with_force() {
     std::fs::create_dir_all(&nested).unwrap();
     let file = nested.join("readonly.txt");
     std::fs::write(&file, "locked content\n").unwrap();
-    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
-    std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o555)).unwrap();
-    std::fs::set_permissions(wt.join("ro_dir"), std::fs::Permissions::from_mode(0o555)).unwrap();
+    set_read_only(&file, false);
+    set_read_only(&nested, true);
+    set_read_only(&wt.join("ro_dir"), true);
 
     repo.wtm()
         .args(["remove", "ro-wt", "--force"])
@@ -417,4 +434,208 @@ fn remove_handles_readonly_files_and_dirs_with_force() {
         !wt.exists(),
         "worktree with read-only files must be removed"
     );
+}
+
+/// A repository shared with WSL has registry entries with Linux paths. Windows
+/// cannot see those worktrees, so nothing may treat them as missing.
+#[cfg(windows)]
+mod entries_from_linux {
+    use super::common::{find_entry, stdout_str, TestRepo};
+    use std::fs;
+    use std::path::PathBuf;
+
+    const LINUX_PATH: &str = "/home/me/wt-linux";
+
+    /// A repo with one worktree registered from Linux (detached when asked)
+    /// and one whose directory is really gone. Returns both admin directories.
+    fn fixture(detached: bool) -> (TestRepo, PathBuf, PathBuf) {
+        let repo = TestRepo::new();
+        for name in ["wt-linux", "wt-gone"] {
+            let path = repo.base().join(name);
+            repo.add_worktree_raw(name, &path);
+            if detached && name == "wt-linux" {
+                repo.git(&path, &["checkout", "--detach"]);
+            }
+            fs::remove_dir_all(&path).unwrap();
+        }
+        let admin = repo.root().join(".git").join("worktrees");
+        let linux = admin.join("wt-linux");
+        fs::write(linux.join("gitdir"), format!("{LINUX_PATH}/.git\n")).unwrap();
+        (repo, linux, admin.join("wt-gone"))
+    }
+
+    #[test]
+    fn list_shows_them_as_locked_with_their_linux_path() {
+        let (repo, _, _) = fixture(false);
+        for extra in [&[][..], &["--fast"][..]] {
+            let items = repo.list_json(extra);
+            let entry = find_entry(&items, "wt-linux").unwrap();
+            assert_eq!(entry["path"], LINUX_PATH);
+            assert_eq!(entry["is_missing"], false);
+            assert_eq!(entry["is_prunable"], false);
+            assert_eq!(entry["is_locked"], true);
+            assert_eq!(entry["lock_reason"], "created on Linux or WSL");
+            assert_eq!(find_entry(&items, "wt-gone").unwrap()["is_missing"], true);
+        }
+    }
+
+    #[test]
+    fn prune_keeps_them_and_still_removes_missing_entries() {
+        for detached in [false, true] {
+            let (repo, linux, gone) = fixture(detached);
+            let dry = repo
+                .wtm()
+                .args([
+                    "prune",
+                    "--merged",
+                    "--gone",
+                    "--detached",
+                    "--json",
+                    "--dry-run",
+                ])
+                .assert()
+                .success();
+            let dry: serde_json::Value = serde_json::from_str(&stdout_str(&dry)).unwrap();
+            assert_eq!(dry["candidates"], serde_json::json!(["wt-gone"]));
+
+            repo.wtm()
+                .args(["prune", "--merged", "--gone", "--detached", "--force"])
+                .assert()
+                .success();
+            assert!(!gone.exists());
+            assert!(linux.join("HEAD").is_file(), "detached={detached}");
+
+            // With nothing left to prune, the final tidy-up must keep it too.
+            repo.wtm().arg("prune").assert().success();
+            assert!(linux.join("HEAD").is_file(), "detached={detached}");
+        }
+    }
+
+    /// This setting makes wtm hand the tidy-up to `git worktree prune`, which
+    /// would drop the entry.
+    #[test]
+    fn prune_keeps_them_when_git_prune_expiry_is_configured() {
+        let (repo, linux, _) = fixture(false);
+        repo.git(repo.root(), &["config", "gc.worktreePruneExpire", "now"]);
+        repo.wtm().arg("prune").assert().success();
+        repo.wtm().args(["prune", "--force"]).assert().success();
+        assert!(linux.join("HEAD").is_file());
+    }
+
+    /// `open --with` must not run the command in an unrelated `C:\home\...`.
+    #[test]
+    fn open_and_switch_refuse_them_but_path_prints_them() {
+        let (repo, _, _) = fixture(false);
+        for args in [
+            &["open", "wt-linux", "--with", "echo ran"][..],
+            &["open", "wt-linux"][..],
+            &["switch", "wt-linux"][..],
+        ] {
+            repo.wtm()
+                .args(args)
+                .env("EDITOR", "true")
+                .assert()
+                .failure()
+                .stdout("")
+                .stderr(predicates::str::contains("created on Linux or WSL"));
+        }
+        let path = repo.wtm().args(["path", "wt-linux"]).assert().success();
+        assert_eq!(stdout_str(&path).trim(), LINUX_PATH);
+    }
+
+    #[test]
+    fn remove_refuses_them_even_with_force() {
+        let (repo, linux, _) = fixture(false);
+        for args in [
+            &["remove", "wt-linux"][..],
+            &["remove", "wt-linux", "--force"][..],
+            &["remove", "wt-linux", "--with-branch", "--force"][..],
+        ] {
+            repo.wtm()
+                .args(args)
+                .assert()
+                .failure()
+                .stderr(predicates::str::contains("created on Linux or WSL"))
+                .stderr(predicates::str::contains(LINUX_PATH));
+        }
+        assert!(linux.join("HEAD").is_file());
+        assert!(repo.branch_exists("wt-linux"));
+    }
+
+    #[test]
+    fn list_table_shows_locked_and_not_unavailable() {
+        let (repo, _, _) = fixture(false);
+        let out = repo.wtm().arg("list").assert().success();
+        let table = stdout_str(&out);
+        let row = table
+            .lines()
+            .find(|line| line.contains("wt-linux"))
+            .unwrap_or_else(|| panic!("wt-linux row missing from table:\n{table}"));
+        assert!(row.contains("locked"), "expected locked in row: {row}");
+        assert!(
+            !row.contains("unavailable"),
+            "foreign row must not say unavailable: {row}"
+        );
+    }
+
+    #[test]
+    fn prune_merged_keeps_foreign_even_when_drive_relative_repo_exists() {
+        let (repo, linux, gone) = fixture(false);
+        // Create an unrelated Windows repo at a path whose drive-stripped
+        // spelling matches the foreign worktree's `gitdir`.
+        let other = repo.base().join("other-repo");
+        fs::create_dir(&other).unwrap();
+        repo.git(&other, &["init", "-b", "main"]);
+        let other_canon = wtm::platform::canonicalize(&other).unwrap();
+        let other_s = other_canon.to_string_lossy();
+        let foreign_other = other_s.get(2..).unwrap().replace('\\', "/");
+        fs::write(linux.join("gitdir"), format!("{foreign_other}/.git\n")).unwrap();
+
+        let dry = repo
+            .wtm()
+            .args(["prune", "--merged", "--gone", "--json", "--dry-run"])
+            .assert()
+            .success();
+        let dry: serde_json::Value = serde_json::from_str(&stdout_str(&dry)).unwrap();
+        assert_eq!(dry["candidates"], serde_json::json!(["wt-gone"]));
+
+        repo.wtm()
+            .args(["prune", "--merged", "--gone"])
+            .assert()
+            .success();
+        assert!(!gone.exists());
+        assert!(linux.join("HEAD").is_file());
+        assert!(repo.branch_exists("wt-linux"));
+    }
+
+    #[test]
+    fn prune_keeps_triple_slash_and_escaping_relative_gitdir_entries() {
+        let (repo, linux, gone) = fixture(false);
+        let wt_rel = repo.base().join("wt-rel");
+        repo.add_worktree_raw("wt-rel", &wt_rel);
+        fs::remove_dir_all(&wt_rel).unwrap();
+        let admin_rel = repo.root().join(".git").join("worktrees").join("wt-rel");
+
+        fs::write(linux.join("gitdir"), "///home/me/wt-linux/.git\n").unwrap();
+        let ups = "../".repeat(admin_rel.components().count() + 2);
+        fs::write(
+            admin_rel.join("gitdir"),
+            format!("{ups}home/me/wt-rel/.git\n"),
+        )
+        .unwrap();
+
+        repo.wtm()
+            .args(["prune", "--merged", "--gone", "--detached", "--force"])
+            .assert()
+            .success();
+        assert!(!gone.exists());
+        assert!(linux.join("HEAD").is_file());
+        assert!(admin_rel.join("HEAD").is_file());
+
+        // Also protected when gc.worktreePruneExpire forces the git fallback check.
+        repo.git(repo.root(), &["config", "gc.worktreePruneExpire", "now"]);
+        repo.wtm().arg("prune").assert().success();
+        assert!(linux.join("HEAD").is_file());
+        assert!(admin_rel.join("HEAD").is_file());
+    }
 }

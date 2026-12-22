@@ -35,7 +35,8 @@ members = ["cargo:."]
 cargo-dist-version = "0.32.0"
 # CI backends to support
 ci = "github"
-# The installers to generate for each app.
+# The installers to generate for each app. "powershell" is the Windows
+# counterpart of "shell" (wtm-installer.ps1).
 # Homebrew is not enabled: there is no published tap yet, so a generated
 # formula would advertise a `brew install` that does not work.
 # To add it later:
@@ -45,9 +46,9 @@ ci = "github"
 #      publish-jobs = ["homebrew"]
 #   3. Name the formula `wtm-manager` (crates.io `wtm` is a different crate)
 #   4. Run `dist generate` and review the CI rewrite before merging
-installers = ["shell"]
+installers = ["shell", "powershell"]
 # Target platforms to build apps for (Rust target-triple syntax)
-targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
 # Path that installers should place binaries in
 install-path = "CARGO_HOME"
 # Where to host releases

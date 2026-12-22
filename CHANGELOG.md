@@ -5,6 +5,33 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Windows support.** The CLI, the TUI and the desktop app build and run on
+  Windows. Git for Windows is required: wtm runs `editor`, `setup.commands`
+  and `wtm open --with` through its `sh`. Shell integration is `wtm init
+  powershell` (Windows PowerShell 5.1 and PowerShell 7) and `wtm init bash`
+  (Git Bash). Config lives in `%USERPROFILE%\.config\wtm`.
+- **Windows installers.** The cargo-dist release adds the
+  `x86_64-pc-windows-msvc` target and a PowerShell installer,
+  `wtm-installer.ps1`.
+- **Windows desktop app.** `wtm-gui-<version>-x86_64-windows.zip` holds
+  `wtm-gui.exe`, both licences and `install.ps1`. The script installs to
+  `%LOCALAPPDATA%\Programs\wtm`, where `wtm app` looks, and adds a Start menu
+  shortcut. It needs no administrator rights, and `-Uninstall` removes only
+  what it installed. The build is not code-signed.
+- **Agent skill on Windows.** `skills/wtm/scripts/install.ps1` is the
+  PowerShell counterpart of `install.sh`. `SKILL.md` and `reference.md` now
+  cover native `C:\` paths and PowerShell usage.
+
+### Changed
+
+- **CI.** The `test` and `gui` jobs run on `windows-latest`. The performance
+  gate is skipped there, because its budgets were set for the native Unix
+  status path.
+
 ## [0.12.0] - 2026-12-19
 
 ### Performance (NTR — Neon Time Reduction)

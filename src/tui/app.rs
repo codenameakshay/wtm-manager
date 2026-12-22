@@ -687,7 +687,16 @@ impl App {
                 });
                 Err(Vec::new())
             }
-            Some(info) => Ok(info.path.clone()),
+            Some(info) => match crate::platform::ensure_local(&info.path) {
+                Ok(()) => Ok(info.path.clone()),
+                Err(error) => {
+                    self.message = Some(Message {
+                        text: error.to_string(),
+                        error: true,
+                    });
+                    Err(Vec::new())
+                }
+            },
             None => Err(Vec::new()),
         }
     }
@@ -739,10 +748,16 @@ mod tests {
         Msg::Key(KeyEvent::new(code, KeyModifiers::NONE))
     }
 
+    /// A made-up worktree path that is absolute on this platform.
+    fn wt_path(name: &str) -> PathBuf {
+        let root = if cfg!(windows) { "C:/wt" } else { "/wt" };
+        PathBuf::from(format!("{root}/{name}"))
+    }
+
     fn info(name: &str, is_main: bool) -> WorktreeInfo {
         WorktreeInfo {
             name: name.to_string(),
-            path: PathBuf::from(format!("/wt/{name}")),
+            path: wt_path(name),
             branch: Some(name.to_string()),
             head: Some("abc1234".to_string()),
             is_main,
@@ -820,7 +835,7 @@ mod tests {
         let mut app = three_row_app();
         let fx = app.update(key(KeyCode::Char('j')));
         match &fx[..] {
-            [Effect::LoadDetails { path, .. }] => assert_eq!(path, Path::new("/wt/feat-a")),
+            [Effect::LoadDetails { path, .. }] => assert_eq!(path, wt_path("feat-a").as_path()),
             other => panic!("expected LoadDetails, got {other:?}"),
         }
         // Moving away and back does not re-request.
@@ -834,7 +849,7 @@ mod tests {
         let mut app = three_row_app();
         app.update(key(KeyCode::Char('j')));
         app.update(key(KeyCode::Char(' ')));
-        assert!(app.marked.contains(Path::new("/wt/feat-a")));
+        assert!(app.marked.contains(wt_path("feat-a").as_path()));
         app.update(key(KeyCode::Char(' ')));
         assert!(app.marked.is_empty(), "second toggle clears the mark");
 
@@ -907,7 +922,7 @@ mod tests {
         ));
         app.update(key(KeyCode::Char('j')));
         match &app.update(key(KeyCode::Enter))[..] {
-            [Effect::Switch { path }] => assert_eq!(path, Path::new("/wt/feat-a")),
+            [Effect::Switch { path }] => assert_eq!(path, wt_path("feat-a").as_path()),
             other => panic!("expected Switch, got {other:?}"),
         }
     }
@@ -1096,7 +1111,7 @@ mod tests {
         let fx = app.update(key(KeyCode::Enter));
         match &fx[..] {
             [Effect::RunCommand { path, command }] => {
-                assert_eq!(path, Path::new("/wt/feat-a"));
+                assert_eq!(path, wt_path("feat-a").as_path());
                 assert_eq!(command, "ls");
             }
             other => panic!("expected RunCommand, got {other:?}"),
@@ -1228,6 +1243,21 @@ mod tests {
             let fx = app.update(key(code));
             assert!(fx.is_empty());
             assert!(app.message.as_ref().unwrap().text.contains("missing"));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn worktrees_from_linux_are_never_opened() {
+        let mut linux = info("linux", false);
+        linux.path = PathBuf::from("/home/me/wt");
+        let mut app = app_with(vec![info("main", true), linux]);
+        app.update(key(KeyCode::Char('j')));
+        for code in [KeyCode::Enter, KeyCode::Char('o')] {
+            let fx = app.update(key(code));
+            assert!(fx.is_empty());
+            let message = &app.message.as_ref().unwrap().text;
+            assert!(message.contains("created on Linux or WSL"), "{message}");
         }
     }
 

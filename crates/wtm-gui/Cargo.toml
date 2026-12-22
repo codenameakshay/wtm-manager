@@ -61,6 +61,11 @@ tempfile = "3.27.0"
 # from `[features]` above (`runtime-shaders` by default).
 gpui = { version = "0.2.2", features = ["test-support"] }
 
+# Embeds the app icon in wtm-gui.exe. `build.rs` only calls it for Windows
+# targets, so this is built on Windows hosts and nowhere else.
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3.0.11"
+
 # Drives `cargo deb -p wtm-gui`, which builds usr/bin/wtm-gui.deb for Debian
 # and Ubuntu. See scripts/README.md for the full workflow; this section only
 # holds the metadata cargo-deb needs.

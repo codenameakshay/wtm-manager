@@ -1,13 +1,24 @@
 //! System clipboard writer shared by the TUI and the GUI.
 
+#[cfg(unix)]
 use std::io::Write;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 
 use crate::error::Error;
 
+/// Copy `text` to the Windows clipboard, returning a label for the message.
+#[cfg(windows)]
+pub fn copy(text: &str) -> crate::error::Result<&'static str> {
+    crate::platform::copy_to_clipboard(text)
+        .map(|()| "clipboard")
+        .map_err(|e| Error::Other(format!("could not write to the clipboard: {e}")))
+}
+
 /// Copy `text` to the system clipboard via the first available platform
 /// tool (`pbcopy` on macOS; elsewhere `wl-copy`, `xclip -selection
 /// clipboard`, then `xsel -ib`), returning that tool's name.
+#[cfg(unix)]
 pub fn copy(text: &str) -> crate::error::Result<&'static str> {
     #[cfg(target_os = "macos")]
     let tools: &[(&str, &[&str])] = &[("pbcopy", &[])];

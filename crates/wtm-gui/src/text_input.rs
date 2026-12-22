@@ -250,6 +250,8 @@ impl TextInput {
             return;
         }
         cx.set_global(KeymapRegistered);
+        // `ui::keystroke` maps the macOS `cmd-` spelling to Ctrl on Windows.
+        let key = crate::ui::keystroke;
         cx.bind_keys([
             KeyBinding::new("backspace", Backspace, Some("TextInput")),
             KeyBinding::new("delete", Delete, Some("TextInput")),
@@ -257,16 +259,16 @@ impl TextInput {
             KeyBinding::new("right", Right, Some("TextInput")),
             KeyBinding::new("shift-left", SelectLeft, Some("TextInput")),
             KeyBinding::new("shift-right", SelectRight, Some("TextInput")),
-            KeyBinding::new("cmd-a", SelectAll, Some("TextInput")),
-            KeyBinding::new("cmd-c", Copy, Some("TextInput")),
-            KeyBinding::new("cmd-v", Paste, Some("TextInput")),
-            KeyBinding::new("cmd-x", Cut, Some("TextInput")),
+            KeyBinding::new(&key("cmd-a"), SelectAll, Some("TextInput")),
+            KeyBinding::new(&key("cmd-c"), Copy, Some("TextInput")),
+            KeyBinding::new(&key("cmd-v"), Paste, Some("TextInput")),
+            KeyBinding::new(&key("cmd-x"), Cut, Some("TextInput")),
             KeyBinding::new("home", Home, Some("TextInput")),
             KeyBinding::new("end", End, Some("TextInput")),
             // The macOS convention for "line start/end" is cmd+left/right;
             // there is only one line here, so it is identical to Home/End.
-            KeyBinding::new("cmd-left", Home, Some("TextInput")),
-            KeyBinding::new("cmd-right", End, Some("TextInput")),
+            KeyBinding::new(&key("cmd-left"), Home, Some("TextInput")),
+            KeyBinding::new(&key("cmd-right"), End, Some("TextInput")),
             KeyBinding::new("enter", Submit, Some("TextInput")),
             KeyBinding::new("escape", Cancel, Some("TextInput")),
         ]);

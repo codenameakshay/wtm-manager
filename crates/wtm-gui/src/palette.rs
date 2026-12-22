@@ -517,7 +517,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         id: CommandId::RevealFinder,
-        label: "Reveal in Finder",
+        label: ui::REVEAL_LABEL,
         shortcut: "⌘⇧R",
         icon: icons::FOLDER,
     },
@@ -1018,7 +1018,7 @@ fn render_entry(
                 // like plain Enter (select-and-close only); holding ⌘ also
                 // opens a worktree result in the editor. Ignored for command
                 // results — `palette_activate` never reads it for those.
-                this.palette_activate(ix, event.modifiers().platform, window, cx);
+                this.palette_activate(ix, ui::primary_held(event.modifiers()), window, cx);
             }),
         )
         .into_any_element()

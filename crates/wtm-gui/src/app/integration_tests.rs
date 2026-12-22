@@ -20,7 +20,6 @@
 //! loses. `run_until` (below) stops the instant a predicate is satisfied
 //! instead, before the follow-up reload gets a chance to run.
 
-use std::process::Command as StdCommand;
 use std::time::Duration;
 
 use gpui::{TestAppContext, VisualTestContext};
@@ -74,7 +73,7 @@ impl Drop for EnvGuard {
 /// signing, no host global config), panicking on failure. Mirrors the `git`
 /// test helper `crate::data`'s own tests already use for the same purpose.
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = StdCommand::new("git")
+    let out = wtm::platform::command("git")
         .args(["-c", "commit.gpgsign=false"])
         .args(args)
         .current_dir(dir)
@@ -103,7 +102,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 /// land in the same second, which would make an ordering assertion flaky.
 fn git_with_date(dir: &Path, args: &[&str], epoch_secs: i64) -> String {
     let date = format!("{epoch_secs} +0000");
-    let out = StdCommand::new("git")
+    let out = wtm::platform::command("git")
         .args(["-c", "commit.gpgsign=false"])
         .args(args)
         .current_dir(dir)
@@ -158,7 +157,7 @@ impl Fixture {
         // Canonicalize up front so every derived path compares equal on
         // macOS (/tmp vs /private/tmp) — same reasoning as the root crate's
         // `tests/common/mod.rs`.
-        let base = tmp.path().canonicalize().expect("canonicalize tempdir");
+        let base = wtm::platform::canonicalize(tmp.path()).expect("canonicalize tempdir");
         let wtm_config = base.join("wtm-config");
         std::fs::create_dir_all(&wtm_config).expect("create wtm-config dir");
         let env = EnvGuard::set(&wtm_config);
@@ -311,7 +310,6 @@ impl Fixture {
     /// space the "host". `_env` restores the variable; its lock is already
     /// held and not reentrant.
     fn fake_ssh(&self, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         use std::sync::atomic::{AtomicUsize, Ordering};
         // A fresh file per call, never one a finished scan just executed.
         static SCRIPTS: AtomicUsize = AtomicUsize::new(0);
@@ -320,8 +318,30 @@ impl Fixture {
             SCRIPTS.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake ssh");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-            .expect("make fake ssh executable");
+        #[cfg(unix)]
+        let path = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("make fake ssh executable");
+            path
+        };
+        // Windows cannot run a `#!` script, so a `.cmd` wrapper hands the same
+        // file to the POSIX `sh` that `wtm` uses for setup commands.
+        #[cfg(windows)]
+        let path = {
+            let sh = wtm::platform::shell().get_program().to_os_string();
+            let wrapper = path.with_extension("cmd");
+            std::fs::write(
+                &wrapper,
+                format!(
+                    "@\"{}\" \"{}\" %*\r\n",
+                    sh.to_string_lossy(),
+                    path.display()
+                ),
+            )
+            .expect("write fake ssh wrapper");
+            wrapper
+        };
         std::env::set_var("WTM_SSH", &path);
         path
     }
@@ -502,7 +522,7 @@ fn create_worktree_via_shortcut_creates_on_disk_and_grows_rows(cx: &mut TestAppC
 
     let before = view.read_with(cx, |app, _| app.rows.len());
 
-    cx.simulate_keystrokes("cmd-n");
+    cx.simulate_keystrokes(&ui::keystroke("cmd-n"));
     view.read_with(cx, |app, _| {
         assert!(
             matches!(app.dialog, Some(Dialog::Create(_))),
@@ -511,7 +531,7 @@ fn create_worktree_via_shortcut_creates_on_disk_and_grows_rows(cx: &mut TestAppC
     });
 
     cx.simulate_input("brand-new-feature");
-    cx.simulate_keystrokes("enter");
+    cx.simulate_keystrokes(&ui::keystroke("enter"));
     cx.run_until_parked();
     cx.executor().advance_clock(Duration::from_secs(2));
 
@@ -568,7 +588,7 @@ fn create_rejects_branch_checked_out_elsewhere(cx: &mut TestAppContext) {
     let before_rows = view.read_with(cx, |app, _| app.rows.len());
     let before_worktrees = fx.list_worktrees().len();
 
-    cx.simulate_keystrokes("cmd-n");
+    cx.simulate_keystrokes(&ui::keystroke("cmd-n"));
     view.read_with(cx, |app, _| {
         let Some(Dialog::Create(state)) = &app.dialog else {
             panic!("dialog must be open");
@@ -588,7 +608,7 @@ fn create_rejects_branch_checked_out_elsewhere(cx: &mut TestAppContext) {
     // dialog does not pre-validate the field, so this reaches the same
     // `BranchInUse` refusal the underlying `wtm add` core enforces.
     cx.simulate_input("feature-x");
-    cx.simulate_keystrokes("enter");
+    cx.simulate_keystrokes(&ui::keystroke("enter"));
     cx.run_until_parked();
     cx.executor().advance_clock(Duration::from_secs(2));
 
@@ -628,7 +648,7 @@ fn stale_create_branch_list_does_not_fill_a_newer_dialog(cx: &mut TestAppContext
     let (view, cx) = open_app(cx, Some(repo));
     cx.run_until_parked();
 
-    cx.simulate_keystrokes("cmd-n");
+    cx.simulate_keystrokes(&ui::keystroke("cmd-n"));
     let first_id = view.read_with(cx, |app, _| {
         let Some(Dialog::Create(state)) = &app.dialog else {
             panic!("create dialog must be open");
@@ -636,7 +656,7 @@ fn stale_create_branch_list_does_not_fill_a_newer_dialog(cx: &mut TestAppContext
         state.load_id
     });
     view.update_in(cx, |app, window, cx| app.close_dialog(window, cx));
-    cx.simulate_keystrokes("cmd-n");
+    cx.simulate_keystrokes(&ui::keystroke("cmd-n"));
     view.update_in(cx, |app, _window, cx| {
         app.apply_create_branches(
             first_id,
@@ -674,7 +694,7 @@ fn stale_create_refs_list_does_not_fill_a_newer_dialog(cx: &mut TestAppContext) 
     let (view, cx) = open_app(cx, Some(repo));
     cx.run_until_parked();
 
-    cx.simulate_keystrokes("cmd-n");
+    cx.simulate_keystrokes(&ui::keystroke("cmd-n"));
     let first_id = view.read_with(cx, |app, _| {
         let Some(Dialog::Create(state)) = &app.dialog else {
             panic!("create dialog must be open");
@@ -682,7 +702,7 @@ fn stale_create_refs_list_does_not_fill_a_newer_dialog(cx: &mut TestAppContext) 
         state.load_id
     });
     view.update_in(cx, |app, window, cx| app.close_dialog(window, cx));
-    cx.simulate_keystrokes("cmd-n");
+    cx.simulate_keystrokes(&ui::keystroke("cmd-n"));
     view.update_in(cx, |app, _window, cx| {
         app.apply_create_refs(
             first_id,
@@ -722,7 +742,7 @@ fn picking_a_remote_only_branch_creates_from_that_tracking_ref(cx: &mut TestAppC
     let (view, cx) = open_app(cx, Some(repo));
     cx.run_until_parked();
 
-    cx.simulate_keystrokes("cmd-n");
+    cx.simulate_keystrokes(&ui::keystroke("cmd-n"));
     cx.run_until_parked();
 
     view.update_in(cx, |app, window, cx| {
@@ -797,7 +817,7 @@ fn picking_a_local_branch_after_a_remote_one_clears_the_base_field(cx: &mut Test
     let (view, cx) = open_app(cx, Some(repo));
     cx.run_until_parked();
 
-    cx.simulate_keystrokes("cmd-n");
+    cx.simulate_keystrokes(&ui::keystroke("cmd-n"));
     cx.run_until_parked();
 
     view.update_in(cx, |app, window, cx| {
@@ -862,7 +882,7 @@ fn base_ref_picker_lists_filters_and_chosen_base_is_honored(cx: &mut TestAppCont
     let (view, cx) = open_app(cx, Some(repo));
     cx.run_until_parked();
 
-    cx.simulate_keystrokes("cmd-n");
+    cx.simulate_keystrokes(&ui::keystroke("cmd-n"));
     cx.simulate_input("from-develop");
 
     // Focusing the Base field is what opens its picker in the real app —
@@ -897,7 +917,7 @@ fn base_ref_picker_lists_filters_and_chosen_base_is_honored(cx: &mut TestAppCont
     });
 
     cx.simulate_input("develop");
-    cx.simulate_keystrokes("enter"); // picker open -> picks the sole highlighted match
+    cx.simulate_keystrokes(&ui::keystroke("enter")); // picker open -> picks the sole highlighted match
 
     view.read_with(cx, |app, cx| {
         let Some(Dialog::Create(state)) = &app.dialog else {
@@ -914,7 +934,7 @@ fn base_ref_picker_lists_filters_and_chosen_base_is_honored(cx: &mut TestAppCont
         );
     });
 
-    cx.simulate_keystrokes("enter"); // picker now closed -> submits the form
+    cx.simulate_keystrokes(&ui::keystroke("enter")); // picker now closed -> submits the form
     cx.run_until_parked();
     cx.executor().advance_clock(Duration::from_secs(2));
 
@@ -1080,7 +1100,7 @@ fn prune_computes_candidates_and_reports_removed_and_skipped_honestly(cx: &mut T
     let (view, cx) = open_app(cx, Some(repo));
     cx.run_until_parked();
 
-    cx.simulate_keystrokes("cmd-shift-p");
+    cx.simulate_keystrokes(&ui::keystroke("cmd-shift-p"));
     view.read_with(cx, |app, _| {
         let Some(Dialog::Prune(state)) = &app.dialog else {
             panic!("prune dialog must be open");
@@ -1309,7 +1329,7 @@ fn watcher_changes_during_a_prune_only_mark_stale_and_reload_once_at_the_end(
     let (view, cx) = open_app(cx, Some(repo));
     cx.run_until_parked();
 
-    cx.simulate_keystrokes("cmd-shift-p");
+    cx.simulate_keystrokes(&ui::keystroke("cmd-shift-p"));
     view.update_in(cx, |app, _window, cx| app.toggle_prune_merged(cx));
     view.read_with(cx, |app, _| {
         let Some(Dialog::Prune(state)) = &app.dialog else {
@@ -1460,7 +1480,7 @@ fn bulk_remove_applies_to_selection_and_protects_main(cx: &mut TestAppContext) {
 
     // ⌘⌫ with a multi-selection opens the bulk-remove confirmation instead
     // of the single-target Remove dialog — see `on_remove_selected`.
-    cx.simulate_keystrokes("cmd-backspace");
+    cx.simulate_keystrokes(&ui::keystroke("cmd-backspace"));
     view.read_with(cx, |app, _| {
         let state = app
             .bulk_remove
@@ -1517,7 +1537,7 @@ fn bulk_remove_applies_to_selection_and_protects_main(cx: &mut TestAppContext) {
     view.update_in(cx, |app, _window, cx| {
         app.toggle_row_selection(feature_ix, cx)
     });
-    cx.simulate_keystrokes("cmd-backspace");
+    cx.simulate_keystrokes(&ui::keystroke("cmd-backspace"));
     view.read_with(cx, |app, _| {
         let state = app
             .bulk_remove
@@ -1547,7 +1567,7 @@ fn filter_narrows_rows_and_escape_clears_it(cx: &mut TestAppContext) {
     let total = view.read_with(cx, |app, _| app.rows.len());
     assert_eq!(total, 3, "main, feature-x, other-thing");
 
-    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_keystrokes(&ui::keystroke("cmd-f"));
     cx.simulate_input("feat");
 
     view.read_with(cx, |app, cx| {
@@ -1568,7 +1588,7 @@ fn filter_narrows_rows_and_escape_clears_it(cx: &mut TestAppContext) {
         );
     });
 
-    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes(&ui::keystroke("escape"));
     view.read_with(cx, |app, cx| {
         assert_eq!(app.filter_input.read(cx).value(), "");
         assert_eq!(
@@ -1590,13 +1610,13 @@ fn command_palette_filters_and_enter_selects_worktree(cx: &mut TestAppContext) {
     let (view, cx) = open_app(cx, Some(repo));
     cx.run_until_parked();
 
-    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_keystrokes(&ui::keystroke("cmd-k"));
     view.read_with(cx, |app, _| {
         assert!(app.palette.is_some(), "cmd-k opens the palette")
     });
 
     cx.simulate_input("feature-x");
-    cx.simulate_keystrokes("enter");
+    cx.simulate_keystrokes(&ui::keystroke("enter"));
 
     view.read_with(cx, |app, _| {
         assert!(
@@ -1646,7 +1666,7 @@ fn detail_panel_tabs_load_real_files_and_changes(cx: &mut TestAppContext) {
     });
 
     // Switching to Files triggers the root directory load immediately.
-    cx.simulate_keystrokes("cmd-2");
+    cx.simulate_keystrokes(&ui::keystroke("cmd-2"));
     cx.run_until_parked();
     view.read_with(cx, |app, _| {
         assert_eq!(app.detail_tab, DetailTab::Files);
@@ -1666,7 +1686,7 @@ fn detail_panel_tabs_load_real_files_and_changes(cx: &mut TestAppContext) {
     });
 
     // Switching to Changes triggers the worktree diff load immediately.
-    cx.simulate_keystrokes("cmd-3");
+    cx.simulate_keystrokes(&ui::keystroke("cmd-3"));
     cx.run_until_parked();
     view.read_with(cx, |app, _| {
         assert_eq!(app.detail_tab, DetailTab::Changes);
@@ -1679,7 +1699,7 @@ fn detail_panel_tabs_load_real_files_and_changes(cx: &mut TestAppContext) {
         }
     });
 
-    cx.simulate_keystrokes("cmd-1");
+    cx.simulate_keystrokes(&ui::keystroke("cmd-1"));
     assert_eq!(
         view.read_with(cx, |app, _| app.detail_tab),
         DetailTab::Details
@@ -1867,7 +1887,7 @@ fn escape_closes_picker_then_dialog_then_is_a_noop(cx: &mut TestAppContext) {
     let (view, cx) = open_app(cx, Some(repo));
     cx.run_until_parked();
 
-    cx.simulate_keystrokes("cmd-n");
+    cx.simulate_keystrokes(&ui::keystroke("cmd-n"));
     view.update_in(cx, |app, window, cx| {
         let Some(Dialog::Create(state)) = &app.dialog else {
             panic!("dialog must be open");
@@ -1885,7 +1905,7 @@ fn escape_closes_picker_then_dialog_then_is_a_noop(cx: &mut TestAppContext) {
 
     // First Escape: closes the picker only, leaving the dialog (and
     // whatever was typed) alone.
-    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes(&ui::keystroke("escape"));
     view.read_with(cx, |app, _| {
         let Some(Dialog::Create(state)) = &app.dialog else {
             panic!("the dialog itself must survive the first Escape");
@@ -1895,12 +1915,12 @@ fn escape_closes_picker_then_dialog_then_is_a_noop(cx: &mut TestAppContext) {
 
     // Second Escape: the picker is already gone, so this one closes the
     // dialog itself.
-    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes(&ui::keystroke("escape"));
     view.read_with(cx, |app, _| assert!(app.dialog.is_none()));
 
     // Third Escape: nothing left to close -- a no-op, never destructive.
     let rows_before = view.read_with(cx, |app, _| app.rows.len());
-    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes(&ui::keystroke("escape"));
     view.read_with(cx, |app, _| {
         assert!(app.dialog.is_none());
         assert_eq!(app.rows.len(), rows_before);
@@ -1933,7 +1953,7 @@ fn escape_clears_multi_selection_without_closing_anything(cx: &mut TestAppContex
     });
     view.read_with(cx, |app, _| assert_eq!(app.multi_selected.len(), 2));
 
-    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes(&ui::keystroke("escape"));
 
     view.read_with(cx, |app, _| {
         assert!(
@@ -2405,7 +2425,7 @@ fn fetch_keybinding_dispatches_and_reports_failure_offline(cx: &mut TestAppConte
         assert!(app.status.is_none());
     });
 
-    cx.simulate_keystrokes("cmd-shift-f");
+    cx.simulate_keystrokes(&ui::keystroke("cmd-shift-f"));
 
     view.read_with(cx, |app, _| {
         assert!(!app.fetching, "the guard clears once the fetch settles");
@@ -2468,7 +2488,7 @@ fn run_command_that_succeeds_reaches_finished_state_with_expected_output(cx: &mu
     let (view, cx) = open_app(cx, Some(repo));
     cx.run_until_parked();
 
-    cx.simulate_keystrokes("cmd-e");
+    cx.simulate_keystrokes(&ui::keystroke("cmd-e"));
     view.read_with(cx, |app, _| {
         assert!(
             matches!(
@@ -2480,7 +2500,7 @@ fn run_command_that_succeeds_reaches_finished_state_with_expected_output(cx: &mu
     });
 
     cx.simulate_input("echo hello");
-    cx.simulate_keystrokes("enter");
+    cx.simulate_keystrokes(&ui::keystroke("enter"));
     cx.run_until_parked();
     // The drain loop waits for streamed channel events on the background
     // executor. Advance the cooperative dispatcher so the subprocess and its
@@ -2521,9 +2541,9 @@ fn run_command_that_fails_is_presented_as_a_completed_run_not_an_error(cx: &mut 
     let (view, cx) = open_app(cx, Some(repo));
     cx.run_until_parked();
 
-    cx.simulate_keystrokes("cmd-e");
+    cx.simulate_keystrokes(&ui::keystroke("cmd-e"));
     cx.simulate_input("exit 3");
-    cx.simulate_keystrokes("enter");
+    cx.simulate_keystrokes(&ui::keystroke("enter"));
     cx.run_until_parked();
     cx.executor().advance_clock(Duration::from_secs(2));
 
@@ -2562,9 +2582,9 @@ fn recent_command_survives_closing_the_run_dialog(cx: &mut TestAppContext) {
     let (view, cx) = open_app(cx, Some(repo));
     cx.run_until_parked();
 
-    cx.simulate_keystrokes("cmd-e");
+    cx.simulate_keystrokes(&ui::keystroke("cmd-e"));
     cx.simulate_input("echo one");
-    cx.simulate_keystrokes("enter");
+    cx.simulate_keystrokes(&ui::keystroke("enter"));
     cx.run_until_parked();
     cx.executor().advance_clock(Duration::from_secs(2));
 
@@ -2572,7 +2592,7 @@ fn recent_command_survives_closing_the_run_dialog(cx: &mut TestAppContext) {
     // `WtmApp::prefs.recent_commands`, which outlives the dialog itself
     // (session state, not dialog state), so this must still show up after
     // reopening.
-    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes(&ui::keystroke("escape"));
     view.read_with(cx, |app, _| {
         assert!(app.run_command.is_none(), "escape closes the dialog");
     });
@@ -2651,7 +2671,7 @@ fn settings_terminal_field_escape_closes_and_typing_updates_prefs(cx: &mut TestA
         assert!(app.settings_open, "typing must not itself close the sheet");
     });
 
-    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes(&ui::keystroke("escape"));
     view.read_with(cx, |app, _| {
         assert!(
             !app.settings_open,
@@ -2769,9 +2789,9 @@ fn remove_missing_repos_via_palette_names_and_removes_the_entry(cx: &mut TestApp
         );
     });
 
-    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_keystrokes(&ui::keystroke("cmd-k"));
     cx.simulate_input("Missing");
-    cx.simulate_keystrokes("enter");
+    cx.simulate_keystrokes(&ui::keystroke("enter"));
     cx.run_until_parked();
 
     view.read_with(cx, |app, _| {
@@ -2847,7 +2867,7 @@ fn add_host_persists_and_selecting_it_scans_with_sizes(cx: &mut TestAppContext) 
             .roots
             .update(cx, |input, cx| input.set_value(roots.clone(), window, cx));
     });
-    cx.simulate_keystrokes("enter");
+    cx.simulate_keystrokes(&ui::keystroke("enter"));
 
     assert_eq!(
         remote::load_hosts(),
@@ -2888,9 +2908,9 @@ fn add_host_invalid_input_keeps_dialog_open(cx: &mut TestAppContext) {
     let (view, cx) = open_app(cx, Some(fx.open()));
     cx.run_until_parked();
 
-    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_keystrokes(&ui::keystroke("cmd-k"));
     cx.simulate_input("Add Host");
-    cx.simulate_keystrokes("enter");
+    cx.simulate_keystrokes(&ui::keystroke("enter"));
     view.read_with(cx, |app, _| {
         assert!(
             matches!(app.host_dialog, Some(HostDialog::Add(_))),
@@ -2907,7 +2927,7 @@ fn add_host_invalid_input_keeps_dialog_open(cx: &mut TestAppContext) {
             .destination
             .update(cx, |input, cx| input.set_value("-x", window, cx));
     });
-    cx.simulate_keystrokes("enter");
+    cx.simulate_keystrokes(&ui::keystroke("enter"));
 
     view.read_with(cx, |app, cx| {
         let Some(HostDialog::Add(state)) = &app.host_dialog else {
@@ -2998,7 +3018,7 @@ fn host_remove_selected_deletes_and_rescans(cx: &mut TestAppContext) {
         // Rows never select main; even if it were selected it is not offered.
         app.host.as_mut().unwrap().selected.insert(main.clone());
     });
-    cx.simulate_keystrokes("cmd-backspace");
+    cx.simulate_keystrokes(&ui::keystroke("cmd-backspace"));
 
     view.read_with(cx, |app, _| {
         assert_eq!(
@@ -3134,7 +3154,7 @@ fn host_view_keys_inert_and_ssh_failure_shown(cx: &mut TestAppContext) {
     view.update_in(cx, |app, _window, cx| app.select_host(fx.host(), cx));
     cx.run_until_parked();
 
-    cx.simulate_keystrokes("enter down cmd-e cmd-c");
+    cx.simulate_keystrokes(&ui::keystroke("enter down cmd-e cmd-c"));
     view.read_with(cx, |app, _| {
         assert!(!app.overlay_open(), "no dialog may open");
         assert!(app.selected.is_none() && app.rows.is_empty());
@@ -3143,7 +3163,7 @@ fn host_view_keys_inert_and_ssh_failure_shown(cx: &mut TestAppContext) {
     });
 
     let before = view.read_with(cx, |app, _| app.generation);
-    cx.simulate_keystrokes("cmd-r");
+    cx.simulate_keystrokes(&ui::keystroke("cmd-r"));
     assert_eq!(view.read_with(cx, |app, _| app.generation), before + 1);
     cx.run_until_parked();
 
@@ -3163,7 +3183,7 @@ fn host_view_keys_inert_and_ssh_failure_shown(cx: &mut TestAppContext) {
     view.update_in(cx, |app, _window, cx| {
         app.toggle_host_selection(feature.clone(), cx)
     });
-    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes(&ui::keystroke("escape"));
     view.read_with(cx, |app, _| {
         assert!(
             shown_host(app).selected.is_empty(),
@@ -3172,7 +3192,7 @@ fn host_view_keys_inert_and_ssh_failure_shown(cx: &mut TestAppContext) {
     });
 
     fx.fake_ssh("echo 'Permission denied (publickey).' >&2\nexit 255");
-    cx.simulate_keystrokes("cmd-r");
+    cx.simulate_keystrokes(&ui::keystroke("cmd-r"));
     cx.run_until_parked();
     view.read_with(cx, |app, _| {
         let shown = shown_host(app);
@@ -3216,7 +3236,7 @@ fn host_remove_respects_repo_protected_branches(cx: &mut TestAppContext) {
         app.toggle_host_selection(keep.clone(), cx);
         app.toggle_host_selection(other.clone(), cx);
     });
-    cx.simulate_keystrokes("cmd-backspace");
+    cx.simulate_keystrokes(&ui::keystroke("cmd-backspace"));
 
     view.read_with(cx, |app, _| {
         assert_eq!(
@@ -3254,7 +3274,7 @@ fn host_removal_stays_busy_after_leaving_and_returning(cx: &mut TestAppContext) 
     view.update_in(cx, |app, _window, cx| {
         app.toggle_host_selection(a.clone(), cx);
     });
-    cx.simulate_keystrokes("cmd-backspace");
+    cx.simulate_keystrokes(&ui::keystroke("cmd-backspace"));
     view.read_with(cx, |app, _| {
         assert!(matches!(app.host_dialog, Some(HostDialog::Confirm(_))));
     });
@@ -3472,7 +3492,7 @@ fn detail_panel_hidden_skips_loads_and_lru_cache_restores_synchronously(cx: &mut
         app.rows.iter().position(|r| r.is_main).unwrap()
     });
     view.update_in(cx, |app, _window, cx| app.select(feature_ix, cx));
-    cx.simulate_keystrokes("cmd-3");
+    cx.simulate_keystrokes(&ui::keystroke("cmd-3"));
     cx.run_until_parked();
     view.read_with(cx, |app, _| {
         assert!(matches!(app.changes, ChangesState::Loaded(_)));
@@ -3519,7 +3539,7 @@ fn file_browser_reuses_cached_status_map_across_expanded_directories(cx: &mut Te
             .unwrap()
     });
     view.update_in(cx, |app, _window, cx| app.select(feature_ix, cx));
-    cx.simulate_keystrokes("cmd-2");
+    cx.simulate_keystrokes(&ui::keystroke("cmd-2"));
     cx.run_until_parked();
 
     let ptr_before = view.read_with(cx, |app, _| {
@@ -3677,7 +3697,7 @@ fn host_remove_batches_multiple_repos_into_single_ssh_call(cx: &mut TestAppConte
         app.toggle_host_selection(wt_a.clone(), cx);
         app.toggle_host_selection(wt_b.clone(), cx);
     });
-    cx.simulate_keystrokes("cmd-backspace");
+    cx.simulate_keystrokes(&ui::keystroke("cmd-backspace"));
 
     // Reset counter right before confirming the multi-repo removal.
     let _ = std::fs::remove_file(&ssh_counter);
@@ -3755,7 +3775,7 @@ fn selecting_file_in_files_tab_slices_synchronously_from_loaded_changes(cx: &mut
     });
     view.update_in(cx, |app, _window, cx| app.select(feature_ix, cx));
     // Load Changes first.
-    cx.simulate_keystrokes("cmd-3");
+    cx.simulate_keystrokes(&ui::keystroke("cmd-3"));
     cx.run_until_parked();
 
     // Switch to Files and select `scratch.txt` WITHOUT parking: must slice
@@ -3795,7 +3815,7 @@ fn rapid_selection_on_files_tab_does_not_leave_cancelled_worktree_stuck_loading(
     cx.run_until_parked();
 
     // Open Files tab on worktree A (main) and let A finish loading.
-    cx.simulate_keystrokes("cmd-2");
+    cx.simulate_keystrokes(&ui::keystroke("cmd-2"));
     cx.run_until_parked();
 
     let (ix_b, ix_c) = view.read_with(cx, |app, _| {
@@ -3958,5 +3978,25 @@ fn full_reload_refreshes_cached_remote_urls_after_external_git_remote_change(
             Some("https://github.com/example/wtm-demo/tree/main"),
             "full reload must refresh cached remote_urls on OpenRepo"
         );
+    });
+}
+
+#[cfg(windows)]
+#[gpui::test]
+fn watcher_stays_paused_until_every_overlapping_removal_ends(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let repo = fx.open();
+    let (view, cx) = open_app(cx, Some(repo));
+    cx.run_until_parked();
+
+    view.update_in(cx, |app, _window, cx| {
+        app.pause_watch_for_removal();
+        app.pause_watch_for_removal();
+        app.resume_watch_after_removal(cx);
+        assert_eq!(app.watch_pauses, 1, "one removal is still running");
+        app.resume_watch_after_removal(cx);
+        assert_eq!(app.watch_pauses, 0);
+        app.resume_watch_after_removal(cx);
+        assert_eq!(app.watch_pauses, 0, "an unpaired resume must not underflow");
     });
 }

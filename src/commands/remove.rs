@@ -182,6 +182,9 @@ fn remove_worktree_inner(
 
 /// Is `path` (or a subdirectory of it) the current working directory?
 pub(crate) fn contains_cwd(path: &Path) -> bool {
+    if crate::platform::is_foreign_path(path) {
+        return false;
+    }
     let Ok(cwd) = std::env::current_dir() else {
         return false;
     };
@@ -233,5 +236,45 @@ mod tests {
             "GUI callers must be able to remove a worktree that happens to contain the process cwd",
         );
         assert!(!dest.exists());
+    }
+
+    /// Windows locks a process's working directory. A removal that is refused
+    /// for another reason must leave this process where it was.
+    #[cfg(windows)]
+    #[test]
+    fn refused_removal_keeps_the_process_cwd_on_windows() {
+        let _guard = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::TempDir::new().unwrap();
+        let main = tmp.path().join("main");
+        init_repo(&main);
+        let dest = tmp.path().join("wt-feat");
+        git(
+            &main,
+            &["worktree", "add", "-b", "feat", dest.to_str().unwrap()],
+        );
+        std::fs::write(dest.join("new.txt"), "uncommitted\n").unwrap();
+        let ctx = crate::repo::discover(Some(&main)).unwrap();
+        let target = worktree::find(&ctx, "feat").unwrap();
+
+        let _restore = RestoreCwd(std::env::current_dir().unwrap());
+        std::env::set_current_dir(&dest).unwrap();
+        let err = remove_worktree(&ctx, &target, false, true).unwrap_err();
+        assert!(matches!(err, Error::Dirty { .. }), "{err}");
+        assert!(
+            contains_cwd(&dest),
+            "a refused removal must not move the cwd"
+        );
+        assert!(dest.join("new.txt").is_file());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn contains_cwd_is_false_for_foreign_paths() {
+        let _guard = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cwd = crate::platform::canonicalize(&std::env::current_dir().unwrap()).unwrap();
+        let cwd_s = cwd.to_string_lossy();
+        let foreign_cwd = cwd_s.get(2..).unwrap().replace('\\', "/");
+        assert!(!contains_cwd(Path::new("/")));
+        assert!(!contains_cwd(Path::new(&foreign_cwd)));
     }
 }

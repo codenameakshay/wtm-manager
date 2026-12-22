@@ -181,7 +181,7 @@ fn resolve_global_excludes_path(configured: Option<&Path>) -> Option<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(xdg).join("git").join("ignore"));
     }
-    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+    let home = crate::platform::home_env().filter(|v| !v.is_empty())?;
     Some(
         PathBuf::from(home)
             .join(".config")

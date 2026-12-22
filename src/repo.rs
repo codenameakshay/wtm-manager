@@ -58,7 +58,14 @@ pub(crate) fn discover_with_current_root(
     match discover_fast_path(&start_path, current_euid()) {
         FastDiscover::Found(ctx, cur) => Ok((ctx, cur)),
         FastDiscover::NotFound => Err(Error::RepoNotFound(start_path)),
-        FastDiscover::Fallback => discover_via_git2(&start_path),
+        FastDiscover::Fallback => {
+            // libgit2 walks up from the path as written, which misses the
+            // repository behind a symlinked directory. The fast path resolves
+            // that itself, but on Windows it always falls back.
+            #[cfg(windows)]
+            let start_path = canonicalize_lossy(&start_path);
+            discover_via_git2(&start_path)
+        }
     }
 }
 
@@ -69,7 +76,7 @@ enum FastDiscover {
 }
 
 fn discover_fast_path(start_path: &Path, expected_uid: u32) -> FastDiscover {
-    let Ok(canon_start) = std::fs::canonicalize(start_path) else {
+    let Ok(canon_start) = crate::platform::canonicalize(start_path) else {
         return FastDiscover::Fallback;
     };
     if !canon_start.is_dir() {
@@ -312,6 +319,9 @@ pub(crate) fn parse_gitdir_file(dot_git: &Path, worktree_dir: &Path) -> Option<P
 
 /// Read `<gitdir>/commondir`, resolving relative paths against `gitdir`.
 pub(crate) fn read_commondir(gitdir: &Path) -> Option<PathBuf> {
+    if crate::platform::is_foreign_path(gitdir) {
+        return None;
+    }
     let content = std::fs::read_to_string(gitdir.join("commondir")).ok()?;
     let raw = content.trim();
     if raw.is_empty() {
@@ -321,19 +331,92 @@ pub(crate) fn read_commondir(gitdir: &Path) -> Option<PathBuf> {
 }
 
 pub(crate) fn resolve_relative(base: &Path, target: &str) -> PathBuf {
-    let path = Path::new(target);
-    if path.is_absolute() {
-        path.to_path_buf()
+    let path = crate::platform::native_path(target);
+    if path.is_absolute() || crate::platform::is_foreign_path(&path) {
+        path
     } else {
         base.join(path)
     }
+}
+
+/// Parse `<git_dir>/worktrees/<name>/gitdir`, resolving relative paths against
+/// `entry_dir`. On Windows, a relative path that climbs past `entry_dir`'s
+/// root (written by Linux/WSL with `worktree.useRelativePaths = true`) is
+/// returned as a foreign `/...` path.
+pub(crate) fn parse_worktree_gitdir(entry_dir: &Path, content: &str) -> Option<PathBuf> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw = crate::platform::native_path(trimmed);
+    if raw.is_absolute() || crate::platform::is_foreign_path(&raw) {
+        return Some(raw);
+    }
+    #[cfg(windows)]
+    if let Some(foreign) = relative_escaping_root_as_foreign(entry_dir, &raw) {
+        return Some(foreign);
+    }
+    Some(crate::template::normalize(&entry_dir.join(raw)))
+}
+
+#[cfg(windows)]
+fn relative_escaping_root_as_foreign(entry_dir: &Path, rel: &Path) -> Option<PathBuf> {
+    use std::ffi::{OsStr, OsString};
+    use std::path::Component;
+
+    if !entry_dir.is_absolute() {
+        return None;
+    }
+    let mut depth: usize = 0;
+    for comp in entry_dir.components() {
+        match comp {
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    let mut escaped = false;
+    let mut tail: Vec<&OsStr> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !tail.is_empty() {
+                    tail.pop();
+                } else if depth > 0 {
+                    depth -= 1;
+                } else {
+                    escaped = true;
+                }
+            }
+            Component::Normal(seg) => {
+                if escaped {
+                    tail.push(seg);
+                } else {
+                    depth += 1;
+                }
+            }
+            _ => return None,
+        }
+    }
+    if !escaped {
+        return None;
+    }
+    let mut out = OsString::from("/");
+    for (i, seg) in tail.iter().enumerate() {
+        if i > 0 {
+            out.push("/");
+        }
+        out.push(seg);
+    }
+    Some(PathBuf::from(out))
 }
 
 /// Canonicalize when possible (resolves macOS `/tmp` vs `/private/tmp`,
 /// symlinks, and `..` segments); returns the path unchanged when the file
 /// does not exist or canonicalization fails.
 pub fn canonicalize_lossy(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    crate::platform::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 #[cfg(test)]
@@ -349,9 +432,12 @@ mod tests {
         init_repo(&main);
 
         let ctx = discover(Some(&main)).unwrap();
-        let canon = fs::canonicalize(&main).unwrap();
+        let canon = crate::platform::canonicalize(&main).unwrap();
         assert_eq!(ctx.main_root, canon);
-        assert_eq!(ctx.git_dir, fs::canonicalize(main.join(".git")).unwrap());
+        assert_eq!(
+            ctx.git_dir,
+            crate::platform::canonicalize(&main.join(".git")).unwrap()
+        );
         assert_eq!(ctx.repo_name, "main");
         ctx.open_main().unwrap();
     }
@@ -365,7 +451,7 @@ mod tests {
         fs::create_dir_all(&sub).unwrap();
 
         let ctx = discover(Some(&sub)).unwrap();
-        assert_eq!(ctx.main_root, fs::canonicalize(&main).unwrap());
+        assert_eq!(ctx.main_root, crate::platform::canonicalize(&main).unwrap());
     }
 
     #[test]
@@ -381,15 +467,18 @@ mod tests {
 
         // From the worktree root.
         let ctx = discover(Some(&wt)).unwrap();
-        assert_eq!(ctx.main_root, fs::canonicalize(&main).unwrap());
+        assert_eq!(ctx.main_root, crate::platform::canonicalize(&main).unwrap());
         assert_eq!(ctx.repo_name, "main");
-        assert_eq!(ctx.git_dir, fs::canonicalize(main.join(".git")).unwrap());
+        assert_eq!(
+            ctx.git_dir,
+            crate::platform::canonicalize(&main.join(".git")).unwrap()
+        );
 
         // From a subdirectory inside the worktree.
         let sub = wt.join("nested").join("dir");
         fs::create_dir_all(&sub).unwrap();
         let ctx = discover(Some(&sub)).unwrap();
-        assert_eq!(ctx.main_root, fs::canonicalize(&main).unwrap());
+        assert_eq!(ctx.main_root, crate::platform::canonicalize(&main).unwrap());
     }
 
     #[test]
@@ -415,7 +504,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let main = tmp.path().join("main");
         init_repo(&main);
-        let canon_main = fs::canonicalize(&main).unwrap();
+        let canon_main = crate::platform::canonicalize(&main).unwrap();
 
         let (ctx, cur) = discover_with_current_root(Some(&main)).unwrap();
         assert_eq!(ctx.main_root, canon_main);
@@ -429,7 +518,7 @@ mod tests {
         );
         let sub = wt.join("a").join("b");
         fs::create_dir_all(&sub).unwrap();
-        let canon_wt = fs::canonicalize(&wt).unwrap();
+        let canon_wt = crate::platform::canonicalize(&wt).unwrap();
 
         let (ctx, cur) = discover_with_current_root(Some(&sub)).unwrap();
         assert_eq!(ctx.main_root, canon_main);
@@ -443,7 +532,7 @@ mod tests {
         );
         let nested_sub = nested.join("deep");
         fs::create_dir_all(&nested_sub).unwrap();
-        let canon_nested = fs::canonicalize(&nested).unwrap();
+        let canon_nested = crate::platform::canonicalize(&nested).unwrap();
 
         let (ctx, cur) = discover_with_current_root(Some(&nested_sub)).unwrap();
         assert_eq!(ctx.main_root, canon_main);
@@ -451,7 +540,10 @@ mod tests {
 
         // Symlink pointing into a linked worktree subdir resolves cleanly.
         let link = tmp.path().join("sym-sub");
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&sub, &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&sub, &link).unwrap();
         let (ctx, cur) = discover_with_current_root(Some(&link)).unwrap();
         assert_eq!(ctx.main_root, canon_main);
         assert_eq!(cur.as_deref(), Some(canon_wt.as_path()));
@@ -487,6 +579,9 @@ mod tests {
         assert!(matches!(err, Error::RepoNotFound(_)), "got: {err}");
     }
 
+    // Windows has no owner-uid check: the fast path always defers to libgit2
+    // there, so the uid-based expectations only exist on Unix.
+    #[cfg(unix)]
     #[test]
     fn fast_path_rejects_uid_mismatch_and_triggers_fallback() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -553,5 +648,59 @@ mod tests {
             discover_fast_path(&main, current_euid()),
             FastDiscover::Fallback
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_relative_and_commondir_preserve_foreign_paths() {
+        let base = Path::new(r"C:\work\wt");
+        let resolved = resolve_relative(base, "/home/me/repo/.git/worktrees/wt");
+        assert_eq!(resolved.as_os_str(), "/home/me/repo/.git/worktrees/wt");
+        assert!(crate::platform::is_foreign_path(&resolved));
+
+        // Even when the drive-relative counterpart exists on Windows,
+        // `read_commondir` must not read it for a foreign path.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = crate::platform::canonicalize(tmp.path()).unwrap();
+        fs::write(dir.join("commondir"), "../..\n").unwrap();
+        let s = dir.to_string_lossy();
+        let foreign = s.get(2..).unwrap().replace('\\', "/");
+        assert!(crate::platform::is_foreign_path(Path::new(&foreign)));
+        assert_eq!(read_commondir(Path::new(&foreign)), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parse_worktree_gitdir_handles_relative_unc_whitespace_and_empty() {
+        let entry_dir = Path::new(r"C:\Users\me\repo\.git\worktrees\wt");
+
+        // Normal relative path stays local (no false positive).
+        assert_eq!(
+            parse_worktree_gitdir(entry_dir, "../../../../wt/.git\n"),
+            Some(PathBuf::from(r"C:\Users\me\wt\.git"))
+        );
+        // Reaching the drive root exactly (6 `..` from depth 6) stays local.
+        assert_eq!(
+            parse_worktree_gitdir(entry_dir, "../../../../../../wt/.git\n"),
+            Some(PathBuf::from(r"C:\wt\.git"))
+        );
+        // Climbing past the drive root (WSL `useRelativePaths` from `/mnt/c/...`
+        // to `/home/...`) becomes a foreign path.
+        assert_eq!(
+            parse_worktree_gitdir(entry_dir, "../../../../../../../../home/me/wt/.git\n"),
+            Some(PathBuf::from("/home/me/wt/.git"))
+        );
+        // UNC path as git writes it stays local with native separators.
+        assert_eq!(
+            parse_worktree_gitdir(entry_dir, "//server/share/wt/.git\r\n"),
+            Some(PathBuf::from(r"\\server\share\wt\.git"))
+        );
+        // Trailing whitespace around a foreign path is trimmed; empty files are None.
+        assert_eq!(
+            parse_worktree_gitdir(entry_dir, "/home/me/wt/.git   \r\n"),
+            Some(PathBuf::from("/home/me/wt/.git"))
+        );
+        assert_eq!(parse_worktree_gitdir(entry_dir, ""), None);
+        assert_eq!(parse_worktree_gitdir(entry_dir, "   \r\n"), None);
     }
 }

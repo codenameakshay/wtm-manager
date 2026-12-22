@@ -138,14 +138,14 @@ fn write_json<W: Write>(writer: &mut W, value: &impl serde::Serialize) {
     let _ = writer.write_all(b"\n");
 }
 
-/// Replace a leading `$HOME` prefix with `~`.
+/// Replace a leading `$HOME` prefix with `~`, using the platform's separator.
 pub fn abbreviate_path(path: &Path, home: Option<&Path>) -> String {
     if let Some(home) = home {
         if let Ok(rest) = path.strip_prefix(home) {
             return if rest.as_os_str().is_empty() {
                 "~".to_string()
             } else {
-                format!("~/{}", rest.display())
+                format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display())
             };
         }
     }
@@ -162,7 +162,7 @@ fn ahead_behind_cell(info: &WorktreeInfo) -> Cell {
             (Some(a), Some(b)) => Cell::new(format!("↑{a} ↓{b}")).fg(Color::Cyan),
             _ => Cell::new("-"),
         },
-        None if info.is_missing => Cell::new("-"),
+        None if info.is_missing || crate::platform::is_foreign_path(&info.path) => Cell::new("-"),
         None => Cell::new("unavailable").fg(Color::Red),
     }
 }
@@ -171,7 +171,7 @@ fn ahead_behind_cell(info: &WorktreeInfo) -> Cell {
 /// most significant badge (missing > dirty > prunable > locked > merged);
 /// comfy-table styles per cell, not per word.
 fn status_cell(info: &WorktreeInfo) -> Cell {
-    if info.status.is_none() && !info.is_missing {
+    if info.status.is_none() && !info.is_missing && !crate::platform::is_foreign_path(&info.path) {
         return Cell::new("unavailable").fg(Color::Red);
     }
     let mut badges = [""; 5];
@@ -277,9 +277,18 @@ mod tests {
     #[test]
     fn abbreviates_home_prefix() {
         let home = PathBuf::from("/Users/me");
+        let sep = std::path::MAIN_SEPARATOR;
         assert_eq!(
-            abbreviate_path(Path::new("/Users/me/dev/x"), Some(&home)),
-            "~/dev/x"
+            abbreviate_path(&home.join("dev").join("x"), Some(&home)),
+            format!("~{sep}dev{sep}x")
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            abbreviate_path(
+                Path::new(r"C:\Users\me\AppData\Local\x"),
+                Some(Path::new(r"C:\Users\me"))
+            ),
+            r"~\AppData\Local\x"
         );
         assert_eq!(abbreviate_path(Path::new("/Users/me"), Some(&home)), "~");
         assert_eq!(
@@ -382,5 +391,25 @@ mod tests {
         write_json(&mut json_buf, &items);
         let json_str = String::from_utf8(json_buf).unwrap();
         assert_eq!(json_str, format!("{}\n", render_json(&items)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn table_shows_locked_not_unavailable_for_foreign_worktree() {
+        let mut foreign = info("wt-linux", Some("wt-linux"), false);
+        foreign.path = PathBuf::from("/home/me/wt-linux");
+        foreign.is_locked = true;
+        foreign.lock_reason = Some(crate::platform::FOREIGN_LOCK_REASON.to_string());
+        foreign.status = None;
+
+        let rendered = render_table(&[foreign], false, true);
+        assert!(
+            rendered.contains("locked"),
+            "foreign worktree must show locked badge:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("unavailable"),
+            "foreign worktree must not show unavailable:\n{rendered}"
+        );
     }
 }

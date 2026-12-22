@@ -77,6 +77,46 @@ unset _wtm_comp_dir _wtm_comp_file _wtm_bin"#;
 const BASH_COMPLETIONS: &str = r#"# Completions.
 eval "$(command wtm completions bash)""#;
 
+/// The PowerShell version of [`WRAPPER`]. Works in Windows PowerShell 5.1 and
+/// PowerShell 7.
+#[cfg(windows)]
+const POWERSHELL_WRAPPER: &str = r#"function wtm {
+  $wtmExe = (Get-Command wtm -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+  $wtmCmd = ''
+  $wtmSkip = $false
+  foreach ($wtmArg in $args) {
+    if ($wtmSkip) { $wtmSkip = $false; continue }
+    $wtmArg = [string]$wtmArg
+    if ($wtmArg -cin '-C', '--repo', '--color') { $wtmSkip = $true; continue }
+    if ($wtmArg -cin '-v', '--verbose', '-q', '--quiet' -or $wtmArg -cmatch '^(-C.|--repo=|--color=)') { continue }
+    if ($wtmArg -cin '-h', '--help', '-V', '--version' -or -not $wtmArg.StartsWith('-')) { $wtmCmd = $wtmArg }
+    break
+  }
+  if ($wtmCmd -cin 'list', 'ls', 'path', 'remove', 'rm', 'prune', 'clean', 'fetch', 'host', 'config', 'open', 'app', 'gui', 'init', 'completions', 'help', '-h', '--help', '-V', '--version') {
+    & $wtmExe @args
+    return
+  }
+  $wtmCdFile = Join-Path ([IO.Path]::GetTempPath()) ('wtm-cd.' + [guid]::NewGuid().ToString('N'))
+  [IO.File]::WriteAllText($wtmCdFile, '')
+  $wtmSaved = $env:WTM_CD_FILE
+  try {
+    $env:WTM_CD_FILE = $wtmCdFile
+    & $wtmExe @args
+    if ($LASTEXITCODE -eq 0) {
+      $wtmTarget = [IO.File]::ReadAllText($wtmCdFile)
+      if ($wtmTarget.EndsWith('.')) {
+        Set-Location -LiteralPath $wtmTarget.Substring(0, $wtmTarget.Length - 1)
+      }
+    }
+  } finally {
+    $env:WTM_CD_FILE = $wtmSaved
+    Remove-Item -LiteralPath $wtmCdFile -Force -ErrorAction SilentlyContinue
+  }
+}
+
+# Completions.
+& (Get-Command wtm -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source completions powershell | Out-String | Invoke-Expression"#;
+
 /// Print the shell wrapper and completion setup for `args.shell`.
 pub fn run(args: &InitArgs, _global: &GlobalArgs) -> Result<()> {
     match args.shell {
@@ -93,6 +133,12 @@ pub fn run(args: &InitArgs, _global: &GlobalArgs) -> Result<()> {
             println!("{WRAPPER}");
             println!();
             println!("{BASH_COMPLETIONS}");
+        }
+        #[cfg(windows)]
+        ShellKind::PowerShell => {
+            println!("# wtm shell integration (PowerShell).");
+            println!("# Add to $PROFILE:  wtm init powershell | Out-String | Invoke-Expression");
+            println!("{POWERSHELL_WRAPPER}");
         }
         ShellKind::Fish => {
             return Err(Error::Other(

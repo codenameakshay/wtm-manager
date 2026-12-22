@@ -454,6 +454,32 @@ impl WtmApp {
         .detach();
     }
 
+    /// Stop the watcher before a worktree is removed. Only Windows needs it:
+    /// a directory watch there blocks deleting that directory, so `wtm` could
+    /// not remove a worktree the app was watching. Other platforms do nothing.
+    /// Pair with [`Self::resume_watch_after_removal`] when the removal ends.
+    pub(super) fn pause_watch_for_removal(&mut self) {
+        if !cfg!(windows) {
+            return;
+        }
+        self.watch_pauses += 1;
+        self.watcher = None;
+        self.watched = None;
+    }
+
+    /// Re-arm the watcher on the worktrees that are left, once every removal
+    /// that paused it has finished. A single remove can end while a bulk
+    /// remove is still deleting.
+    pub(super) fn resume_watch_after_removal(&mut self, cx: &mut Context<Self>) {
+        if !cfg!(windows) {
+            return;
+        }
+        self.watch_pauses = self.watch_pauses.saturating_sub(1);
+        if self.watch_pauses == 0 {
+            self.sync_watcher(cx);
+        }
+    }
+
     /// (Re)target the zero-crawl watcher on a background thread whenever the
     /// active repository or its worktree set changes.
     fn sync_watcher(&mut self, cx: &mut Context<Self>) {
@@ -462,6 +488,12 @@ impl WtmApp {
             self.watched = None;
             return;
         };
+
+        if self.watch_pauses > 0 {
+            self.watcher = None;
+            self.watched = None;
+            return;
+        }
 
         #[cfg(test)]
         if crate::watcher::DISABLED_FOR_TESTS.load(Ordering::Relaxed) {
@@ -473,6 +505,7 @@ impl WtmApp {
         let mut worktrees: Vec<(String, PathBuf)> = self
             .rows
             .iter()
+            .filter(|row| wtm::platform::ensure_local(&row.path).is_ok())
             .map(|row| (row.name.clone(), row.path.clone()))
             .collect();
         worktrees.sort();

@@ -18,7 +18,6 @@ mod view;
 use std::collections::VecDeque;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
@@ -120,6 +119,12 @@ pub fn run(global: &GlobalArgs) -> Result<()> {
     if let Some(path) = result? {
         if !cdfile::request(&path)? {
             println!("{}", path.display());
+            #[cfg(windows)]
+            eprintln!(
+                "hint: add `wtm init powershell | Out-String | Invoke-Expression` to your \
+                 $PROFILE to cd automatically"
+            );
+            #[cfg(not(windows))]
             eprintln!(
                 "hint: install the shell wrapper with `eval \"$(command wtm init zsh)\"` \
                  (or bash) to cd automatically"
@@ -357,7 +362,7 @@ fn run_effect(
         }
         Effect::RunCommand { path, command } => {
             let status = suspended_wait_key(terminal, || {
-                Command::new("sh")
+                crate::platform::shell()
                     .arg("-c")
                     .arg(&command)
                     .current_dir(&path)

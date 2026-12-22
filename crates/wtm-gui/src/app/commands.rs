@@ -297,7 +297,7 @@ impl WtmApp {
             MenuItem::action("run-command", "Run Command…").shortcut("⌘E"),
             MenuItem::action("open-terminal", "Open in Terminal").shortcut("⌘⇧T"),
             self.open_remote_menu_item(&info),
-            MenuItem::action("reveal-finder", "Reveal in Finder").shortcut("⌘⇧R"),
+            MenuItem::action("reveal-finder", ui::REVEAL_LABEL).shortcut("⌘⇧R"),
             MenuItem::action("copy-path", "Copy Path")
                 .icon(icons::COPY)
                 .shortcut("⌘C"),
@@ -381,7 +381,7 @@ impl WtmApp {
 
         let items = vec![
             MenuItem::action("open", "Open").icon(icons::FOLDER),
-            MenuItem::action("reveal-finder", "Reveal in Finder"),
+            MenuItem::action("reveal-finder", ui::REVEAL_LABEL),
             MenuItem::action("copy-path", "Copy Path").icon(icons::COPY),
             MenuItem::separator(),
             // "from Sidebar" is deliberate: this only forgets the registry
@@ -885,7 +885,11 @@ impl WtmApp {
             path,
             data::reveal_in_finder,
             None,
-            "could not reveal in Finder",
+            if cfg!(windows) {
+                "could not show in File Explorer"
+            } else {
+                "could not reveal in Finder"
+            },
             cx,
         );
     }

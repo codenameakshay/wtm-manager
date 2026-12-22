@@ -252,6 +252,10 @@ pub struct WtmApp {
     /// from "retarget needed" without recreating OS watch descriptors on every
     /// reload.
     watched: Option<WatchTarget>,
+    /// How many worktree removals are running on Windows. A directory watch
+    /// holds a handle that blocks deleting the directory, so the watcher stays
+    /// down until the last one ends. See `WtmApp::pause_watch_for_removal`.
+    watch_pauses: usize,
     /// Whether the window is currently active. Filesystem changes received
     /// while inactive only mark the repository stale; becoming active
     /// performs one refresh (subject to a short cooldown when not stale).
@@ -550,6 +554,7 @@ impl WtmApp {
             pending_select: None,
             watcher: None,
             watched: None,
+            watch_pauses: 0,
             window_active: window.is_window_active(),
             repository_stale: false,
             last_reload_at: None,

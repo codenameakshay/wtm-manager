@@ -5,8 +5,8 @@
 //! natively in `src/gitfast/` with automatic `git2`/`gitcmd` fallback; any
 //! spawned `git` process remains strictly confined to `src/gitcmd.rs`.
 
-#[cfg(not(unix))]
-compile_error!("wtm supports macOS and Linux only");
+#[cfg(not(any(unix, windows)))]
+compile_error!("wtm supports macOS, Linux, and Windows only");
 
 pub mod cdfile;
 pub mod cli;
@@ -18,6 +18,7 @@ pub mod gitcmd;
 pub(crate) mod gitfast;
 pub mod model;
 pub mod output;
+pub mod platform;
 pub mod registry;
 pub mod remote;
 pub mod repo;
