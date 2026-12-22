@@ -42,9 +42,9 @@ shell installer as above.
 
 `skills/wtm/scripts/install.sh` automates the available installation paths
 (detection, install, and shell integration) — prefer running it over doing
-these steps by hand. On Windows, run `skills/wtm/scripts/install.ps1` with
-`powershell -ExecutionPolicy Bypass -File` instead. After installing, verify
-with `wtm --version`.
+these steps by hand. On Windows, run `skills/wtm/scripts/install.ps1` with the
+PowerShell you use (`pwsh` or `powershell`) and `-ExecutionPolicy Bypass -File`
+instead. After installing, verify with `wtm --version`.
 
 ### Shell integration
 

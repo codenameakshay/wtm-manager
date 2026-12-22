@@ -9,11 +9,18 @@
     on PATH) or the prebuilt-binary installer. Then offers to add
     `wtm init powershell` to your PowerShell profile. Idempotent.
 
+    Windows PowerShell 5.1 (`powershell`) and PowerShell 7 (`pwsh`) have
+    separate profiles. Run this with the one you use: only its profile is
+    changed.
+
     See ../reference.md for the full command reference.
 
 .PARAMETER Yes
     Skip the shell-integration confirmation and add it non-interactively.
     Still idempotent: skipped when the profile already mentions wtm.
+
+.EXAMPLE
+    pwsh -ExecutionPolicy Bypass -File skills\wtm\scripts\install.ps1 -Yes
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File skills\wtm\scripts\install.ps1 -Yes
@@ -29,7 +36,7 @@ $ErrorActionPreference = 'Stop'
 function Update-SessionPath {
     $machine = [Environment]::GetEnvironmentVariable('Path', 'Machine')
     $user = [Environment]::GetEnvironmentVariable('Path', 'User')
-    $env:Path = (@($machine, $user) | Where-Object { $_ }) -join ';'
+    $env:Path = (@($env:Path, $machine, $user) | Where-Object { $_ }) -join ';'
 }
 
 function Test-Command([string]$Name) {
