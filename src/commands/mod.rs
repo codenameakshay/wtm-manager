@@ -81,6 +81,9 @@ fn launch_app(global: &GlobalArgs) -> Result<()> {
         "the wtm desktop app is not installed (expected WTM.app in /Applications or \
          ~/Applications, or a `wtm-gui` binary next to `wtm` or on PATH); run `wtm tui` \
          for the terminal UI"
+    } else if cfg!(windows) {
+        "the wtm desktop app is not installed (expected `wtm-gui.exe` next to `wtm.exe`, in \
+         %LOCALAPPDATA%\\Programs\\wtm, or on PATH); run `wtm tui` for the terminal UI"
     } else {
         "the wtm desktop app is not installed (expected a `wtm-gui` binary next to `wtm`, \
          in ~/.local/bin, /usr/local/bin, /usr/bin, or on PATH); run `wtm tui` for the \
@@ -145,15 +148,52 @@ pub(crate) fn pick(items: &[WorktreeInfo], command: &str) -> Result<WorktreeInfo
     }
 }
 
+/// RAII guard that points this process's stdout handle at stderr for its
+/// lifetime. Rust looks the handle up on every write, so swapping it is enough.
+#[cfg(windows)]
+struct StdoutToStderrGuard {
+    saved_stdout: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl StdoutToStderrGuard {
+    fn new() -> Result<Self> {
+        use windows_sys::Win32::System::Console::{
+            GetStdHandle, SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+        };
+        let _ = std::io::stdout().flush();
+        // SAFETY: only swaps which existing handle stdout refers to.
+        unsafe {
+            let saved_stdout = GetStdHandle(STD_OUTPUT_HANDLE);
+            if SetStdHandle(STD_OUTPUT_HANDLE, GetStdHandle(STD_ERROR_HANDLE)) == 0 {
+                return Err(Error::Io(std::io::Error::last_os_error()));
+            }
+            Ok(Self { saved_stdout })
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for StdoutToStderrGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Console::{SetStdHandle, STD_OUTPUT_HANDLE};
+        let _ = std::io::stdout().flush();
+        // SAFETY: restores the handle saved in `new`.
+        unsafe { SetStdHandle(STD_OUTPUT_HANDLE, self.saved_stdout) };
+    }
+}
+
 /// RAII guard that redirects fd 1 (stdout) to fd 2 (stderr) for its lifetime.
 ///
 /// `dup(1)` saves the real stdout, `dup2(2, 1)` points fd 1 at stderr, and
 /// `Drop` restores + closes the saved descriptor — including on early return
 /// or error, which is the point of doing this via RAII.
+#[cfg(unix)]
 struct StdoutToStderrGuard {
     saved_stdout: libc::c_int,
 }
 
+#[cfg(unix)]
 impl StdoutToStderrGuard {
     fn new() -> Result<Self> {
         // Flush Rust-level buffers before touching the underlying fd.
@@ -172,6 +212,7 @@ impl StdoutToStderrGuard {
     }
 }
 
+#[cfg(unix)]
 impl Drop for StdoutToStderrGuard {
     fn drop(&mut self) {
         // Flush anything the prompt buffered for "stdout" (now stderr).

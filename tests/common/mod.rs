@@ -102,7 +102,7 @@ impl TestRepo {
         let tmp = TempDir::new().expect("create tempdir");
         // Canonicalize up front so every derived path compares equal on
         // macOS (/tmp vs /private/tmp).
-        let base = tmp.path().canonicalize().expect("canonicalize tempdir");
+        let base = canon(tmp.path());
         let home = base.join("home");
         let wtm_config = base.join("wtm-config");
         let root = base.join("repo");
@@ -263,7 +263,7 @@ impl TestRepo {
 /// /tmp-vs-/private/tmp means both sides of a comparison must go through
 /// this).
 pub fn canon(path: &Path) -> PathBuf {
-    path.canonicalize()
+    wtm::platform::canonicalize(path)
         .unwrap_or_else(|err| panic!("canonicalize {}: {err}", path.display()))
 }
 
@@ -288,7 +288,27 @@ pub fn stdout_str(assert: &assert_cmd::assert::Assert) -> String {
     String::from_utf8(assert.get_output().stdout.clone()).expect("stdout is UTF-8")
 }
 
+/// Write a POSIX shell script at `path` that can be run as `path`. Windows
+/// cannot start scripts directly, so `<path>.cmd` runs it through git's `sh`.
+#[cfg(windows)]
+pub fn write_executable_script(path: &Path, contents: &str) {
+    fs::write(path, contents).expect("write script");
+    let shell = wtm::platform::shell();
+    let mut launcher = path.as_os_str().to_os_string();
+    launcher.push(".cmd");
+    fs::write(
+        launcher,
+        format!(
+            "@\"{}\" \"{}\" %*\r\n",
+            shell.get_program().to_string_lossy(),
+            path.display()
+        ),
+    )
+    .expect("write script launcher");
+}
+
 /// Write an executable POSIX shell script (mode 0o755) at `path`.
+#[cfg(unix)]
 pub fn write_executable_script(path: &Path, contents: &str) {
     use std::os::unix::fs::PermissionsExt;
     fs::write(path, contents).expect("write script");

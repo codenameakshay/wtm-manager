@@ -286,6 +286,10 @@ pub enum ShellKind {
     Bash,
     /// Fish shell. Completions only — `wtm init fish` has no cd wrapper.
     Fish,
+    /// PowerShell 5.1 and later.
+    #[cfg(windows)]
+    #[value(name = "powershell", alias = "pwsh")]
+    PowerShell,
 }
 
 impl ShellKind {
@@ -295,6 +299,8 @@ impl ShellKind {
             ShellKind::Zsh => clap_complete::Shell::Zsh,
             ShellKind::Bash => clap_complete::Shell::Bash,
             ShellKind::Fish => clap_complete::Shell::Fish,
+            #[cfg(windows)]
+            ShellKind::PowerShell => clap_complete::Shell::PowerShell,
         }
     }
 }

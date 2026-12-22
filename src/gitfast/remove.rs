@@ -14,16 +14,22 @@
 //!   extensions, or custom `gc.worktreePruneExpire`.
 
 use std::collections::HashSet;
-use std::ffi::{CStr, CString, OsStr};
+use std::ffi::OsStr;
+#[cfg(unix)]
+use std::ffi::{CStr, CString};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::JoinHandle;
 
+#[cfg(unix)]
 use rayon::prelude::*;
 
 use super::config::{ends_with_unescaped_backslash, parse_section_header, RepoConfig};
@@ -267,6 +273,31 @@ fn remove_worktree_core(
                 }
             };
         }
+    }
+
+    // Windows cannot delete files that another process holds open, so deleting
+    // in place could stop halfway through a worktree. It also refuses to move
+    // a directory with open files inside, so moving it aside first proves the
+    // whole tree can go before anything is deleted.
+    #[cfg(windows)]
+    match stage_with_retry(target.path) {
+        Some(staged_dir) => {
+            remove_admin_dir_fast(&admin_dir)?;
+            if cleanup_empty_worktrees_dir {
+                try_remove_empty_worktrees_dir(&ctx.git_dir);
+            }
+            // Leftovers are retried by `cleanup_stale_reap_dirs`.
+            let _ = remove_tree_fast_opts(&staged_dir, parallel_subdirs, UnlinkGate::Foreground);
+            return Ok(None);
+        }
+        None if !force => {
+            return Err(Error::Other(format!(
+                "cannot remove worktree '{}': {} is in use by another program (an editor, terminal, or build may be open in it); close it and try again. Nothing was deleted",
+                target.display_name,
+                target.path.display()
+            )));
+        }
+        None => {}
     }
 
     // Synchronous parallel unlink: remove working tree FIRST, then admin dir.
@@ -572,9 +603,9 @@ fn parse_gitdir_target(admin_dir: &Path, content: &str) -> Option<PathBuf> {
     if trimmed.is_empty() {
         return None;
     }
-    let raw = Path::new(trimmed);
+    let raw = crate::platform::native_path(trimmed);
     if raw.is_absolute() {
-        Some(raw.to_path_buf())
+        Some(raw)
     } else {
         Some(crate::template::normalize(&admin_dir.join(raw)))
     }
@@ -585,7 +616,7 @@ fn parse_gitdir_target(admin_dir: &Path, content: &str) -> Option<PathBuf> {
 /// Ensures `/tmp/...` and `/private/tmp/...` compare equal even for missing
 /// worktree directories on macOS.
 fn normalize_for_compare(path: &Path) -> PathBuf {
-    if let Ok(canon) = fs::canonicalize(path) {
+    if let Ok(canon) = crate::platform::canonicalize(path) {
         return canon;
     }
     let mut cur = path;
@@ -594,7 +625,7 @@ fn normalize_for_compare(path: &Path) -> PathBuf {
         if let Some(name) = cur.file_name() {
             suffix.push(name);
         }
-        if let Ok(canon_parent) = fs::canonicalize(parent) {
+        if let Ok(canon_parent) = crate::platform::canonicalize(parent) {
             let mut out = canon_parent;
             for part in suffix.into_iter().rev() {
                 out.push(part);
@@ -778,12 +809,7 @@ fn cleanup_stale_reap_dirs(parent: &Path, current_pid: u32) {
         if pid == 0 || pid == current_pid {
             continue;
         }
-        let Ok(pid_t) = libc::pid_t::try_from(pid) else {
-            continue;
-        };
-        // SAFETY: `kill(pid, 0)` only probes process existence without sending a signal.
-        let rc = unsafe { libc::kill(pid_t, 0) };
-        if rc == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+        if process_is_gone(pid) {
             if let Ok(ft) = entry.file_type() {
                 if ft.is_dir() && !ft.is_symlink() {
                     let _ = remove_tree_fast_opts(&entry.path(), false, UnlinkGate::Background);
@@ -791,6 +817,34 @@ fn cleanup_stale_reap_dirs(parent: &Path, current_pid: u32) {
             }
         }
     }
+}
+
+#[cfg(unix)]
+fn process_is_gone(pid: u32) -> bool {
+    let Ok(pid_t) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: `kill(pid, 0)` only probes process existence without sending a signal.
+    let rc = unsafe { libc::kill(pid_t, 0) };
+    rc == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(windows)]
+fn process_is_gone(pid: u32) -> bool {
+    !crate::platform::process_is_running(pid)
+}
+
+/// [`stage_for_async_reap`], waiting out the brief locks that virus scanners
+/// and search indexers take on recently written files.
+#[cfg(windows)]
+fn stage_with_retry(target: &Path) -> Option<PathBuf> {
+    for delay_ms in [0, 50, 150, 300] {
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        if let Some(staged) = stage_for_async_reap(target) {
+            return Some(staged);
+        }
+    }
+    None
 }
 
 /// Create a private (`0o700`) hidden sibling staging directory on the same
@@ -805,10 +859,19 @@ fn stage_for_async_reap(target: &Path) -> Option<PathBuf> {
     for _ in 0..16 {
         let seq = REAP_SEQ.fetch_add(1, Ordering::Relaxed);
         let stage_dir = parent.join(format!(".wtm-reap.{pid}.{seq}"));
+        #[cfg(windows)]
+        match fs::create_dir(&stage_dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+        #[cfg(unix)]
         let c_stage = path_to_cstring(&stage_dir)?;
         // SAFETY: `c_stage` is a valid NUL-terminated path; `mkdir` creates
         // exclusively with mode 0o700 and fails with EEXIST on collision.
+        #[cfg(unix)]
         let rc = unsafe { libc::mkdir(c_stage.as_ptr(), 0o700) };
+        #[cfg(unix)]
         if rc != 0 {
             let err = io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EEXIST) {
@@ -833,6 +896,7 @@ fn stage_for_async_reap(target: &Path) -> Option<PathBuf> {
 // ---------------------------------------------------------------------------
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(windows, allow(dead_code))]
 enum UnlinkGate {
     /// No concurrency slot (tiny admin directories).
     None,
@@ -923,6 +987,20 @@ pub(crate) fn remove_tree_fast(root: &Path) -> io::Result<()> {
     remove_tree_fast_opts(root, true, UnlinkGate::Foreground)
 }
 
+/// `std` never follows symlinks or junctions here, and deletes read-only files.
+#[cfg(windows)]
+fn remove_tree_fast_opts(
+    root: &Path,
+    _parallel_subdirs: bool,
+    _gate: UnlinkGate,
+) -> io::Result<()> {
+    match fs::remove_dir_all(root) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+#[cfg(unix)]
 fn remove_tree_fast_opts(root: &Path, parallel_subdirs: bool, gate: UnlinkGate) -> io::Result<()> {
     let c_root = path_to_cstring(root)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte"))?;
@@ -976,12 +1054,14 @@ fn remove_tree_fast_opts(root: &Path, parallel_subdirs: bool, gate: UnlinkGate) 
     }
 }
 
+#[cfg(unix)]
 enum OpenRootResult {
     AlreadyGone,
     NotDir,
     Dir(OwnedFd),
 }
 
+#[cfg(unix)]
 fn open_dir_root_nofollow(c_root: &CStr) -> io::Result<OpenRootResult> {
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     // SAFETY: `c_root` is a valid NUL-terminated path.
@@ -1026,8 +1106,10 @@ fn open_dir_root_nofollow(c_root: &CStr) -> io::Result<OpenRootResult> {
     }
 }
 
+#[cfg(unix)]
 struct DirGuard(*mut libc::DIR);
 
+#[cfg(unix)]
 impl Drop for DirGuard {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -1040,6 +1122,7 @@ impl Drop for DirGuard {
     }
 }
 
+#[cfg(unix)]
 fn clear_dir_fd(owned_fd: OwnedFd, parallel_subdirs: bool, gate: UnlinkGate) -> io::Result<()> {
     let raw_fd = owned_fd.into_raw_fd();
     // SAFETY: `raw_fd` is an open directory fd; on success `fdopendir` takes
@@ -1126,6 +1209,7 @@ fn clear_dir_fd(owned_fd: OwnedFd, parallel_subdirs: bool, gate: UnlinkGate) -> 
     Ok(())
 }
 
+#[cfg(unix)]
 fn unlink_file_entry(
     dirfd: RawFd,
     name_ptr: *const libc::c_char,
@@ -1185,6 +1269,7 @@ fn unlink_file_entry(
     }
 }
 
+#[cfg(unix)]
 fn remove_subdir_at(
     parent_fd: RawFd,
     name: &CStr,
@@ -1261,6 +1346,7 @@ fn remove_subdir_at(
 
 /// Best-effort symlink-safe `chmod` on a directory or regular file during
 /// read-only unlink recovery. Never follows a symlink even under a TOCTOU swap.
+#[cfg(unix)]
 fn chmod_at_nofollow(dirfd: RawFd, name: &CStr, mode: libc::mode_t, expect_dir: bool) {
     // SAFETY: `dirfd` is valid (or `AT_FDCWD`), `name` is NUL-terminated.
     let rc = unsafe { libc::fchmodat(dirfd, name.as_ptr(), mode, libc::AT_SYMLINK_NOFOLLOW) };
@@ -1320,6 +1406,7 @@ fn chmod_at_nofollow(dirfd: RawFd, name: &CStr, mode: libc::mode_t, expect_dir: 
     }
 }
 
+#[cfg(unix)]
 fn is_dir_at_nofollow(dirfd: RawFd, name: &CStr) -> bool {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `dirfd` is valid, `name` is NUL-terminated, `st` is valid.
@@ -1328,6 +1415,7 @@ fn is_dir_at_nofollow(dirfd: RawFd, name: &CStr) -> bool {
     ok && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
 }
 
+#[cfg(unix)]
 fn is_reg_at_nofollow(dirfd: RawFd, name: &CStr) -> bool {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `dirfd` is valid, `name` is NUL-terminated, `st` is valid.
@@ -1336,6 +1424,7 @@ fn is_reg_at_nofollow(dirfd: RawFd, name: &CStr) -> bool {
     ok && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
 }
 
+#[cfg(unix)]
 fn path_to_cstring(path: &Path) -> Option<CString> {
     CString::new(path.as_os_str().as_bytes()).ok()
 }
@@ -1489,6 +1578,9 @@ fn has_reference_transaction_hook(
     };
 
     let hook = hooks_dir.join("reference-transaction");
+    #[cfg(windows)]
+    return hook.is_file();
+    #[cfg(unix)]
     fs::metadata(&hook)
         .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
         .unwrap_or(false)
@@ -1627,9 +1719,11 @@ fn cleanup_branch_config_sections(
             armed: true,
         };
 
+        #[cfg(unix)]
         let Ok(meta) = fs::metadata(&config_path) else {
             return;
         };
+        #[cfg(unix)]
         let orig_mode = (meta.permissions().mode() & 0o7777) as libc::mode_t;
         let Ok(content) = fs::read_to_string(&config_path) else {
             return;
@@ -1638,7 +1732,10 @@ fn cleanup_branch_config_sections(
             return;
         };
 
+        #[cfg(windows)]
+        let chmod_ok = true;
         // SAFETY: `file` holds a valid open descriptor for `config.lock`.
+        #[cfg(unix)]
         let chmod_ok = unsafe { libc::fchmod(file.as_raw_fd(), orig_mode) } == 0;
         if chmod_ok && file.write_all(rewritten.as_bytes()).is_ok() && file.flush().is_ok() && {
             drop(file);

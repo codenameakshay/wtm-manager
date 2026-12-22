@@ -1,7 +1,7 @@
 //! `wtm open` — open a worktree in the editor, or run a command inside it.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use crate::cli::{GlobalArgs, OpenArgs};
 use crate::config::Config;
@@ -27,7 +27,7 @@ pub fn run(args: &OpenArgs, global: &GlobalArgs) -> Result<()> {
 /// Run `cmd` via `sh -c` with the worktree as cwd, streaming output, and
 /// propagate a non-zero exit as an error.
 fn run_command_in(cmd: &str, worktree: &Path) -> Result<()> {
-    let status = Command::new("sh")
+    let status = crate::platform::shell()
         .arg("-c")
         .arg(cmd)
         .current_dir(worktree)
@@ -58,6 +58,8 @@ pub fn spawn_editor(config: &Config, path: &Path) -> Result<()> {
                     .to_string(),
             )
         })?;
+    #[cfg(windows)]
+    let editor = shell_editor_command(&editor);
 
     let program = first_shell_word(&editor).ok_or_else(|| {
         Error::Config("editor command is empty or has invalid quoting".to_string())
@@ -73,7 +75,7 @@ pub fn spawn_editor(config: &Config, path: &Path) -> Result<()> {
 
     // `sh -c '<editor> "$0"' <path>` keeps paths with spaces intact without
     // hand-rolled quoting.
-    Command::new("sh")
+    crate::platform::shell()
         .arg("-c")
         .arg(format!("{editor} \"$0\""))
         .arg(path)
@@ -84,6 +86,42 @@ pub fn spawn_editor(config: &Config, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Windows editor settings are often native paths, unquoted and with
+/// backslashes (`C:\Program Files\App\app.exe`), which `sh` would misread.
+/// Quote a value that is a file as a whole, and otherwise turn the separators
+/// of a drive path into `/`. Anything else already is shell syntax.
+#[cfg(windows)]
+fn shell_editor_command(editor: &str) -> String {
+    let trimmed = editor.trim();
+    let slashed = trimmed.replace('\\', "/");
+    if Path::new(trimmed).is_file() {
+        return format!("'{}'", slashed.replace('\'', r"'\''"));
+    }
+    let bytes = trimmed.trim_start_matches(['"', '\'']).as_bytes();
+    let drive_path = matches!(bytes, [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic());
+    if drive_path {
+        slashed
+    } else {
+        editor.to_string()
+    }
+}
+
+/// The shell gets the last word: `sh` also finds the tools bundled with git
+/// (such as `vim`) that are not on the Windows `PATH`.
+#[cfg(windows)]
+fn preflight_program_available(program: &str) -> Result<bool> {
+    if program.contains(['/', '\\']) {
+        let path = Path::new(program);
+        if crate::platform::with_executable_extension(path).is_some() {
+            return Ok(true);
+        }
+    } else if crate::platform::find_program(program).is_some() {
+        return Ok(true);
+    }
+    preflight_via_shell(program)
+}
+
+#[cfg(unix)]
 fn preflight_program_available(program: &str) -> Result<bool> {
     if has_shell_metachar(program) || is_posix_builtin(program) {
         return preflight_via_shell(program);
@@ -111,7 +149,7 @@ fn preflight_program_available(program: &str) -> Result<bool> {
 }
 
 fn preflight_via_shell(program: &str) -> Result<bool> {
-    let status = Command::new("sh")
+    let status = crate::platform::shell()
         .arg("-c")
         .arg("command -v -- \"$1\" >/dev/null 2>&1")
         .arg("wtm-editor-check")
@@ -123,6 +161,7 @@ fn preflight_via_shell(program: &str) -> Result<bool> {
     Ok(status.success())
 }
 
+#[cfg(unix)]
 fn has_shell_metachar(program: &str) -> bool {
     program.bytes().any(|b| {
         matches!(
@@ -132,6 +171,7 @@ fn has_shell_metachar(program: &str) -> bool {
     })
 }
 
+#[cfg(unix)]
 fn is_posix_builtin(program: &str) -> bool {
     matches!(
         program,
@@ -172,6 +212,7 @@ fn is_posix_builtin(program: &str) -> bool {
     )
 }
 
+#[cfg(unix)]
 fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;

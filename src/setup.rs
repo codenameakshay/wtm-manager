@@ -8,12 +8,17 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Component, Path};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc;
 use std::thread;
 
 use crate::config::{Config, CopyMode};
 use crate::error::{Error, Result};
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::materialize_at;
 
 /// Run post-create automation in this order:
 /// 1. For each setup.copy entry, validate that the relative source remains
@@ -33,7 +38,7 @@ pub fn run(config: &Config, main_root: &Path, worktree: &Path, quiet: bool) -> R
         if !quiet {
             eprintln!("wtm: running setup command: {command}");
         }
-        let status = Command::new("sh")
+        let status = crate::platform::shell()
             .arg("-c")
             .arg(command)
             .current_dir(worktree)
@@ -119,7 +124,7 @@ fn run_command_streaming(
     worktree: &Path,
     sink: &mut dyn FnMut(SetupEvent),
 ) -> Result<()> {
-    let mut child = Command::new("sh")
+    let mut child = crate::platform::shell()
         .arg("-c")
         .arg(command)
         .current_dir(worktree)
@@ -194,8 +199,8 @@ fn copy_entry(
     quiet: bool,
 ) -> Result<()> {
     let rel_path = validate_relative_path(rel)?;
-    let main_root = fs::canonicalize(main_root)?;
-    let worktree = fs::canonicalize(worktree)?;
+    let main_root = crate::platform::canonicalize(main_root)?;
+    let worktree = crate::platform::canonicalize(worktree)?;
     let source = main_root.join(rel_path);
 
     match fs::symlink_metadata(&source) {
@@ -212,7 +217,7 @@ fn copy_entry(
         Err(e) => return Err(Error::Io(e)),
     }
 
-    let canonical_source = fs::canonicalize(&source).map_err(|e| {
+    let canonical_source = crate::platform::canonicalize(&source).map_err(|e| {
         Error::Setup(format!(
             "setup.copy path '{rel}' cannot be resolved safely: {e}"
         ))
@@ -253,6 +258,7 @@ fn validate_relative_path(path: &str) -> Result<&Path> {
     Ok(path)
 }
 
+#[cfg(unix)]
 fn materialize_at(
     main_root: &Path,
     worktree: &Path,
@@ -284,7 +290,7 @@ fn materialize_at(
         CopyMode::Copy => copy_recursive_at(&source, &parent, name)?,
         CopyMode::Symlink => {
             let meta = fs::symlink_metadata(&source)?;
-            let target = fs::canonicalize(&source)?;
+            let target = crate::platform::canonicalize(&source)?;
             if meta.file_type().is_symlink() || !meta.is_file() || !target.starts_with(main_root) {
                 return Err(Error::Setup(format!(
                     "setup.copy symlink source '{display}' must be a contained regular file"
@@ -296,6 +302,7 @@ fn materialize_at(
     Ok(true)
 }
 
+#[cfg(unix)]
 fn copy_recursive_at(
     source: &Path,
     dest_parent: &std::os::fd::OwnedFd,
@@ -338,6 +345,7 @@ fn copy_recursive_at(
     Ok(())
 }
 
+#[cfg(unix)]
 fn copy_file_at(
     source: &Path,
     dest_parent: &std::os::fd::OwnedFd,
@@ -461,6 +469,7 @@ fn try_linux_ficlone(src_fd: std::os::fd::RawFd, dst_fd: std::os::fd::RawFd) -> 
     unsafe { libc::ioctl(dst_fd, FICLONE, src_fd) == 0 }
 }
 
+#[cfg(unix)]
 fn open_dir_path(path: &Path) -> Result<std::os::fd::OwnedFd> {
     use std::os::fd::FromRawFd;
     use std::os::unix::ffi::OsStrExt;
@@ -479,6 +488,7 @@ fn open_dir_path(path: &Path) -> Result<std::os::fd::OwnedFd> {
     Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) })
 }
 
+#[cfg(unix)]
 fn open_or_create_dir_at(
     parent: &std::os::fd::OwnedFd,
     name: &std::ffi::OsStr,
@@ -496,6 +506,7 @@ fn open_or_create_dir_at(
     }
 }
 
+#[cfg(unix)]
 fn open_dir_at(
     parent: &std::os::fd::OwnedFd,
     name: &std::ffi::OsStr,
@@ -516,6 +527,7 @@ fn open_dir_at(
     Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) })
 }
 
+#[cfg(unix)]
 fn mkdir_at(
     parent: &std::os::fd::OwnedFd,
     name: &std::ffi::OsStr,
@@ -530,6 +542,7 @@ fn mkdir_at(
     Ok(())
 }
 
+#[cfg(unix)]
 fn entry_exists_at(parent: &std::os::fd::OwnedFd, name: &std::ffi::OsStr) -> Result<bool> {
     use std::os::fd::AsRawFd;
 
@@ -555,6 +568,7 @@ fn entry_exists_at(parent: &std::os::fd::OwnedFd, name: &std::ffi::OsStr) -> Res
     }
 }
 
+#[cfg(unix)]
 fn symlink_at(target: &Path, parent: &std::os::fd::OwnedFd, name: &std::ffi::OsStr) -> Result<()> {
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
@@ -568,10 +582,12 @@ fn symlink_at(target: &Path, parent: &std::os::fd::OwnedFd, name: &std::ffi::OsS
     Ok(())
 }
 
+#[cfg(unix)]
 fn path_c_string(name: &std::ffi::OsStr) -> Result<std::ffi::CString> {
     path_c_string_io(name).map_err(Error::Io)
 }
 
+#[cfg(unix)]
 fn path_c_string_io(name: &std::ffi::OsStr) -> std::io::Result<std::ffi::CString> {
     use std::os::unix::ffi::OsStrExt;
 

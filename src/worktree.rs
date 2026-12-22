@@ -772,7 +772,7 @@ pub fn containing_light(ctx: &RepoContext, path: &Path) -> Result<Option<LightWo
             let Some(wt_path) = registered_path(&ctx.git_dir, &entry_name) else {
                 continue;
             };
-            let Ok(canon_wt) = fs::canonicalize(&wt_path) else {
+            let Ok(canon_wt) = crate::platform::canonicalize(&wt_path) else {
                 continue;
             };
             if probe.starts_with(&canon_wt) {
@@ -876,7 +876,7 @@ fn has_exact_entry_name(entry_dir: &Path, expected: &str) -> bool {
     if sym_meta.file_type().is_symlink() {
         return false;
     }
-    fs::canonicalize(entry_dir)
+    crate::platform::canonicalize(entry_dir)
         .ok()
         .and_then(|canon| canon.file_name().map(|n| n == expected))
         .unwrap_or(false)
@@ -940,7 +940,7 @@ fn resolve_probe_and_start_dir(path: &Path) -> (PathBuf, Option<PathBuf>) {
             .unwrap_or_else(|_| path.to_path_buf())
     };
 
-    if let Ok(canon) = fs::canonicalize(&abs) {
+    if let Ok(canon) = crate::platform::canonicalize(&abs) {
         let start_dir = if canon.is_dir() {
             Some(canon.clone())
         } else {
@@ -955,7 +955,7 @@ fn resolve_probe_and_start_dir(path: &Path) -> (PathBuf, Option<PathBuf>) {
         suffix.push(part.to_os_string());
         match cur.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => {
-                if let Ok(canon_ancestor) = fs::canonicalize(parent) {
+                if let Ok(canon_ancestor) = crate::platform::canonicalize(parent) {
                     let start_dir = if canon_ancestor.is_dir() {
                         Some(canon_ancestor.clone())
                     } else {

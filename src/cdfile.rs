@@ -35,9 +35,9 @@ pub fn request(path: &Path) -> Result<bool> {
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| name.starts_with("wtm-cd."));
             let metadata = std::fs::symlink_metadata(&file)?;
-            let inside_temp = std::fs::canonicalize(&file)
+            let inside_temp = crate::platform::canonicalize(&file)
                 .ok()
-                .zip(std::fs::canonicalize(std::env::temp_dir()).ok())
+                .zip(crate::platform::canonicalize(&std::env::temp_dir()).ok())
                 .is_some_and(|(file, temp)| file.starts_with(temp));
             if !name_is_private || !inside_temp || !metadata.file_type().is_file() {
                 return Err(Error::Other(format!(

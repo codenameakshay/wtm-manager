@@ -69,7 +69,7 @@ enum FastDiscover {
 }
 
 fn discover_fast_path(start_path: &Path, expected_uid: u32) -> FastDiscover {
-    let Ok(canon_start) = std::fs::canonicalize(start_path) else {
+    let Ok(canon_start) = crate::platform::canonicalize(start_path) else {
         return FastDiscover::Fallback;
     };
     if !canon_start.is_dir() {
@@ -321,9 +321,9 @@ pub(crate) fn read_commondir(gitdir: &Path) -> Option<PathBuf> {
 }
 
 pub(crate) fn resolve_relative(base: &Path, target: &str) -> PathBuf {
-    let path = Path::new(target);
+    let path = crate::platform::native_path(target);
     if path.is_absolute() {
-        path.to_path_buf()
+        path
     } else {
         base.join(path)
     }
@@ -333,7 +333,7 @@ pub(crate) fn resolve_relative(base: &Path, target: &str) -> PathBuf {
 /// symlinks, and `..` segments); returns the path unchanged when the file
 /// does not exist or canonicalization fails.
 pub fn canonicalize_lossy(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    crate::platform::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 #[cfg(test)]

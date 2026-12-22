@@ -19,7 +19,9 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+#[cfg(unix)]
+use std::process::Command;
+use std::process::Stdio;
 
 use serde::{Deserialize, Serialize};
 
@@ -623,10 +625,14 @@ const SSH_OPTIONS: &[&str] = &[
 /// owned by the current effective UID and not a symlink.
 /// ssh first binds `<ControlPath>.<16 random chars>`: `%C` is 40 hex chars
 /// plus 17 bytes for the `.` and 16 random chars.
+#[cfg(unix)]
 const MUX_PATH_OVERHEAD: usize = "/.ssh/wtm-".len() + 40 + 17;
+#[cfg(unix)]
 const MUX_FALLBACK_SUFFIX_OVERHEAD: usize = "/".len() + 40 + 17;
+#[cfg(unix)]
 const SOCKET_PATH_MAX: usize = 104;
 
+#[cfg(unix)]
 fn ensure_private_mux_dir(dir: &Path, euid: u32) -> bool {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
@@ -663,6 +669,7 @@ fn ensure_private_mux_dir(dir: &Path, euid: u32) -> bool {
     true
 }
 
+#[cfg(unix)]
 fn resolve_mux_control_path(
     home_dir: Option<&Path>,
     fallback_base: &Path,
@@ -690,13 +697,19 @@ fn resolve_mux_control_path(
 fn ssh_program() -> OsString {
     std::env::var_os("WTM_SSH")
         .filter(|p| !p.is_empty())
+        // Lets `WTM_SSH=C:\tools\my-ssh` find `my-ssh.cmd`, as a shell would.
+        .map(|p| {
+            #[cfg(windows)]
+            if let Some(found) = crate::platform::with_executable_extension(Path::new(&p)) {
+                return found.into_os_string();
+            }
+            p
+        })
         .unwrap_or_else(|| OsString::from("ssh"))
 }
 
-fn run_script(host: &Host, script: &str) -> Result<String> {
-    let program = ssh_program();
-    let mut cmd = Command::new(&program);
-    cmd.args(SSH_OPTIONS);
+#[cfg(unix)]
+fn share_connection(cmd: &mut Command) {
     let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());
     // SAFETY: `geteuid()` is always safe to call and has no preconditions.
     let euid = unsafe { libc::geteuid() };
@@ -710,6 +723,16 @@ fn run_script(host: &Host, script: &str) -> Result<String> {
             "ControlPersist=60",
         ]);
     }
+}
+
+fn run_script(host: &Host, script: &str) -> Result<String> {
+    let program = ssh_program();
+    let mut cmd = crate::platform::command(&program);
+    cmd.args(SSH_OPTIONS);
+    // Connection sharing needs Unix sockets, which Windows OpenSSH lacks; each
+    // script opens its own connection there.
+    #[cfg(unix)]
+    share_connection(&mut cmd);
     cmd.arg("--")
         .arg(&host.destination)
         .arg("sh -s")

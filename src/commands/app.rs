@@ -19,6 +19,12 @@ use crate::cli::GlobalArgs;
 #[cfg(target_os = "macos")]
 use crate::error::Error;
 use crate::error::Result;
+use crate::platform::is_executable_file;
+
+#[cfg(windows)]
+const GUI_BINARY: &str = "wtm-gui.exe";
+#[cfg(not(windows))]
+const GUI_BINARY: &str = "wtm-gui";
 
 /// How to start the desktop app.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +82,15 @@ impl AppLauncher {
                 }
             }
             AppLauncher::Binary(_) => {
+                // Without this, closing the terminal would close the app.
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    use windows_sys::Win32::System::Threading::{
+                        CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
+                    };
+                    command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+                }
                 command.spawn()?;
             }
         }
@@ -92,8 +107,8 @@ impl AppLauncher {
 ///    (`bundle_candidates`).
 /// 3. A `wtm-gui` binary next to the running `wtm` (a cargo target directory,
 ///    or a shared install prefix) -- the same on every platform.
-/// 4. Linux only: `wtm-gui` in the fixed locations a Linux install actually
-///    uses (`linux_binary_candidates`) -- there is no bundle-relative
+/// 4. Linux and Windows: `wtm-gui` in the fixed locations a Linux install actually
+///    uses (`installed_binary_candidates`) -- there is no bundle-relative
 ///    layout to derive this from the way `bundle_candidates` does for step
 ///    2, so these are just the conventional per-user and system bin dirs.
 /// 5. `wtm-gui` anywhere on `$PATH`.
@@ -114,7 +129,7 @@ fn locate() -> Option<AppLauncher> {
 
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let sibling = dir.join("wtm-gui");
+            let sibling = dir.join(GUI_BINARY);
             if is_executable_file(&sibling) {
                 return Some(AppLauncher::Binary(sibling));
             }
@@ -122,13 +137,13 @@ fn locate() -> Option<AppLauncher> {
     }
 
     #[cfg(not(target_os = "macos"))]
-    for candidate in linux_binary_candidates() {
+    for candidate in installed_binary_candidates() {
         if is_executable_file(&candidate) {
             return Some(AppLauncher::Binary(candidate));
         }
     }
 
-    which("wtm-gui").map(AppLauncher::Binary)
+    crate::platform::find_program("wtm-gui").map(AppLauncher::Binary)
 }
 
 /// Launch the app for `global`'s repository (or the current directory).
@@ -163,13 +178,22 @@ fn bundle_candidates() -> Vec<PathBuf> {
     candidates
 }
 
+/// Where a per-user Windows install puts the app.
+#[cfg(windows)]
+fn installed_binary_candidates() -> Vec<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|base| PathBuf::from(base).join(r"Programs\wtm").join(GUI_BINARY))
+        .into_iter()
+        .collect()
+}
+
 /// Fixed locations a `wtm-gui` binary lands at on Linux, checked after the
 /// sibling-of-`wtm` check and before the generic `$PATH` search: a per-user
 /// install (`~/.local/bin`, the XDG convention for user-installed binaries),
 /// then the two conventional system prefixes for one installed system-wide
 /// (`/usr/local/bin` for a manual install, `/usr/bin` for a distro package).
-#[cfg(not(target_os = "macos"))]
-fn linux_binary_candidates() -> Vec<PathBuf> {
+#[cfg(all(unix, not(target_os = "macos")))]
+fn installed_binary_candidates() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(home) = std::env::var_os("HOME") {
         candidates.push(PathBuf::from(home).join(".local/bin/wtm-gui"));
@@ -190,28 +214,6 @@ fn classify(path: &Path) -> Option<AppLauncher> {
         return Some(AppLauncher::Binary(path.to_path_buf()));
     }
     None
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(path)
-            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        path.is_file()
-    }
-}
-
-/// First executable named `name` on `$PATH`.
-fn which(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(name))
-        .find(|candidate| is_executable_file(candidate))
 }
 
 #[cfg(test)]

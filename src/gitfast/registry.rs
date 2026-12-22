@@ -4,9 +4,12 @@
 //! parallel fan-out for large worktree counts.
 
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::ffi::{CString, OsStr};
 use std::fs;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -253,7 +256,7 @@ fn read_one_entry(
             Err(_) => (raw_wt_path, false, true, false),
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
-                    match fs::canonicalize(&raw_wt_path) {
+                    match crate::platform::canonicalize(&raw_wt_path) {
                         Ok(canon) => {
                             let is_dir = canon.is_dir();
                             (canon, false, false, is_dir)
@@ -382,18 +385,23 @@ fn parse_gitdir_target(entry_dir: &Path, content: &str) -> Option<PathBuf> {
     if trimmed.is_empty() {
         return None;
     }
-    let raw = Path::new(trimmed);
+    let raw = crate::platform::native_path(trimmed);
     if raw.is_absolute() {
-        Some(raw.to_path_buf())
+        Some(raw)
     } else {
         Some(crate::template::normalize(&entry_dir.join(raw)))
     }
 }
 
+#[cfg(unix)]
+const NOT_FOUND: i32 = libc::ENOENT;
+#[cfg(windows)]
+const NOT_FOUND: i32 = windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND as i32;
+
 fn read_lock_status(locked_file: &Path) -> (bool, Option<String>) {
     let mut buf = [0u8; 512];
     match read_stack_err(locked_file, &mut buf) {
-        Err(err) if err == libc::ENOENT => (false, None),
+        Err(err) if err == NOT_FOUND => (false, None),
         Ok(n) if n < buf.len() => match std::str::from_utf8(&buf[..n]) {
             Ok("") => (true, None),
             Ok(s) => (true, Some(s.trim_end().to_string())),
@@ -418,6 +426,24 @@ fn read_small_text(path: &Path) -> Option<String> {
     }
 }
 
+#[cfg(windows)]
+fn read_stack_err(path: &Path, buf: &mut [u8]) -> std::result::Result<usize, i32> {
+    use std::io::Read;
+    let read = |buf: &mut [u8]| {
+        let mut file = fs::File::open(path)?;
+        let mut total = 0;
+        while total < buf.len() {
+            match file.read(&mut buf[total..])? {
+                0 => break,
+                n => total += n,
+            }
+        }
+        Ok(total)
+    };
+    read(buf).map_err(|e: std::io::Error| e.raw_os_error().unwrap_or(0))
+}
+
+#[cfg(unix)]
 fn read_stack_err(path: &Path, buf: &mut [u8]) -> std::result::Result<usize, i32> {
     let Some(cstr) = os_str_to_cstring(path.as_os_str()) else {
         return Err(libc::EINVAL);
@@ -457,6 +483,7 @@ fn read_stack_err(path: &Path, buf: &mut [u8]) -> std::result::Result<usize, i32
     Ok(total)
 }
 
+#[cfg(unix)]
 fn os_str_to_cstring(s: &OsStr) -> Option<CString> {
     CString::new(s.as_bytes()).ok()
 }
