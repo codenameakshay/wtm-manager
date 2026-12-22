@@ -657,7 +657,11 @@ mod entries_from_another_system {
     fn backslash_drive_root_and_unc_entries_are_protected() {
         let (repo, foreign, gone) = fixture(false);
         let cases = [
-            ("wt-foreign", r"C:\Users\me\wt-foreign\.git", r"C:\Users\me\wt-foreign"),
+            (
+                "wt-foreign",
+                r"C:\Users\me\wt-foreign\.git",
+                r"C:\Users\me\wt-foreign",
+            ),
             ("wt-root", "C:/.git", "C:/"),
             (
                 "wt-unc",
