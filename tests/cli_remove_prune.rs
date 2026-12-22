@@ -528,6 +528,7 @@ mod entries_from_linux {
         for args in [
             &["remove", "wt-linux"][..],
             &["remove", "wt-linux", "--force"][..],
+            &["remove", "wt-linux", "--with-branch", "--force"][..],
         ] {
             repo.wtm()
                 .args(args)
@@ -538,5 +539,82 @@ mod entries_from_linux {
         }
         assert!(linux.join("HEAD").is_file());
         assert!(repo.branch_exists("wt-linux"));
+    }
+
+    #[test]
+    fn list_table_shows_locked_and_not_unavailable() {
+        let (repo, _, _) = fixture(false);
+        let out = repo.wtm().arg("list").assert().success();
+        let table = stdout_str(&out);
+        let row = table
+            .lines()
+            .find(|line| line.contains("wt-linux"))
+            .unwrap_or_else(|| panic!("wt-linux row missing from table:\n{table}"));
+        assert!(row.contains("locked"), "expected locked in row: {row}");
+        assert!(
+            !row.contains("unavailable"),
+            "foreign row must not say unavailable: {row}"
+        );
+    }
+
+    #[test]
+    fn prune_merged_keeps_foreign_even_when_drive_relative_repo_exists() {
+        let (repo, linux, gone) = fixture(false);
+        // Create an unrelated Windows repo at a path whose drive-stripped
+        // spelling matches the foreign worktree's `gitdir`.
+        let other = repo.base().join("other-repo");
+        fs::create_dir(&other).unwrap();
+        repo.git(&other, &["init", "-b", "main"]);
+        let other_canon = wtm::platform::canonicalize(&other).unwrap();
+        let other_s = other_canon.to_string_lossy();
+        let foreign_other = other_s.get(2..).unwrap().replace('\\', "/");
+        fs::write(linux.join("gitdir"), format!("{foreign_other}/.git\n")).unwrap();
+
+        let dry = repo
+            .wtm()
+            .args(["prune", "--merged", "--gone", "--json", "--dry-run"])
+            .assert()
+            .success();
+        let dry: serde_json::Value = serde_json::from_str(&stdout_str(&dry)).unwrap();
+        assert_eq!(dry["candidates"], serde_json::json!(["wt-gone"]));
+
+        repo.wtm()
+            .args(["prune", "--merged", "--gone"])
+            .assert()
+            .success();
+        assert!(!gone.exists());
+        assert!(linux.join("HEAD").is_file());
+        assert!(repo.branch_exists("wt-linux"));
+    }
+
+    #[test]
+    fn prune_keeps_triple_slash_and_escaping_relative_gitdir_entries() {
+        let (repo, linux, gone) = fixture(false);
+        let wt_rel = repo.base().join("wt-rel");
+        repo.add_worktree_raw("wt-rel", &wt_rel);
+        fs::remove_dir_all(&wt_rel).unwrap();
+        let admin_rel = repo.root().join(".git").join("worktrees").join("wt-rel");
+
+        fs::write(linux.join("gitdir"), "///home/me/wt-linux/.git\n").unwrap();
+        let ups = "../".repeat(admin_rel.components().count() + 2);
+        fs::write(
+            admin_rel.join("gitdir"),
+            format!("{ups}home/me/wt-rel/.git\n"),
+        )
+        .unwrap();
+
+        repo.wtm()
+            .args(["prune", "--merged", "--gone", "--detached", "--force"])
+            .assert()
+            .success();
+        assert!(!gone.exists());
+        assert!(linux.join("HEAD").is_file());
+        assert!(admin_rel.join("HEAD").is_file());
+
+        // Also protected when gc.worktreePruneExpire forces the git fallback check.
+        repo.git(repo.root(), &["config", "gc.worktreePruneExpire", "now"]);
+        repo.wtm().arg("prune").assert().success();
+        assert!(linux.join("HEAD").is_file());
+        assert!(admin_rel.join("HEAD").is_file());
     }
 }

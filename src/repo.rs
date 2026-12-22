@@ -319,6 +319,9 @@ pub(crate) fn parse_gitdir_file(dot_git: &Path, worktree_dir: &Path) -> Option<P
 
 /// Read `<gitdir>/commondir`, resolving relative paths against `gitdir`.
 pub(crate) fn read_commondir(gitdir: &Path) -> Option<PathBuf> {
+    if crate::platform::is_foreign_path(gitdir) {
+        return None;
+    }
     let content = std::fs::read_to_string(gitdir.join("commondir")).ok()?;
     let raw = content.trim();
     if raw.is_empty() {
@@ -329,11 +332,84 @@ pub(crate) fn read_commondir(gitdir: &Path) -> Option<PathBuf> {
 
 pub(crate) fn resolve_relative(base: &Path, target: &str) -> PathBuf {
     let path = crate::platform::native_path(target);
-    if path.is_absolute() {
+    if path.is_absolute() || crate::platform::is_foreign_path(&path) {
         path
     } else {
         base.join(path)
     }
+}
+
+/// Parse `<git_dir>/worktrees/<name>/gitdir`, resolving relative paths against
+/// `entry_dir`. On Windows, a relative path that climbs past `entry_dir`'s
+/// root (written by Linux/WSL with `worktree.useRelativePaths = true`) is
+/// returned as a foreign `/...` path.
+pub(crate) fn parse_worktree_gitdir(entry_dir: &Path, content: &str) -> Option<PathBuf> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw = crate::platform::native_path(trimmed);
+    if raw.is_absolute() || crate::platform::is_foreign_path(&raw) {
+        return Some(raw);
+    }
+    #[cfg(windows)]
+    if let Some(foreign) = relative_escaping_root_as_foreign(entry_dir, &raw) {
+        return Some(foreign);
+    }
+    Some(crate::template::normalize(&entry_dir.join(raw)))
+}
+
+#[cfg(windows)]
+fn relative_escaping_root_as_foreign(entry_dir: &Path, rel: &Path) -> Option<PathBuf> {
+    use std::ffi::{OsStr, OsString};
+    use std::path::Component;
+
+    if !entry_dir.is_absolute() {
+        return None;
+    }
+    let mut depth: usize = 0;
+    for comp in entry_dir.components() {
+        match comp {
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    let mut escaped = false;
+    let mut tail: Vec<&OsStr> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !tail.is_empty() {
+                    tail.pop();
+                } else if depth > 0 {
+                    depth -= 1;
+                } else {
+                    escaped = true;
+                }
+            }
+            Component::Normal(seg) => {
+                if escaped {
+                    tail.push(seg);
+                } else {
+                    depth += 1;
+                }
+            }
+            _ => return None,
+        }
+    }
+    if !escaped {
+        return None;
+    }
+    let mut out = OsString::from("/");
+    for (i, seg) in tail.iter().enumerate() {
+        if i > 0 {
+            out.push("/");
+        }
+        out.push(seg);
+    }
+    Some(PathBuf::from(out))
 }
 
 /// Canonicalize when possible (resolves macOS `/tmp` vs `/private/tmp`,
@@ -572,5 +648,59 @@ mod tests {
             discover_fast_path(&main, current_euid()),
             FastDiscover::Fallback
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_relative_and_commondir_preserve_foreign_paths() {
+        let base = Path::new(r"C:\work\wt");
+        let resolved = resolve_relative(base, "/home/me/repo/.git/worktrees/wt");
+        assert_eq!(resolved.as_os_str(), "/home/me/repo/.git/worktrees/wt");
+        assert!(crate::platform::is_foreign_path(&resolved));
+
+        // Even when the drive-relative counterpart exists on Windows,
+        // `read_commondir` must not read it for a foreign path.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = crate::platform::canonicalize(tmp.path()).unwrap();
+        fs::write(dir.join("commondir"), "../..\n").unwrap();
+        let s = dir.to_string_lossy();
+        let foreign = s.get(2..).unwrap().replace('\\', "/");
+        assert!(crate::platform::is_foreign_path(Path::new(&foreign)));
+        assert_eq!(read_commondir(Path::new(&foreign)), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parse_worktree_gitdir_handles_relative_unc_whitespace_and_empty() {
+        let entry_dir = Path::new(r"C:\Users\me\repo\.git\worktrees\wt");
+
+        // Normal relative path stays local (no false positive).
+        assert_eq!(
+            parse_worktree_gitdir(entry_dir, "../../../../wt/.git\n"),
+            Some(PathBuf::from(r"C:\Users\me\wt\.git"))
+        );
+        // Reaching the drive root exactly (6 `..` from depth 6) stays local.
+        assert_eq!(
+            parse_worktree_gitdir(entry_dir, "../../../../../../wt/.git\n"),
+            Some(PathBuf::from(r"C:\wt\.git"))
+        );
+        // Climbing past the drive root (WSL `useRelativePaths` from `/mnt/c/...`
+        // to `/home/...`) becomes a foreign path.
+        assert_eq!(
+            parse_worktree_gitdir(entry_dir, "../../../../../../../../home/me/wt/.git\n"),
+            Some(PathBuf::from("/home/me/wt/.git"))
+        );
+        // UNC path as git writes it stays local with native separators.
+        assert_eq!(
+            parse_worktree_gitdir(entry_dir, "//server/share/wt/.git\r\n"),
+            Some(PathBuf::from(r"\\server\share\wt\.git"))
+        );
+        // Trailing whitespace around a foreign path is trimmed; empty files are None.
+        assert_eq!(
+            parse_worktree_gitdir(entry_dir, "/home/me/wt/.git   \r\n"),
+            Some(PathBuf::from("/home/me/wt/.git"))
+        );
+        assert_eq!(parse_worktree_gitdir(entry_dir, ""), None);
+        assert_eq!(parse_worktree_gitdir(entry_dir, "   \r\n"), None);
     }
 }

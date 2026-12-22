@@ -28,11 +28,13 @@ pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
 /// this returns it with native separators.
 pub fn native_path(raw: &str) -> PathBuf {
     #[cfg(windows)]
-    if !is_foreign_path(Path::new(raw)) {
-        return PathBuf::from(raw.replace('/', "\\"));
+    {
+        if is_foreign_path(Path::new(raw)) {
+            PathBuf::from(raw)
+        } else {
+            PathBuf::from(raw.replace('/', "\\"))
+        }
     }
-    #[cfg(windows)]
-    return PathBuf::from(raw);
     #[cfg(not(windows))]
     PathBuf::from(raw)
 }
@@ -52,13 +54,30 @@ pub fn home_env() -> Option<OsString> {
 /// shared with WSL or Linux has registry entries like `/home/me/wt`. Windows
 /// cannot tell whether they still exist, so they must never count as missing.
 /// Always false on macOS and Linux. Not for paths on remote hosts.
+#[cfg(windows)]
 pub(crate) fn is_foreign_path(path: &Path) -> bool {
-    if !cfg!(windows) {
-        return false;
-    }
     let bytes = path.as_os_str().as_encoded_bytes();
-    // `//server/share` is a UNC path as git writes it.
-    bytes.first() == Some(&b'/') && bytes.get(1) != Some(&b'/')
+    bytes.first() == Some(&b'/') && !is_unc_forward_slash(bytes)
+}
+
+/// Always false on macOS and Linux.
+#[cfg(not(windows))]
+pub(crate) fn is_foreign_path(_path: &Path) -> bool {
+    false
+}
+
+/// `//server/share` (and `//?/C:/...`, `//./...`) as git writes it on Windows:
+/// two leading slashes followed by two non-empty slash-separated components.
+/// Redundant-slash POSIX paths like `///home/me/wt` or bare `//wt` are not UNC.
+#[cfg(windows)]
+fn is_unc_forward_slash(bytes: &[u8]) -> bool {
+    let Some(rest) = bytes.strip_prefix(b"//") else {
+        return false;
+    };
+    let Some(sep) = rest.iter().position(|&b| b == b'/' || b == b'\\') else {
+        return false;
+    };
+    sep > 0 && rest.get(sep + 1).is_some_and(|&b| b != b'/' && b != b'\\')
 }
 
 /// Lock reason shown for a worktree with a foreign path.
@@ -393,7 +412,14 @@ mod windows {
 
         #[test]
         fn is_foreign_path_accepts_only_posix_paths() {
-            for foreign in ["/home/me/wt", "/mnt/c/wt", "/"] {
+            for foreign in [
+                "/home/me/wt",
+                "/mnt/c/wt",
+                "/",
+                "///home/me/wt",
+                "//",
+                "//wt",
+            ] {
                 assert!(
                     super::super::is_foreign_path(Path::new(foreign)),
                     "{foreign}"
@@ -403,12 +429,27 @@ mod windows {
             for local in [
                 "C:/wt",
                 r"C:\wt",
+                "//server/share",
                 "//server/share/wt",
+                "//?/C:/wt",
+                "//./C:/wt",
                 r"\\server\share",
                 "../wt",
+                r"\wt",
                 "",
             ] {
                 assert!(!super::super::is_foreign_path(Path::new(local)), "{local}");
+            }
+            for unc in [
+                "//server/share",
+                "//server/share/wt",
+                "//?/C:/wt",
+                "//./C:/wt",
+            ] {
+                assert!(
+                    super::super::native_path(unc).is_absolute(),
+                    "native_path({unc:?}) should be absolute"
+                );
             }
         }
 

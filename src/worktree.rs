@@ -163,7 +163,7 @@ pub fn list(ctx: &RepoContext, opts: &ListOptions) -> Result<Vec<WorktreeInfo>> 
     let mut graph_statuses: Vec<GraphStatus> = Vec::with_capacity(infos.len());
 
     for (info, &tip_oid) in infos.iter().zip(&tip_oids) {
-        if info.is_missing {
+        if info.is_missing || crate::platform::is_foreign_path(&info.path) {
             graph_statuses.push(GraphStatus::default());
             continue;
         }
@@ -272,7 +272,7 @@ pub fn list(ctx: &RepoContext, opts: &ListOptions) -> Result<Vec<WorktreeInfo>> 
         .zip(head_trees.into_par_iter())
         .zip(index_stamps.into_par_iter())
         .for_each(|(((info, gs), head_tree), idx_stamp)| {
-            if !info.is_missing {
+            if !info.is_missing && !crate::platform::is_foreign_path(&info.path) {
                 let index_path = if info.is_main {
                     ctx.git_dir.join("index")
                 } else {
@@ -315,7 +315,7 @@ fn list_via_git2(ctx: &RepoContext, opts: &ListOptions) -> Result<Vec<WorktreeIn
         let base = resolve_base(&main_repo, opts.base.as_deref())?;
         drop(main_repo);
         infos.par_iter_mut().for_each(|info| {
-            if !info.is_missing {
+            if !info.is_missing && !crate::platform::is_foreign_path(&info.path) {
                 info.status = compute_status(
                     &info.path,
                     info.branch.as_deref(),
@@ -686,6 +686,9 @@ pub fn find(ctx: &RepoContext, name: &str) -> Result<WorktreeInfo> {
 /// `ctx.git_dir`, and falls back to a lightweight `gitdir` scan only when the
 /// upward walk finds no match.
 pub fn containing_light(ctx: &RepoContext, path: &Path) -> Result<Option<LightWorktree>> {
+    if crate::platform::is_foreign_path(path) {
+        return Ok(None);
+    }
     let (probe, start_dir) = resolve_probe_and_start_dir(path);
 
     if let Some(start) = start_dir {
@@ -718,7 +721,13 @@ pub fn containing_light(ctx: &RepoContext, path: &Path) -> Result<Option<LightWo
                 }
             } else if meta.is_file() {
                 if let Some(gitdir_path) = crate::repo::parse_gitdir_file(&dot_git, dir) {
+                    if crate::platform::is_foreign_path(&gitdir_path) {
+                        continue;
+                    }
                     if let Some(common_path) = crate::repo::read_commondir(&gitdir_path) {
+                        if crate::platform::is_foreign_path(&common_path) {
+                            continue;
+                        }
                         if crate::repo::canonicalize_lossy(&common_path) == ctx.git_dir {
                             let canon_gitdir = crate::repo::canonicalize_lossy(&gitdir_path);
                             if canon_gitdir.parent() == Some(worktrees_dir.as_path()) {
@@ -1025,6 +1034,9 @@ pub fn dirty_status_options() -> git2::StatusOptions {
 /// opened as a repository (e.g. a missing worktree); individual sub-reads
 /// degrade to empty values rather than failing the whole lookup.
 pub fn details(path: &Path) -> Option<WorktreeDetails> {
+    if crate::platform::is_foreign_path(path) {
+        return None;
+    }
     let repo = git2::Repository::open(path).ok()?;
 
     let (upstream, head_oid) = match repo.head() {
@@ -1345,11 +1357,15 @@ fn linked_info(ctx: &RepoContext, main_repo: &git2::Repository, name: &str) -> W
         Err(_) => (registered_path(&ctx.git_dir, name), false, None, true),
     };
 
-    let foreign =
-        registered_path(&ctx.git_dir, name).filter(|p| crate::platform::is_foreign_path(p));
+    let foreign = if cfg!(windows) {
+        registered_path(&ctx.git_dir, name).filter(|p| crate::platform::is_foreign_path(p))
+    } else {
+        None
+    };
     let (is_locked, lock_reason, is_prunable) = if foreign.is_some() {
-        let reason =
-            lock_reason.unwrap_or_else(|| crate::platform::FOREIGN_LOCK_REASON.to_string());
+        let reason = lock_reason
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| crate::platform::FOREIGN_LOCK_REASON.to_string());
         (true, Some(reason), false)
     } else {
         (is_locked, lock_reason, is_prunable)
@@ -1385,17 +1401,9 @@ fn linked_info(ctx: &RepoContext, main_repo: &git2::Repository, name: &str) -> W
 fn registered_path(git_dir: &Path, name: &str) -> Option<PathBuf> {
     let entry_dir = git_dir.join("worktrees").join(name);
     let content = fs::read_to_string(entry_dir.join("gitdir")).ok()?;
-    let trimmed = content.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let raw = Path::new(trimmed);
-    let dotgit = if raw.is_absolute() || crate::platform::is_foreign_path(raw) {
-        raw.to_path_buf()
-    } else {
-        crate::template::normalize(&entry_dir.join(raw))
-    };
-    dotgit.parent().map(Path::to_path_buf)
+    crate::repo::parse_worktree_gitdir(&entry_dir, &content)?
+        .parent()
+        .map(Path::to_path_buf)
 }
 
 /// Resolve a linked worktree's canonical path (when present on disk) and
@@ -2357,6 +2365,86 @@ mod tests {
         }
         let light = find_light(&ctx, "wt-linux").unwrap();
         assert_eq!(light.path.as_os_str(), "/home/me/wt-linux");
+        assert!(!light.is_missing);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn foreign_path_matching_drive_relative_repo_never_reads_local_status_or_details() {
+        let (tmp, ctx) = fixture();
+        let other = tmp.path().join("other-repo");
+        init_repo(&other);
+        let other_canon = crate::platform::canonicalize(&other).unwrap();
+        let other_s = other_canon.to_string_lossy();
+        let foreign_other = other_s.get(2..).unwrap().replace('\\', "/");
+        assert!(crate::platform::is_foreign_path(Path::new(&foreign_other)));
+
+        let dest = tmp.path().join("wt-linux");
+        add_worktree(&ctx, &dest, "wt-linux");
+        fs::remove_dir_all(&dest).unwrap();
+        let entry = ctx.git_dir.join("worktrees").join("wt-linux");
+        fs::write(entry.join("gitdir"), format!("{foreign_other}/.git\n")).unwrap();
+
+        let opts = ListOptions {
+            with_status: true,
+            base: None,
+        };
+        for items in [
+            list(&ctx, &opts).unwrap(),
+            list_via_git2(&ctx, &opts).unwrap(),
+        ] {
+            let info = items.iter().find(|i| i.name == "wt-linux").unwrap();
+            assert_eq!(info.path.as_os_str(), foreign_other.as_str());
+            assert!(info.status.is_none(), "must not probe C:{foreign_other}");
+            assert!(info.is_locked && !info.is_missing && !info.is_prunable);
+        }
+
+        assert!(details(Path::new(&foreign_other)).is_none());
+
+        let main_s = ctx.main_root.to_string_lossy();
+        let foreign_main = main_s.get(2..).unwrap().replace('\\', "/");
+        assert!(containing_light(&ctx, Path::new(&foreign_main))
+            .unwrap()
+            .is_none());
+
+        // A directory with a `.git` file pointing at a foreign path whose
+        // drive-less spelling matches `ctx.git_dir` must not match this repo.
+        let fake_wt = tmp.path().join("fake-wt");
+        fs::create_dir(&fake_wt).unwrap();
+        let git_s = ctx.git_dir.to_string_lossy();
+        let foreign_git_dir = git_s.get(2..).unwrap().replace('\\', "/");
+        fs::write(fake_wt.join(".git"), format!("gitdir: {foreign_git_dir}\n")).unwrap();
+        assert!(containing_light(&ctx, &fake_wt).unwrap().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn relative_gitdir_escaping_root_is_treated_as_foreign() {
+        let (tmp, ctx) = fixture();
+        let dest = tmp.path().join("wt-rel");
+        add_worktree(&ctx, &dest, "wt-rel");
+        fs::remove_dir_all(&dest).unwrap();
+        let entry = ctx.git_dir.join("worktrees").join("wt-rel");
+        // WSL with `worktree.useRelativePaths = true` writes more `..` than
+        // the Windows drive path has components (e.g. from `/mnt/c/...` to `/home/...`).
+        let ups = "../".repeat(entry.components().count() + 2);
+        fs::write(entry.join("gitdir"), format!("{ups}home/me/wt-rel/.git\n")).unwrap();
+
+        let opts = ListOptions::default();
+        for items in [
+            list(&ctx, &opts).unwrap(),
+            list_via_git2(&ctx, &opts).unwrap(),
+        ] {
+            let info = items.iter().find(|i| i.name == "wt-rel").unwrap();
+            assert_eq!(info.path.as_os_str(), "/home/me/wt-rel");
+            assert!(!info.is_missing && !info.is_prunable && info.is_locked);
+            assert_eq!(
+                info.lock_reason.as_deref(),
+                Some(crate::platform::FOREIGN_LOCK_REASON)
+            );
+        }
+        let light = find_light(&ctx, "wt-rel").unwrap();
+        assert_eq!(light.path.as_os_str(), "/home/me/wt-rel");
         assert!(!light.is_missing);
     }
 }

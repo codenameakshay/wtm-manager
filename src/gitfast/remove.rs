@@ -123,12 +123,6 @@ fn remove_worktree_core(
     parallel_subdirs: bool,
     cleanup_empty_worktrees_dir: bool,
 ) -> Result<Option<JoinHandle<()>>> {
-    if paths_match_fast(target.path, &ctx.main_root) {
-        return Err(Error::MainWorktree {
-            action: "remove".to_string(),
-        });
-    }
-
     if crate::platform::is_foreign_path(target.path) {
         return Err(Error::Other(format!(
             "cannot remove worktree '{}': it was {} ({}); remove it there",
@@ -136,6 +130,12 @@ fn remove_worktree_core(
             crate::platform::FOREIGN_LOCK_REASON,
             target.path.display()
         )));
+    }
+
+    if paths_match_fast(target.path, &ctx.main_root) {
+        return Err(Error::MainWorktree {
+            action: "remove".to_string(),
+        });
     }
 
     // Single dirty check before admin lookup so unmanaged/unreadable paths
@@ -454,11 +454,24 @@ pub(crate) fn worktree_prune_native(git_dir: &Path, main_root: &Path) -> Result<
         Err(_) => return gitcmd::worktree_prune(main_root),
     };
 
+    let entry_is_foreign = |entry: &fs::DirEntry| {
+        let entry_path = entry.path();
+        fs::read_to_string(entry_path.join("gitdir")).is_ok_and(|raw| {
+            crate::repo::parse_worktree_gitdir(&entry_path, &raw)
+                .is_some_and(|p| crate::platform::is_foreign_path(&p))
+        })
+    };
+
     let mut raw_entries = Vec::new();
     for entry in entries {
         match entry {
             Ok(e) => raw_entries.push(e),
-            Err(_) => return gitcmd::worktree_prune(main_root),
+            Err(_) => {
+                if cfg!(windows) && raw_entries.iter().any(entry_is_foreign) {
+                    return Ok(());
+                }
+                return gitcmd::worktree_prune(main_root);
+            }
         }
     }
 
@@ -469,11 +482,7 @@ pub(crate) fn worktree_prune_native(git_dir: &Path, main_root: &Path) -> Result<
 
     // `git worktree prune` would drop entries that only another system can
     // see, so git must not run when there are any.
-    let has_foreign = cfg!(windows)
-        && raw_entries.iter().any(|entry| {
-            fs::read_to_string(entry.path().join("gitdir"))
-                .is_ok_and(|raw| crate::platform::is_foreign_path(Path::new(raw.trim())))
-        });
+    let has_foreign = cfg!(windows) && raw_entries.iter().any(entry_is_foreign);
 
     let mut to_prune: Vec<(PathBuf, bool)> = Vec::new();
     for entry in raw_entries {
@@ -500,7 +509,7 @@ pub(crate) fn worktree_prune_native(git_dir: &Path, main_root: &Path) -> Result<
             to_prune.push((entry_path, true));
             continue;
         };
-        let Some(dotgit_path) = parse_gitdir_target(&entry_path, &content) else {
+        let Some(dotgit_path) = crate::repo::parse_worktree_gitdir(&entry_path, &content) else {
             to_prune.push((entry_path, true));
             continue;
         };
@@ -582,9 +591,12 @@ fn admin_dir_owns_target(admin_dir: &Path, target_path: &Path, target_exists: bo
     let Ok(gitdir_raw) = fs::read_to_string(admin_dir.join("gitdir")) else {
         return false;
     };
-    let Some(dotgit_path) = parse_gitdir_target(admin_dir, &gitdir_raw) else {
+    let Some(dotgit_path) = crate::repo::parse_worktree_gitdir(admin_dir, &gitdir_raw) else {
         return false;
     };
+    if crate::platform::is_foreign_path(&dotgit_path) {
+        return false;
+    }
     if dotgit_path.file_name() != Some(OsStr::new(".git")) {
         return false;
     }
@@ -615,7 +627,7 @@ fn admin_dir_owns_target(admin_dir: &Path, target_path: &Path, target_exists: bo
             return false;
         };
         let pointed = pointed.trim();
-        if pointed.is_empty() {
+        if pointed.is_empty() || crate::platform::is_foreign_path(Path::new(pointed)) {
             return false;
         }
         let resolved_admin = if Path::new(pointed).is_absolute() {
@@ -638,20 +650,10 @@ fn paths_match_fast(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
+    if crate::platform::is_foreign_path(a) || crate::platform::is_foreign_path(b) {
+        return false;
+    }
     normalize_for_compare(a) == normalize_for_compare(b)
-}
-
-fn parse_gitdir_target(admin_dir: &Path, content: &str) -> Option<PathBuf> {
-    let trimmed = content.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let raw = crate::platform::native_path(trimmed);
-    if raw.is_absolute() || crate::platform::is_foreign_path(&raw) {
-        Some(raw)
-    } else {
-        Some(crate::template::normalize(&admin_dir.join(raw)))
-    }
 }
 
 /// Canonicalize `path` if it exists; otherwise canonicalize its deepest
@@ -1666,7 +1668,7 @@ fn collect_checked_out_branches(git_dir: &Path) -> std::collections::HashMap<Str
         let admin = entry.path();
         let wt_path = fs::read_to_string(admin.join("gitdir"))
             .ok()
-            .and_then(|c| parse_gitdir_target(&admin, &c))
+            .and_then(|c| crate::repo::parse_worktree_gitdir(&admin, &c))
             .and_then(|p| p.parent().map(Path::to_path_buf))
             .unwrap_or_else(|| admin.clone());
         collect_worktree_in_use_branches(&admin, &wt_path, &mut map);
@@ -2505,5 +2507,50 @@ mod tests {
         );
         assert!(outside.join("top.txt").is_file());
         assert!(no_staging_leftovers(tmp.path()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn foreign_path_matching_main_or_missing_local_target_is_refused_safely() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let main = tmp.path().join("main");
+        init_repo(&main);
+        let ctx = repo_ctx(&main);
+
+        // (a) A foreign path whose drive-less spelling matches `ctx.main_root`
+        // must report the foreign-path refusal, not `Error::MainWorktree`.
+        let main_s = ctx.main_root.to_string_lossy();
+        let foreign_main = main_s.get(2..).unwrap().replace('\\', "/");
+        let target = RemoveTarget {
+            registry_name: "wt-main",
+            display_name: "wt-main",
+            path: Path::new(&foreign_main),
+            is_missing: false,
+        };
+        let err = remove_worktree_native(&ctx, &target, true).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(crate::platform::FOREIGN_LOCK_REASON),
+            "expected foreign refusal, got: {err}"
+        );
+
+        // (b) A foreign admin entry must never match a missing local Windows path
+        // sharing the same drive-less suffix.
+        let wt = tmp.path().join("wt-collide");
+        git(
+            &main,
+            &["worktree", "add", "-b", "wt-collide", wt.to_str().unwrap()],
+        );
+        let wt_canon = crate::platform::canonicalize(&wt).unwrap();
+        fs::remove_dir_all(&wt).unwrap();
+        let wt_s = wt_canon.to_string_lossy();
+        let foreign_wt = wt_s.get(2..).unwrap().replace('\\', "/");
+        let admin = ctx.git_dir.join("worktrees").join("wt-collide");
+        fs::write(admin.join("gitdir"), format!("{foreign_wt}/.git\n")).unwrap();
+
+        assert!(
+            !admin_dir_owns_target(&admin, &wt_canon, false),
+            "foreign admin entry must not match a Windows path"
+        );
     }
 }

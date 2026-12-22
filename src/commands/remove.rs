@@ -182,6 +182,9 @@ fn remove_worktree_inner(
 
 /// Is `path` (or a subdirectory of it) the current working directory?
 pub(crate) fn contains_cwd(path: &Path) -> bool {
+    if crate::platform::is_foreign_path(path) {
+        return false;
+    }
     let Ok(cwd) = std::env::current_dir() else {
         return false;
     };
@@ -262,5 +265,16 @@ mod tests {
             "a refused removal must not move the cwd"
         );
         assert!(dest.join("new.txt").is_file());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn contains_cwd_is_false_for_foreign_paths() {
+        let _guard = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cwd = crate::platform::canonicalize(&std::env::current_dir().unwrap()).unwrap();
+        let cwd_s = cwd.to_string_lossy();
+        let foreign_cwd = cwd_s.get(2..).unwrap().replace('\\', "/");
+        assert!(!contains_cwd(Path::new("/")));
+        assert!(!contains_cwd(Path::new(&foreign_cwd)));
     }
 }

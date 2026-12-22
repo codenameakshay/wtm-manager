@@ -200,7 +200,7 @@ fn read_one_entry(
         let head_content = read_small_text(&entry_path.join("HEAD"))?;
         let gitdir_raw = read_small_text(&entry_path.join("gitdir"))?;
         let (branch, head_refname, detached_oid) = parse_head_fields(&head_content);
-        let raw_wt_path = parse_gitdir_target(&entry_path, &gitdir_raw)
+        let raw_wt_path = crate::repo::parse_worktree_gitdir(&entry_path, &gitdir_raw)
             .as_deref()
             .and_then(Path::parent)
             .map(Path::to_path_buf);
@@ -261,6 +261,7 @@ fn read_one_entry(
             is_locked: true,
             lock_reason: admin
                 .lock_reason
+                .filter(|r| !r.is_empty())
                 .or_else(|| Some(crate::platform::FOREIGN_LOCK_REASON.to_string())),
             is_prunable: false,
             head_content: Some(admin.head_content),
@@ -396,19 +397,6 @@ fn read_and_cache_loose_oid(path: PathBuf, stamp: BulkStamp) -> Option<Oid20> {
     } else {
         put_loose_ref_with_stamp(path, stamp, CachedLooseRef::Invalid);
         None
-    }
-}
-
-fn parse_gitdir_target(entry_dir: &Path, content: &str) -> Option<PathBuf> {
-    let trimmed = content.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let raw = crate::platform::native_path(trimmed);
-    if raw.is_absolute() || crate::platform::is_foreign_path(&raw) {
-        Some(raw)
-    } else {
-        Some(crate::template::normalize(&entry_dir.join(raw)))
     }
 }
 

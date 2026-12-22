@@ -376,7 +376,8 @@ enum Outcome {
 /// closed rather than counting as clean), then remove natively (with `gitcmd`
 /// fallback when needed).
 fn remove_one(ctx: &RepoContext, c: &PruneCandidate, force: bool, announce: bool) -> Outcome {
-    let dirty_checked = !force && !c.info.is_missing;
+    let dirty_checked =
+        !force && !c.info.is_missing && !crate::platform::is_foreign_path(&c.info.path);
     if dirty_checked {
         match super::remove::is_dirty(&c.info.path) {
             Ok(true) => {
@@ -587,5 +588,63 @@ mod tests {
             1,
             "only main should remain"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn execute_bulk_remove_refuses_foreign_without_force_or_probing_disk() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = temp.path().join("main");
+        init_repo(&main);
+
+        // An unrelated dirty Windows repo whose drive-stripped path collides
+        // with a foreign entry.
+        let dirty_other = temp.path().join("dirty-other");
+        init_repo(&dirty_other);
+        std::fs::write(dirty_other.join("dirty.txt"), "x\n").unwrap();
+        let dirty_canon = crate::platform::canonicalize(&dirty_other).unwrap();
+        let dirty_s = dirty_canon.to_string_lossy();
+        let foreign_colliding = dirty_s.get(2..).unwrap().replace('\\', "/");
+
+        let wt1 = temp.path().join("wt-a");
+        let wt2 = temp.path().join("wt-b");
+        for (name, path) in [("wt-a", &wt1), ("wt-b", &wt2)] {
+            git(
+                &main,
+                &["worktree", "add", "-b", name, path.to_str().unwrap()],
+            );
+            std::fs::remove_dir_all(path).unwrap();
+        }
+        let admin_a = main.join(".git").join("worktrees").join("wt-a");
+        let admin_b = main.join(".git").join("worktrees").join("wt-b");
+        std::fs::write(admin_a.join("gitdir"), "/home/me/wt-a/.git\n").unwrap();
+        std::fs::write(
+            admin_b.join("gitdir"),
+            format!("{foreign_colliding}/.git\n"),
+        )
+        .unwrap();
+
+        let ctx = RepoContext {
+            main_root: main.clone(),
+            git_dir: main.join(".git"),
+            repo_name: "main".to_string(),
+        };
+        let items = worktree::list(&ctx, &ListOptions::default()).unwrap();
+        let foreign_rows: Vec<_> = items.into_iter().filter(|i| !i.is_main).collect();
+        let cands = selection_candidates(foreign_rows, &[]);
+        assert_eq!(cands.len(), 2);
+
+        let report = execute(&ctx, &cands, false, false, &|_| {});
+        assert_eq!(report.removed, 0);
+        assert!(report.skipped.is_empty(), "skipped: {:?}", report.skipped);
+        assert_eq!(report.failures.len(), 2, "failures: {:?}", report.failures);
+        for f in &report.failures {
+            assert!(
+                f.contains(crate::platform::FOREIGN_LOCK_REASON),
+                "expected foreign refusal, got: {f}"
+            );
+        }
+        assert!(admin_a.join("HEAD").is_file());
+        assert!(admin_b.join("HEAD").is_file());
     }
 }
