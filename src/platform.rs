@@ -63,10 +63,12 @@ pub(crate) fn is_foreign_path(path: &Path) -> bool {
 
 /// The macOS and Linux side: `C:/...`, `C:\...`, `//server/share` (as git on
 /// Windows writes `\\wsl.localhost\...`), or `\\server\share`. Git never writes
-/// any of these for a path on Unix.
+/// any of these for a path on Unix. A user can type `//tmp/wt` for `/tmp/wt`
+/// though, so a path with leading slashes that exists here is not foreign.
 #[cfg(not(windows))]
 pub(crate) fn is_foreign_path(path: &Path) -> bool {
-    is_foreign_unix_bytes(path.as_os_str().as_encoded_bytes())
+    let bytes = path.as_os_str().as_encoded_bytes();
+    is_foreign_unix_bytes(bytes) && !(bytes.starts_with(b"/") && path.exists())
 }
 
 #[cfg(any(not(windows), test))]
@@ -213,6 +215,16 @@ mod tests {
         ] {
             assert!(!is_foreign_unix_bytes(local.as_bytes()), "{local}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_path_with_two_leading_slashes_is_local() {
+        let tmp = tempfile::tempdir().unwrap();
+        let doubled = PathBuf::from(format!("/{}", tmp.path().display()));
+        assert!(doubled.to_string_lossy().starts_with("//"));
+        assert!(ensure_local(&doubled).is_ok());
+        assert!(ensure_local(&doubled.join("missing")).is_err());
     }
 
     #[cfg(unix)]
