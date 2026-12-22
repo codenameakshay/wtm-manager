@@ -275,8 +275,16 @@ fn shell_wrapper_cd_handles_spaces_and_removes_its_temp_file() {
         std::fs::create_dir_all(&temp).unwrap();
 
         let pwd = pwd_command();
+        // `mktemp -t` on macOS ignores `$TMPDIR`, which wtm uses to check the
+        // cd file, so create the file in the private directory directly.
+        let mktemp = if cfg!(target_os = "macos") {
+            r#"mktemp() { command mktemp "$TMPDIR/wtm-cd.XXXXXX"; }"#
+        } else {
+            ""
+        };
         let script = format!(
             r#"
+{mktemp}
 eval "$(command wtm init {shell})"
 builtin cd -- "$OUTSIDE" || exit 41
 wtm -C "$REPO_ROOT" switch feat-sp || exit 42

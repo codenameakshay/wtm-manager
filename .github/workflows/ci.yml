@@ -81,8 +81,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # windows-latest: gpui's DirectX renderer compiles its HLSL shaders
-        # with fxc.exe, which the runner image gets from the Windows SDK.
+        # windows-latest: debug builds compile gpui's shaders at startup, so
+        # only release builds (scripts/package-windows.ps1) need fxc.exe.
         os: [macos-latest, ubuntu-latest, windows-latest]
     steps:
       - name: Checkout

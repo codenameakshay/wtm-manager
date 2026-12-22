@@ -94,6 +94,19 @@ if ($env:CARGO_TARGET_DIR) {
     }
 }
 
+# Release builds of gpui compile shaders with fxc.exe, but gpui only looks on
+# PATH and in one fixed SDK version. Point it at the newest installed SDK.
+if (-not $SkipBuild -and -not $env:GPUI_FXC_PATH) {
+    $sdkBin = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+    $fxc = Get-ChildItem -Path (Join-Path $sdkBin '10.*\x64\fxc.exe') -ErrorAction SilentlyContinue |
+        Sort-Object { [version]$_.Directory.Parent.Name } -Descending |
+        Select-Object -First 1
+    if ($fxc) {
+        $env:GPUI_FXC_PATH = $fxc.FullName
+        Write-Host "==> shader compiler $($fxc.FullName)"
+    }
+}
+
 if (-not $SkipBuild) {
     $cargoArgs = @('build', '-p', 'wtm-gui', '--locked')
     if ($Configuration -eq 'release') {
