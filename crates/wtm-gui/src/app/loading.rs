@@ -454,6 +454,29 @@ impl WtmApp {
         .detach();
     }
 
+    /// Stop the watcher before a worktree is removed. Only Windows needs it:
+    /// a directory watch there blocks deleting that directory, so `wtm` could
+    /// not remove a worktree the app was watching. Other platforms do nothing.
+    /// Pair with [`Self::resume_watch_after_removal`] when the removal ends.
+    pub(super) fn pause_watch_for_removal(&mut self) {
+        if !cfg!(windows) {
+            return;
+        }
+        self.watch_paused = true;
+        self.watcher = None;
+        self.watched = None;
+    }
+
+    /// Re-arm the watcher once a removal has finished, on the worktrees that
+    /// are left.
+    pub(super) fn resume_watch_after_removal(&mut self, cx: &mut Context<Self>) {
+        if !cfg!(windows) {
+            return;
+        }
+        self.watch_paused = false;
+        self.sync_watcher(cx);
+    }
+
     /// (Re)target the zero-crawl watcher on a background thread whenever the
     /// active repository or its worktree set changes.
     fn sync_watcher(&mut self, cx: &mut Context<Self>) {
@@ -462,6 +485,12 @@ impl WtmApp {
             self.watched = None;
             return;
         };
+
+        if self.watch_paused {
+            self.watcher = None;
+            self.watched = None;
+            return;
+        }
 
         #[cfg(test)]
         if crate::watcher::DISABLED_FOR_TESTS.load(Ordering::Relaxed) {

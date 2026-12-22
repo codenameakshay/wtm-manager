@@ -16,6 +16,10 @@
 //! `crate::app::WtmApp` (sidebar/detail-panel toggle, repo switch) plus
 //! window close, handled here via `on_window_should_close`.
 
+// A release build on Windows is a GUI app: no console window opens beside it.
+// Debug builds keep the console so `cargo run` output stays visible.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod app;
 mod assets;
 mod context_menu;
@@ -44,9 +48,9 @@ use gpui::{
     SystemMenuType, TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowOptions,
 };
 // Only the client-side-decoration request below (`request_decorations`) uses
-// this; on macOS there is no such request to make, so the import would be
-// dead there.
-#[cfg(not(target_os = "macos"))]
+// this. macOS makes no such request, and Windows has no client-side
+// decorations at all, so the import would be dead on both.
+#[cfg(all(unix, not(target_os = "macos")))]
 use gpui::WindowDecorations;
 
 use app::WtmApp;
@@ -71,7 +75,7 @@ macro_rules! key_bindings {
         /// cheap unit structs) rather than cached, since `cx.bind_keys` only
         /// ever needs this once at startup.
         pub(crate) fn registered_key_bindings() -> Vec<KeyBinding> {
-            vec![$( KeyBinding::new($keys, $action, $ctx) ),*]
+            vec![$( KeyBinding::new(&ui::keystroke($keys), $action, $ctx) ),*]
         }
 
         /// Display mirror of `registered_key_bindings`; see the macro doc
@@ -144,13 +148,18 @@ fn titlebar_options() -> TitlebarOptions {
     }
 }
 
-/// Linux: `appears_transparent` and `traffic_light_position` are both
-/// documented as macOS-only concepts in gpui's own `TitlebarOptions` (the
+/// Linux and Windows: `appears_transparent` and `traffic_light_position` are
+/// both documented as macOS-only concepts in gpui's own `TitlebarOptions` (the
 /// former's doc comment points here, at `WindowOptions::window_decorations`,
 /// for what to use on Linux instead — see `request_decorations` below).
 /// `title` still does something real here though: X11's backend uses it to
 /// set `WM_NAME` (the taskbar/alt-tab label) regardless of who ends up
 /// drawing the frame around the window.
+///
+/// Windows: `appears_transparent: false` gives the native frame, with the
+/// standard caption buttons, dragging, resizing and snap. The app's own strip
+/// sits below it as a toolbar, without window controls, as on Linux when the
+/// window manager draws the frame.
 #[cfg(not(target_os = "macos"))]
 fn titlebar_options() -> TitlebarOptions {
     TitlebarOptions {
@@ -193,8 +202,14 @@ const WINDOW_BACKGROUND: WindowBackgroundAppearance = WindowBackgroundAppearance
 /// limitation shared by every app that draws rounded, shadowed client-side
 /// decorations, not specific to wtm); compositor-less X11 is rare enough
 /// today that this is judged worth it for the common case.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 const WINDOW_BACKGROUND: WindowBackgroundAppearance = WindowBackgroundAppearance::Transparent;
+
+/// Windows draws a native rectangular frame and no client-side rounded
+/// corners, so nothing needs to show through the window's edges. Opaque
+/// is also the one choice that never depends on DWM composition settings.
+#[cfg(windows)]
+const WINDOW_BACKGROUND: WindowBackgroundAppearance = WindowBackgroundAppearance::Opaque;
 
 /// Convert a persisted [`WindowFrame`] into gpui's `Bounds<Pixels>`.
 fn window_frame_bounds(frame: &WindowFrame) -> Bounds<Pixels> {
@@ -355,7 +370,7 @@ fn main() {
                 // `window_frame::wrap` and `render_titlebar` both read the
                 // real answer back from `window.window_decorations()` every
                 // frame rather than assuming this call was honored.
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(all(unix, not(target_os = "macos")))]
                 window.request_decorations(WindowDecorations::Client);
 
                 // Ask the platform to bring this window to the foreground

@@ -623,19 +623,31 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn set_mode(path: &Path, mode: u32) {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     }
 
+    #[cfg(unix)]
     fn symlink(path: &Path, target: &Path) {
         std::os::unix::fs::symlink(target, path).unwrap();
+    }
+
+    #[cfg(windows)]
+    fn symlink(path: &Path, target: &Path) {
+        if target.is_dir() {
+            std::os::windows::fs::symlink_dir(target, path).unwrap();
+        } else {
+            std::os::windows::fs::symlink_file(target, path).unwrap();
+        }
     }
 
     #[test]
     fn copies_file_with_contents_and_permissions() {
         let (_tmp, main, wt) = fixture();
         fs::write(main.join(".env"), "SECRET=1\n").unwrap();
+        #[cfg(unix)]
         set_mode(&main.join(".env"), 0o600);
 
         let config = make_config(
@@ -648,6 +660,7 @@ mod tests {
         run(&config, &main, &wt, true).unwrap();
 
         assert_eq!(fs::read_to_string(wt.join(".env")).unwrap(), "SECRET=1\n");
+        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(wt.join(".env")).unwrap().permissions().mode();
@@ -762,6 +775,54 @@ mod tests {
         assert_setup_error(err, "contains a symlink");
     }
 
+    /// A junction is what `mklink /J` makes; Rust reports it as a directory,
+    /// not as a symlink, so it needs its own check.
+    #[cfg(windows)]
+    fn junction(path: &Path, target: &Path) {
+        let made = crate::platform::command("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(path)
+            .arg(target)
+            .status()
+            .unwrap();
+        assert!(made.success(), "mklink /J failed");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_junctions_in_copy_sources_and_destination_parents() {
+        let (_tmp, main, wt) = fixture();
+        let outside = tempfile::tempdir().unwrap();
+        fs::create_dir(main.join("config")).unwrap();
+        fs::write(main.join("config").join("local.toml"), "a = 1\n").unwrap();
+        junction(&main.join("config").join("linked"), outside.path());
+        let config = make_config(
+            vec![CopyEntry {
+                path: "config".to_string(),
+                mode: CopyMode::Copy,
+            }],
+            vec![],
+        );
+        let err = run(&config, &main, &wt, true).unwrap_err();
+        assert_setup_error(err, "contains a symlink");
+
+        let (_tmp, main, wt) = fixture();
+        let outside = tempfile::tempdir().unwrap();
+        fs::create_dir(main.join("nested")).unwrap();
+        fs::write(main.join("nested").join("config.toml"), "key = 1\n").unwrap();
+        junction(&wt.join("nested"), outside.path());
+        let config = make_config(
+            vec![CopyEntry {
+                path: "nested/config.toml".to_string(),
+                mode: CopyMode::Copy,
+            }],
+            vec![],
+        );
+        let err = run(&config, &main, &wt, true).unwrap_err();
+        assert_setup_error(err, "escapes the new worktree");
+        assert!(!outside.path().join("config.toml").exists());
+    }
+
     #[test]
     fn rejects_symlink_cycles_during_recursive_copy() {
         let (_tmp, main, wt) = fixture();
@@ -801,7 +862,10 @@ mod tests {
             .is_symlink());
         let target = fs::read_link(&link).unwrap();
         assert!(target.is_absolute());
-        assert_eq!(target, fs::canonicalize(main.join(".env")).unwrap());
+        assert_eq!(
+            target,
+            crate::platform::canonicalize(&main.join(".env")).unwrap()
+        );
         assert_eq!(fs::read_to_string(&link).unwrap(), "SECRET=1\n");
     }
 
@@ -1006,11 +1070,10 @@ mod tests {
 
     #[test]
     fn cow_copy_preserves_contents_permissions_and_isolation() {
-        use std::os::unix::fs::PermissionsExt;
-
         let (_tmp, main, wt) = fixture();
         let payload = vec![0xABu8; 128 * 1024];
         fs::write(main.join("blob.bin"), &payload).unwrap();
+        #[cfg(unix)]
         set_mode(&main.join("blob.bin"), 0o640);
 
         let config = make_config(
@@ -1023,14 +1086,18 @@ mod tests {
         run(&config, &main, &wt, true).unwrap();
 
         assert_eq!(fs::read(wt.join("blob.bin")).unwrap(), payload);
-        assert_eq!(
-            fs::metadata(wt.join("blob.bin"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o640
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(wt.join("blob.bin"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o640
+            );
+        }
 
         // Mutating the copied file must not mutate the source (true CoW isolation).
         fs::write(wt.join("blob.bin"), b"modified").unwrap();

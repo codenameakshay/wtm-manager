@@ -95,15 +95,29 @@ fn shell_editor_command(editor: &str) -> String {
     let trimmed = editor.trim();
     let slashed = trimmed.replace('\\', "/");
     if Path::new(trimmed).is_file() {
-        return format!("'{}'", slashed.replace('\'', r"'\''"));
+        return quote_program(&slashed);
     }
     let bytes = trimmed.trim_start_matches(['"', '\'']).as_bytes();
     let drive_path = matches!(bytes, [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic());
-    if drive_path {
-        slashed
-    } else {
-        editor.to_string()
+    if !drive_path {
+        return editor.to_string();
     }
+    // An unquoted program path may contain spaces (`C:\Program Files\...\Code.exe --wait`):
+    // quote the shortest leading part that names a file and keep the arguments.
+    let split = trimmed
+        .char_indices()
+        .filter(|(_, ch)| ch.is_whitespace())
+        .map(|(index, _)| index)
+        .find(|&index| Path::new(&trimmed[..index]).is_file());
+    match split {
+        Some(end) => format!("{}{}", quote_program(&slashed[..end]), &slashed[end..]),
+        None => slashed,
+    }
+}
+
+#[cfg(windows)]
+fn quote_program(path: &str) -> String {
+    format!("'{}'", path.replace('\'', r"'\''"))
 }
 
 /// The shell gets the last word: `sh` also finds the tools bundled with git
@@ -333,6 +347,7 @@ mod tests {
         assert!(!is_literal_program("TERM=xterm-256color"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn preflight_checks_executable_bit_path_and_builtins() {
         use std::os::unix::fs::PermissionsExt;
@@ -355,5 +370,115 @@ mod tests {
         assert!(!preflight_program_available("definitely-not-a-real-wtm-editor").unwrap());
         assert!(preflight_program_available("sh").unwrap());
         assert!(preflight_program_available(":").unwrap());
+    }
+
+    /// A copy of `where.exe` under a name with a space, so the tests need no
+    /// fixture program of their own. `where <name>` exits 0 only when it finds
+    /// `<name>` on `PATH`.
+    #[cfg(windows)]
+    fn where_copy(dir: &std::path::Path) -> std::path::PathBuf {
+        let dir = dir.join("my tools");
+        std::fs::create_dir(&dir).unwrap();
+        let tool = dir.join("where copy.exe");
+        std::fs::copy(r"C:\Windows\System32\where.exe", &tool).unwrap();
+        tool
+    }
+
+    #[cfg(windows)]
+    fn slashed(path: &std::path::Path) -> String {
+        path.to_string_lossy().replace('\\', "/")
+    }
+
+    #[cfg(windows)]
+    fn sh_runs(editor: &str) -> bool {
+        let command = super::shell_editor_command(editor);
+        crate::platform::shell()
+            .arg("-c")
+            .arg(&command)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shell_editor_command_quotes_windows_program_paths() {
+        use super::shell_editor_command;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let tool = where_copy(tmp.path());
+        let quoted = format!("'{}'", slashed(&tool));
+
+        // A whole path with spaces, unquoted.
+        assert_eq!(shell_editor_command(&tool.to_string_lossy()), quoted);
+        // The same path followed by arguments.
+        assert_eq!(
+            shell_editor_command(&format!("{} hostname", tool.display())),
+            format!("{quoted} hostname")
+        );
+        // A quoted path with arguments is already shell syntax: only the separators change.
+        assert_eq!(
+            shell_editor_command(&format!("\"{}\" --wait", tool.display())),
+            format!("\"{}\" --wait", slashed(&tool))
+        );
+        // A plain drive path without spaces.
+        assert_eq!(
+            shell_editor_command(r"C:\Windows\System32\where.exe hostname"),
+            "'C:/Windows/System32/where.exe' hostname"
+        );
+        // A bare name is left for the shell and PATH.
+        assert_eq!(shell_editor_command("code --wait"), "code --wait");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_editor_commands_with_paths_run_through_sh() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let tool = where_copy(tmp.path());
+
+        assert!(sh_runs(&format!("{} hostname", tool.display())));
+        assert!(sh_runs(&format!("\"{}\" hostname", tool.display())));
+        assert!(sh_runs(&format!("'{}' hostname", slashed(&tool))));
+        assert!(!sh_runs(&format!(
+            "\"{}\" definitely-not-a-real-wtm-editor",
+            tool.display()
+        )));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn preflight_finds_windows_programs_by_path_and_bare_name() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let tool = where_copy(tmp.path());
+
+        assert!(preflight_program_available(&tool.to_string_lossy()).unwrap());
+        assert!(preflight_program_available(&slashed(&tool)).unwrap());
+        assert!(!preflight_program_available(
+            &tmp.path()
+                .join("my tools")
+                .join("missing.exe")
+                .to_string_lossy()
+        )
+        .unwrap());
+
+        // `.exe` on PATH.
+        assert!(preflight_program_available("where").unwrap());
+        assert!(preflight_program_available("sh").unwrap());
+        assert!(!preflight_program_available("definitely-not-a-real-wtm-editor").unwrap());
+
+        // `.cmd` on PATH: a directory prepended to PATH for this test only.
+        let shim_dir = tmp.path().join("shims");
+        std::fs::create_dir(&shim_dir).unwrap();
+        std::fs::write(shim_dir.join("wtm-probe.cmd"), "@echo off\r\n").unwrap();
+        let original = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths = vec![shim_dir];
+        paths.extend(std::env::split_paths(&original));
+        std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
+        let found = preflight_program_available("wtm-probe");
+        std::env::set_var("PATH", original);
+        assert!(found.unwrap());
     }
 }

@@ -531,7 +531,7 @@ fn resolve_hooks_dir(ctx: &RepoContext, configured: Option<&str>) -> Option<Path
         return None;
     }
     if let Some(rest) = raw.strip_prefix("~/") {
-        let home = std::env::var_os("HOME")?;
+        let home = crate::platform::home_env()?;
         return Some(PathBuf::from(home).join(rest));
     }
     let p = Path::new(raw);
@@ -549,7 +549,7 @@ fn resolve_global_attributes_file(configured: Option<&str>) -> Option<PathBuf> {
             return None;
         }
         if let Some(rest) = raw.strip_prefix("~/") {
-            return std::env::var_os("HOME").map(|h| PathBuf::from(h).join(rest));
+            return crate::platform::home_env().map(|h| PathBuf::from(h).join(rest));
         }
         return Some(PathBuf::from(raw));
     }
@@ -558,7 +558,7 @@ fn resolve_global_attributes_file(configured: Option<&str>) -> Option<PathBuf> {
             return Some(PathBuf::from(xdg).join("git").join("attributes"));
         }
     }
-    std::env::var_os("HOME").map(|h| {
+    crate::platform::home_env().map(|h| {
         PathBuf::from(h)
             .join(".config")
             .join("git")

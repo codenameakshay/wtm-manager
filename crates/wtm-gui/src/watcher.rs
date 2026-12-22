@@ -91,7 +91,9 @@ struct ResolvedTarget {
 
 impl ResolvedTarget {
     fn from_target(target: &WatchTarget) -> Self {
-        let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        // `platform::canonicalize` drops the `\\?\` prefix on Windows, so these
+        // paths compare equal to the ones notify reports.
+        let canon = |p: &Path| wtm::platform::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         let canon_git_dir = canon(&target.git_dir);
         let mut worktrees: Vec<(String, PathBuf, PathBuf)> = target
             .worktrees

@@ -282,12 +282,21 @@ fn remove_worktree_core(
     #[cfg(windows)]
     match stage_with_retry(target.path) {
         Some(staged_dir) => {
+            // Same order as Unix: the tree goes first, so a failure keeps the
+            // admin entry and is reported instead of leaving a silent leftover.
+            remove_tree_fast_opts(&staged_dir, parallel_subdirs, UnlinkGate::Foreground).map_err(
+                |e| {
+                    Error::Other(format!(
+                        "could not finish deleting worktree '{}': {e}. What is left of it was moved to {}",
+                        target.display_name,
+                        staged_dir.display()
+                    ))
+                },
+            )?;
             remove_admin_dir_fast(&admin_dir)?;
             if cleanup_empty_worktrees_dir {
                 try_remove_empty_worktrees_dir(&ctx.git_dir);
             }
-            // Leftovers are retried by `cleanup_stale_reap_dirs`.
-            let _ = remove_tree_fast_opts(&staged_dir, parallel_subdirs, UnlinkGate::Foreground);
             return Ok(None);
         }
         None if !force => {
@@ -1928,9 +1937,18 @@ mod tests {
         fs::create_dir_all(&ro_dir).unwrap();
         let ro_file = ro_dir.join("secret.txt");
         fs::write(&ro_file, "readonly\n").unwrap();
-        fs::set_permissions(&ro_file, fs::Permissions::from_mode(0o444)).unwrap();
-        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
-        fs::set_permissions(wt.join("locked_dir"), fs::Permissions::from_mode(0o555)).unwrap();
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&ro_file, fs::Permissions::from_mode(0o444)).unwrap();
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            fs::set_permissions(wt.join("locked_dir"), fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        #[cfg(windows)]
+        for path in [&ro_file, &ro_dir, &wt.join("locked_dir")] {
+            let mut perms = fs::metadata(path).unwrap().permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(path, perms).unwrap();
+        }
 
         let ctx = repo_ctx(&main);
         let target = RemoveTarget {
@@ -2103,6 +2121,7 @@ mod tests {
         let marker = tmp.path().join("hook-ran");
         let hook = main.join(".git/hooks/reference-transaction");
         fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
 
         let ctx = repo_ctx(&main);
@@ -2268,6 +2287,7 @@ mod tests {
 
         // Set a distinctive permission mode on `.git/config` and verify preservation.
         let cfg_path = git_dir.join("config");
+        #[cfg(unix)]
         fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o640)).unwrap();
 
         let failures = delete_branches_native(
@@ -2281,8 +2301,11 @@ mod tests {
         assert!(!failed_names.contains("deletable-br"));
 
         // Preserved config mode after rewriting out `branch.deletable-br`.
-        let mode_after = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o7777;
-        assert_eq!(mode_after, 0o640);
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o7777,
+            0o640
+        );
         let cfg_text = fs::read_to_string(&cfg_path).unwrap();
         assert!(!cfg_text.contains("deletable-br"));
     }
@@ -2345,5 +2368,108 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with(".wtm-reap."))
             .collect();
         assert!(leftovers.is_empty(), "leftover staging dirs: {leftovers:?}");
+    }
+
+    /// A linked worktree whose files are committed, so a non-forced removal
+    /// gets past the dirty check and reaches the directory itself.
+    #[cfg(windows)]
+    fn committed_worktree(tmp: &Path, name: &str) -> (PathBuf, PathBuf, RepoContext) {
+        let main = tmp.join("main");
+        init_repo(&main);
+        let wt = tmp.join(name);
+        git(
+            &main,
+            &["worktree", "add", "-b", name, wt.to_str().unwrap()],
+        );
+        fs::write(wt.join("held.txt"), "held\n").unwrap();
+        fs::write(wt.join("other.txt"), "other\n").unwrap();
+        git(&wt, &["add", "."]);
+        git(&wt, &["commit", "-m", "files"]);
+        let ctx = repo_ctx(&main);
+        (main, wt, ctx)
+    }
+
+    #[cfg(windows)]
+    fn no_staging_leftovers(parent: &Path) -> bool {
+        fs::read_dir(parent)
+            .unwrap()
+            .flatten()
+            .all(|e| !e.file_name().to_string_lossy().starts_with(".wtm-reap."))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_remove_refuses_while_a_file_inside_is_open_and_deletes_nothing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (main, wt, ctx) = committed_worktree(tmp.path(), "wt-open");
+        let held = fs::File::open(wt.join("held.txt")).unwrap();
+
+        let target = RemoveTarget {
+            registry_name: "wt-open",
+            display_name: "wt-open",
+            path: &wt,
+            is_missing: false,
+        };
+        let err = remove_worktree_native(&ctx, &target, false).unwrap_err();
+        assert!(
+            err.to_string().contains("Nothing was deleted"),
+            "expected an in-use refusal, got: {err}"
+        );
+        assert!(wt.join("held.txt").is_file());
+        assert!(wt.join("other.txt").is_file(), "no file may be deleted");
+        assert!(
+            main.join(".git/worktrees/wt-open").is_dir(),
+            "admin entry must survive a refused removal"
+        );
+        assert!(no_staging_leftovers(tmp.path()));
+
+        // (b) The same removal succeeds once the handle is closed.
+        drop(held);
+        remove_worktree_native(&ctx, &target, false).unwrap();
+        assert!(!wt.exists());
+        assert!(!main.join(".git/worktrees/wt-open").exists());
+        assert!(no_staging_leftovers(tmp.path()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_remove_unlinks_junctions_and_symlinks_without_touching_targets() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (main, wt, ctx) = committed_worktree(tmp.path(), "wt-links");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(outside.join("inner")).unwrap();
+        fs::write(outside.join("inner").join("precious.txt"), "keep\n").unwrap();
+        fs::write(outside.join("top.txt"), "keep\n").unwrap();
+
+        let junction = wt.join("junction");
+        let made = crate::platform::command("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&outside)
+            .status()
+            .unwrap();
+        assert!(made.success(), "mklink /J failed");
+        std::os::windows::fs::symlink_dir(&outside, wt.join("dirlink")).unwrap();
+        fs::create_dir(wt.join("nested")).unwrap();
+        std::os::windows::fs::symlink_dir(&outside, wt.join("nested").join("dirlink")).unwrap();
+
+        let target = RemoveTarget {
+            registry_name: "wt-links",
+            display_name: "wt-links",
+            path: &wt,
+            is_missing: false,
+        };
+        // Links are untracked, so this needs `force` to get past the dirty check.
+        remove_worktree_native(&ctx, &target, true).unwrap();
+
+        assert!(!wt.exists());
+        assert!(!main.join(".git/worktrees/wt-links").exists());
+        assert_eq!(
+            fs::read_to_string(outside.join("inner").join("precious.txt")).unwrap(),
+            "keep\n",
+            "a junction or symlink target must never be deleted"
+        );
+        assert!(outside.join("top.txt").is_file());
+        assert!(no_staging_leftovers(tmp.path()));
     }
 }

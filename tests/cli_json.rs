@@ -5,7 +5,7 @@ mod common;
 
 use std::path::Path;
 
-use common::{find_entry, stdout_str, TestRepo};
+use common::{canon, find_entry, stdout_str, TestRepo};
 use predicates::prelude::*;
 
 /// Stable field names declared in src/model.rs — the JSON contract.
@@ -194,7 +194,7 @@ fn remove_json_then_path_fails() {
     let repo = TestRepo::new();
     repo.wtm().args(["add", "gone"]).assert().success();
     let wt = repo.default_worktree_path("gone");
-    let path = wt.canonicalize().unwrap();
+    let path = canon(&wt);
 
     let assert = repo
         .wtm()

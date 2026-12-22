@@ -700,7 +700,11 @@ impl WtmApp {
                     .when(multi_count > 1, |this| {
                         this.child(self.render_selection_bar(
                             multi_count,
-                            "⇧-click extends · ⌘-click toggles · ⎋ clears",
+                            if cfg!(windows) {
+                                "Shift+click extends · Ctrl+click toggles · Esc clears"
+                            } else {
+                                "⇧-click extends · ⌘-click toggles · ⎋ clears"
+                            },
                             &theme,
                             cx,
                         ))
@@ -800,7 +804,7 @@ impl WtmApp {
                                                         let modifiers = event.modifiers();
                                                         if modifiers.shift {
                                                             this.extend_selection_range(ix, cx);
-                                                        } else if modifiers.platform {
+                                                        } else if ui::primary_held(modifiers) {
                                                             this.toggle_row_selection(ix, cx);
                                                         } else {
                                                             this.select(ix, cx);

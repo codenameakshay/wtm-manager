@@ -750,7 +750,9 @@ impl Theme {
     pub fn window_background_appearance(&self) -> gpui::WindowBackgroundAppearance {
         if self.is_glass() {
             gpui::WindowBackgroundAppearance::Blurred
-        } else if cfg!(target_os = "macos") {
+        } else if cfg!(any(target_os = "macos", windows)) {
+            // Windows also gets a native rectangular frame, which needs nothing
+            // composited behind its corners.
             gpui::WindowBackgroundAppearance::Opaque
         } else {
             // Linux keeps Transparent even when not glass — window_frame's

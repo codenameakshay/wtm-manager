@@ -58,7 +58,14 @@ pub(crate) fn discover_with_current_root(
     match discover_fast_path(&start_path, current_euid()) {
         FastDiscover::Found(ctx, cur) => Ok((ctx, cur)),
         FastDiscover::NotFound => Err(Error::RepoNotFound(start_path)),
-        FastDiscover::Fallback => discover_via_git2(&start_path),
+        FastDiscover::Fallback => {
+            // libgit2 walks up from the path as written, which misses the
+            // repository behind a symlinked directory. The fast path resolves
+            // that itself, but on Windows it always falls back.
+            #[cfg(windows)]
+            let start_path = canonicalize_lossy(&start_path);
+            discover_via_git2(&start_path)
+        }
     }
 }
 
@@ -349,9 +356,12 @@ mod tests {
         init_repo(&main);
 
         let ctx = discover(Some(&main)).unwrap();
-        let canon = fs::canonicalize(&main).unwrap();
+        let canon = crate::platform::canonicalize(&main).unwrap();
         assert_eq!(ctx.main_root, canon);
-        assert_eq!(ctx.git_dir, fs::canonicalize(main.join(".git")).unwrap());
+        assert_eq!(
+            ctx.git_dir,
+            crate::platform::canonicalize(&main.join(".git")).unwrap()
+        );
         assert_eq!(ctx.repo_name, "main");
         ctx.open_main().unwrap();
     }
@@ -365,7 +375,7 @@ mod tests {
         fs::create_dir_all(&sub).unwrap();
 
         let ctx = discover(Some(&sub)).unwrap();
-        assert_eq!(ctx.main_root, fs::canonicalize(&main).unwrap());
+        assert_eq!(ctx.main_root, crate::platform::canonicalize(&main).unwrap());
     }
 
     #[test]
@@ -381,15 +391,18 @@ mod tests {
 
         // From the worktree root.
         let ctx = discover(Some(&wt)).unwrap();
-        assert_eq!(ctx.main_root, fs::canonicalize(&main).unwrap());
+        assert_eq!(ctx.main_root, crate::platform::canonicalize(&main).unwrap());
         assert_eq!(ctx.repo_name, "main");
-        assert_eq!(ctx.git_dir, fs::canonicalize(main.join(".git")).unwrap());
+        assert_eq!(
+            ctx.git_dir,
+            crate::platform::canonicalize(&main.join(".git")).unwrap()
+        );
 
         // From a subdirectory inside the worktree.
         let sub = wt.join("nested").join("dir");
         fs::create_dir_all(&sub).unwrap();
         let ctx = discover(Some(&sub)).unwrap();
-        assert_eq!(ctx.main_root, fs::canonicalize(&main).unwrap());
+        assert_eq!(ctx.main_root, crate::platform::canonicalize(&main).unwrap());
     }
 
     #[test]
@@ -415,7 +428,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let main = tmp.path().join("main");
         init_repo(&main);
-        let canon_main = fs::canonicalize(&main).unwrap();
+        let canon_main = crate::platform::canonicalize(&main).unwrap();
 
         let (ctx, cur) = discover_with_current_root(Some(&main)).unwrap();
         assert_eq!(ctx.main_root, canon_main);
@@ -429,7 +442,7 @@ mod tests {
         );
         let sub = wt.join("a").join("b");
         fs::create_dir_all(&sub).unwrap();
-        let canon_wt = fs::canonicalize(&wt).unwrap();
+        let canon_wt = crate::platform::canonicalize(&wt).unwrap();
 
         let (ctx, cur) = discover_with_current_root(Some(&sub)).unwrap();
         assert_eq!(ctx.main_root, canon_main);
@@ -443,7 +456,7 @@ mod tests {
         );
         let nested_sub = nested.join("deep");
         fs::create_dir_all(&nested_sub).unwrap();
-        let canon_nested = fs::canonicalize(&nested).unwrap();
+        let canon_nested = crate::platform::canonicalize(&nested).unwrap();
 
         let (ctx, cur) = discover_with_current_root(Some(&nested_sub)).unwrap();
         assert_eq!(ctx.main_root, canon_main);
@@ -451,7 +464,10 @@ mod tests {
 
         // Symlink pointing into a linked worktree subdir resolves cleanly.
         let link = tmp.path().join("sym-sub");
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&sub, &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&sub, &link).unwrap();
         let (ctx, cur) = discover_with_current_root(Some(&link)).unwrap();
         assert_eq!(ctx.main_root, canon_main);
         assert_eq!(cur.as_deref(), Some(canon_wt.as_path()));
@@ -487,6 +503,9 @@ mod tests {
         assert!(matches!(err, Error::RepoNotFound(_)), "got: {err}");
     }
 
+    // Windows has no owner-uid check: the fast path always defers to libgit2
+    // there, so the uid-based expectations only exist on Unix.
+    #[cfg(unix)]
     #[test]
     fn fast_path_rejects_uid_mismatch_and_triggers_fallback() {
         let tmp = tempfile::TempDir::new().unwrap();

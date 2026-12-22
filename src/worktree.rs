@@ -1517,7 +1517,7 @@ mod tests {
 
         let feat = entry(&infos, "feat");
         assert_eq!(feat.branch.as_deref(), Some("feat"));
-        assert_eq!(feat.path, fs::canonicalize(&dest).unwrap());
+        assert_eq!(feat.path, crate::platform::canonicalize(&dest).unwrap());
         assert!(!feat.is_missing);
         assert!(!feat.is_main);
         assert!(feat.head.is_some());
@@ -2043,7 +2043,7 @@ mod tests {
         );
         assert_eq!(
             find_branch_checked_out(&ctx, "feat/topic").unwrap(),
-            Some(fs::canonicalize(&dest).unwrap())
+            Some(crate::platform::canonicalize(&dest).unwrap())
         );
         assert_eq!(find_branch_checked_out(&ctx, "unattached").unwrap(), None);
     }
@@ -2058,7 +2058,11 @@ mod tests {
 
         // Symlink `<git_dir>/worktrees/sym-target` -> `real-wt`.
         let wt_reg = ctx.git_dir.join("worktrees");
+        #[cfg(unix)]
         std::os::unix::fs::symlink(wt_reg.join("real-wt"), wt_reg.join("sym-target")).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(wt_reg.join("real-wt"), wt_reg.join("sym-target"))
+            .unwrap();
 
         // Exact registry name ("sym-target") must win over branch "sym-target" on "alpha".
         let found = find_light(&ctx, "sym-target").unwrap();

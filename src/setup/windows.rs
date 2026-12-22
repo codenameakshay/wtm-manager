@@ -35,7 +35,7 @@ pub(super) fn materialize_at(
     for component in parents {
         parent.push(component);
         match fs::symlink_metadata(&parent) {
-            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+            Ok(meta) if meta.is_dir() && !is_link(&meta) => {}
             Ok(_) => {
                 return Err(Error::Setup(format!(
                     "setup.copy path '{display}' escapes the new worktree through a symlink or non-directory parent"
@@ -78,9 +78,18 @@ pub(super) fn materialize_at(
     Ok(true)
 }
 
+/// A symlink or a junction. Rust reports only symlinks as `is_symlink`, but a
+/// junction redirects reads and writes the same way.
+fn is_link(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    meta.file_type().is_symlink()
+        || (meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+}
+
 fn copy_recursive(source: &Path, dest: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(source)?;
-    if meta.file_type().is_symlink() {
+    if is_link(&meta) {
         return Err(Error::Setup(format!(
             "setup.copy source '{}' contains a symlink",
             source.display()

@@ -9,24 +9,73 @@ use std::path::{Path, PathBuf};
 use common::{stdout_str, TestRepo};
 use predicates::prelude::*;
 
+/// `path` in the form the POSIX shell uses (`/c/…` on Windows). Remote paths
+/// (roots, `host rm` arguments, the scripts' output) are always in that form.
+fn posix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy().replace('\\', "/");
+        let mut chars = text.chars();
+        match (chars.next(), chars.next()) {
+            (Some(drive), Some(':')) if drive.is_ascii_alphabetic() => {
+                PathBuf::from(format!("/{}{}", drive.to_ascii_lowercase(), &text[2..]))
+            }
+            _ => PathBuf::from(text),
+        }
+    }
+    #[cfg(not(windows))]
+    path.to_path_buf()
+}
+
+/// A `wtm` command whose fake host runs the scripts with a POSIX-style git.
+fn wtm_posix(repo: &TestRepo) -> assert_cmd::Command {
+    let mut cmd = repo.wtm();
+    if let Some((name, value)) = posix_git_env() {
+        cmd.env(name, value);
+    }
+    cmd
+}
+
+/// The environment that gives the fake hosts' `sh` a POSIX-style `git`, or
+/// nothing on Unix. Git on Windows prints `C:/…` where a POSIX host prints
+/// `/…`; the scripts compare the two (see `remote.rs`). An exported function
+/// reaches the `sh` that the fake-ssh launcher starts.
+fn posix_git_env() -> Option<(String, String)> {
+    #[cfg(windows)]
+    {
+        static FUNCTION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let function = FUNCTION.get_or_init(|| {
+            let real = wtm::platform::shell()
+                .args(["-c", "command -v git"])
+                .output()
+                .unwrap();
+            let real = String::from_utf8(real.stdout).unwrap();
+            r#"() { _wtm_out=$("REAL" "$@"); _wtm_rc=$?; if [ -n "$_wtm_out" ]; then printf '%s\n' "$_wtm_out" | sed 's#\(^\|[[:space:]]\)\([A-Za-z]\):/#\1/\L\2/#g'; fi; return $_wtm_rc; }"#
+                .replace("REAL", real.trim())
+        });
+        Some(("BASH_FUNC_git%%".to_string(), function.clone()))
+    }
+    #[cfg(not(windows))]
+    None
+}
+
 fn host_add(
     repo: &TestRepo,
     ssh: &Path,
     destination: &str,
     roots: &[&Path],
 ) -> assert_cmd::assert::Assert {
-    let mut cmd = repo.wtm();
+    let mut cmd = wtm_posix(repo);
     cmd.env("WTM_SSH", ssh);
     cmd.args(["host", "add", "vps", destination]);
     for root in roots {
-        cmd.arg("--root").arg(root);
+        cmd.arg("--root").arg(posix(root));
     }
     cmd.assert()
 }
 
 fn host_list_json(repo: &TestRepo, ssh: &Path) -> serde_json::Value {
-    let assert = repo
-        .wtm()
+    let assert = wtm_posix(repo)
         .env("WTM_SSH", ssh)
         .args(["host", "list", "--json"])
         .assert()
@@ -40,13 +89,13 @@ fn host_add_list_forget_round_trip() {
     let ssh = common::write_fake_ssh(repo.base());
 
     let base = repo.base().to_path_buf();
-    repo.wtm()
+    wtm_posix(&repo)
         .env("WTM_SSH", &ssh)
         .args(["host", "add", "vps", "ubuntu@example.com"])
         .arg("--root")
-        .arg(base.join("code"))
+        .arg(posix(&base.join("code")))
         .arg("--root")
-        .arg(base.join("work"))
+        .arg(posix(&base.join("work")))
         .assert()
         .success();
 
@@ -58,8 +107,8 @@ fn host_add_list_forget_round_trip() {
     assert_eq!(
         arr[0]["roots"],
         serde_json::json!([
-            base.join("code").to_string_lossy(),
-            base.join("work").to_string_lossy(),
+            posix(&base.join("code")).to_string_lossy(),
+            posix(&base.join("work")).to_string_lossy(),
         ])
     );
 
@@ -69,14 +118,14 @@ fn host_add_list_forget_round_trip() {
     assert_eq!(arr.len(), 1, "re-adding must replace, not duplicate");
     assert_eq!(arr[0]["destination"], "ubuntu@other.example.com");
 
-    repo.wtm()
+    wtm_posix(&repo)
         .env("WTM_SSH", &ssh)
         .args(["host", "forget", "vps"])
         .assert()
         .success();
     assert_eq!(host_list_json(&repo, &ssh), serde_json::json!([]));
 
-    repo.wtm()
+    wtm_posix(&repo)
         .env("WTM_SSH", &ssh)
         .args(["host", "forget", "vps"])
         .assert()
@@ -89,7 +138,7 @@ fn host_add_rejects_bad_destination() {
     let repo = TestRepo::new();
     let ssh = common::write_fake_ssh(repo.base());
 
-    repo.wtm()
+    wtm_posix(&repo)
         .env("WTM_SSH", &ssh)
         .args(["host", "add", "vps", "--", "-oProxyCommand=evil"])
         .assert()
@@ -102,13 +151,18 @@ fn host_add_rejects_bad_destination() {
 fn host_scan_json_lists_repo_worktrees_and_sizes() {
     let repo = TestRepo::new();
     let ssh = common::write_fake_ssh(repo.base());
-    repo.wtm().args(["add", "feature-a"]).assert().success();
-    repo.wtm().args(["add", "feature-b"]).assert().success();
+    wtm_posix(&repo)
+        .args(["add", "feature-a"])
+        .assert()
+        .success();
+    wtm_posix(&repo)
+        .args(["add", "feature-b"])
+        .assert()
+        .success();
 
     host_add(&repo, &ssh, "ubuntu@example.com", &[repo.base()]).success();
 
-    let assert = repo
-        .wtm()
+    let assert = wtm_posix(&repo)
         .env("WTM_SSH", &ssh)
         .args(["host", "scan", "vps", "--json"])
         .assert()
@@ -120,7 +174,7 @@ fn host_scan_json_lists_repo_worktrees_and_sizes() {
     assert_eq!(repo_obj["name"], "repo");
     assert_eq!(
         PathBuf::from(repo_obj["path"].as_str().expect("path")),
-        repo.root()
+        posix(repo.root())
     );
 
     let worktrees = repo_obj["worktrees"].as_array().expect("worktrees array");
@@ -146,12 +200,14 @@ fn host_scan_json_lists_repo_worktrees_and_sizes() {
 fn host_scan_no_size_omits_sizes_and_text_table_shows_repo() {
     let repo = TestRepo::new();
     let ssh = common::write_fake_ssh(repo.base());
-    repo.wtm().args(["add", "feature-a"]).assert().success();
+    wtm_posix(&repo)
+        .args(["add", "feature-a"])
+        .assert()
+        .success();
 
     host_add(&repo, &ssh, "ubuntu@example.com", &[repo.base()]).success();
 
-    let assert = repo
-        .wtm()
+    let assert = wtm_posix(&repo)
         .env("WTM_SSH", &ssh)
         .args(["host", "scan", "vps", "--no-size", "--json"])
         .assert()
@@ -163,8 +219,7 @@ fn host_scan_no_size_omits_sizes_and_text_table_shows_repo() {
         }
     }
 
-    let assert = repo
-        .wtm()
+    let assert = wtm_posix(&repo)
         .env("WTM_SSH", &ssh)
         .args(["host", "scan", "vps"])
         .assert()
@@ -179,18 +234,20 @@ fn host_scan_no_size_omits_sizes_and_text_table_shows_repo() {
 fn host_rm_removes_worktree_and_branch() {
     let repo = TestRepo::new();
     let ssh = common::write_fake_ssh(repo.base());
-    repo.wtm().args(["add", "feature-a"]).assert().success();
+    wtm_posix(&repo)
+        .args(["add", "feature-a"])
+        .assert()
+        .success();
     let path = repo.default_worktree_path("feature-a");
 
     host_add(&repo, &ssh, "ubuntu@example.com", &[repo.base()]).success();
 
-    let assert = repo
-        .wtm()
+    let assert = wtm_posix(&repo)
         .env("WTM_SSH", &ssh)
         .arg("host")
         .arg("rm")
         .arg("vps")
-        .arg(&path)
+        .arg(posix(&path))
         .arg("--with-branch")
         .arg("--json")
         .assert()
@@ -210,28 +267,31 @@ fn host_rm_removes_worktree_and_branch() {
 fn host_rm_refuses_dirty_without_force() {
     let repo = TestRepo::new();
     let ssh = common::write_fake_ssh(repo.base());
-    repo.wtm().args(["add", "feature-a"]).assert().success();
+    wtm_posix(&repo)
+        .args(["add", "feature-a"])
+        .assert()
+        .success();
     let path = repo.default_worktree_path("feature-a");
     fs::write(path.join("scratch.txt"), "x").expect("write scratch file");
 
     host_add(&repo, &ssh, "ubuntu@example.com", &[repo.base()]).success();
 
-    repo.wtm()
+    wtm_posix(&repo)
         .env("WTM_SSH", &ssh)
         .arg("host")
         .arg("rm")
         .arg("vps")
-        .arg(&path)
+        .arg(posix(&path))
         .assert()
         .failure();
     assert!(path.exists());
 
-    repo.wtm()
+    wtm_posix(&repo)
         .env("WTM_SSH", &ssh)
         .arg("host")
         .arg("rm")
         .arg("vps")
-        .arg(&path)
+        .arg(posix(&path))
         .arg("--force")
         .assert()
         .success();
@@ -244,12 +304,12 @@ fn host_rm_refuses_main_worktree() {
     let ssh = common::write_fake_ssh(repo.base());
     host_add(&repo, &ssh, "ubuntu@example.com", &[repo.base()]).success();
 
-    repo.wtm()
+    wtm_posix(&repo)
         .env("WTM_SSH", &ssh)
         .arg("host")
         .arg("rm")
         .arg("vps")
-        .arg(repo.root())
+        .arg(posix(repo.root()))
         .assert()
         .failure()
         .stderr(predicate::str::contains("main worktree"));
@@ -260,13 +320,13 @@ fn host_rm_with_branch_refuses_protected_branch() {
     let repo = TestRepo::new();
     let ssh = common::write_fake_ssh(repo.base());
     host_add(&repo, &ssh, "ubuntu@example.com", &[repo.base()]).success();
-    repo.wtm().args(["add", "develop"]).assert().success();
+    wtm_posix(&repo).args(["add", "develop"]).assert().success();
     let path = repo.default_worktree_path("develop");
 
-    repo.wtm()
+    wtm_posix(&repo)
         .env("WTM_SSH", &ssh)
         .args(["host", "rm", "vps"])
-        .arg(&path)
+        .arg(posix(&path))
         .arg("--with-branch")
         .assert()
         .failure()
@@ -278,17 +338,17 @@ fn host_rm_with_branch_refuses_protected_branch() {
 fn host_rm_with_branch_respects_repo_protected_branches() {
     let repo = TestRepo::new();
     let ssh = common::write_fake_ssh(repo.base());
-    repo.wtm().args(["add", "keep"]).assert().success();
+    wtm_posix(&repo).args(["add", "keep"]).assert().success();
     let keep_path = repo.default_worktree_path("keep");
 
     repo.write_repo_config("[prune]\nprotected_branches = [\"main\", \"keep\"]\n");
 
     host_add(&repo, &ssh, "ubuntu@example.com", &[repo.base()]).success();
 
-    repo.wtm()
+    wtm_posix(&repo)
         .env("WTM_SSH", &ssh)
         .args(["host", "rm", "vps"])
-        .arg(&keep_path)
+        .arg(posix(&keep_path))
         .arg("--with-branch")
         .assert()
         .failure()
@@ -304,7 +364,7 @@ fn host_scan_fails_on_invalid_repo_config() {
 
     host_add(&repo, &ssh, "ubuntu@example.com", &[repo.base()]).success();
 
-    repo.wtm()
+    wtm_posix(&repo)
         .env("WTM_SSH", &ssh)
         .args(["host", "scan", "vps"])
         .assert()
@@ -316,9 +376,16 @@ fn host_scan_fails_on_invalid_repo_config() {
 fn host_add_warns_about_locally_expanded_root() {
     let repo = TestRepo::new();
     let ssh = common::write_fake_ssh(repo.base());
-    let root = repo.base().join("home").join("projects");
+    #[cfg(windows)]
+    let home = directories::BaseDirs::new()
+        .unwrap()
+        .home_dir()
+        .to_path_buf();
+    #[cfg(not(windows))]
+    let home = repo.base().join("home");
+    let root = home.join("projects");
 
-    repo.wtm()
+    wtm_posix(&repo)
         .env("WTM_SSH", &ssh)
         .args(["host", "add", "vps", "x"])
         .arg("--root")
@@ -332,16 +399,21 @@ fn host_add_warns_about_locally_expanded_root() {
 fn host_prune_merged_dry_run_then_prune() {
     let repo = TestRepo::new();
     let ssh = common::write_fake_ssh(repo.base());
-    repo.wtm().args(["add", "feature-a"]).assert().success();
-    repo.wtm().args(["add", "feature-b"]).assert().success();
+    wtm_posix(&repo)
+        .args(["add", "feature-a"])
+        .assert()
+        .success();
+    wtm_posix(&repo)
+        .args(["add", "feature-b"])
+        .assert()
+        .success();
     let path_a = repo.default_worktree_path("feature-a");
     let path_b = repo.default_worktree_path("feature-b");
     repo.commit_file_in(&path_b, "b.txt", "b");
 
     host_add(&repo, &ssh, "ubuntu@example.com", &[repo.base()]).success();
 
-    let assert = repo
-        .wtm()
+    let assert = wtm_posix(&repo)
         .env("WTM_SSH", &ssh)
         .args(["host", "prune", "vps", "--merged", "--dry-run", "--json"])
         .assert()
@@ -358,8 +430,7 @@ fn host_prune_merged_dry_run_then_prune() {
     assert!(v["reclaimable_bytes"].as_u64().expect("numeric") > 0, "{v}");
     assert!(path_a.exists());
 
-    let assert = repo
-        .wtm()
+    let assert = wtm_posix(&repo)
         .env("WTM_SSH", &ssh)
         .args(["host", "prune", "vps", "--merged", "--json"])
         .assert()
@@ -378,8 +449,8 @@ fn host_prune_merged_dry_run_then_prune() {
 fn host_prune_respects_repo_protected_branches() {
     let repo = TestRepo::new();
     let ssh = common::write_fake_ssh(repo.base());
-    repo.wtm().args(["add", "keep"]).assert().success();
-    repo.wtm().args(["add", "drop"]).assert().success();
+    wtm_posix(&repo).args(["add", "keep"]).assert().success();
+    wtm_posix(&repo).args(["add", "drop"]).assert().success();
     let keep_path = repo.default_worktree_path("keep");
     let drop_path = repo.default_worktree_path("drop");
 
@@ -387,8 +458,7 @@ fn host_prune_respects_repo_protected_branches() {
 
     host_add(&repo, &ssh, "ubuntu@example.com", &[repo.base()]).success();
 
-    let assert = repo
-        .wtm()
+    let assert = wtm_posix(&repo)
         .env("WTM_SSH", &ssh)
         .args(["host", "prune", "vps", "--merged", "--json"])
         .assert()
@@ -411,7 +481,7 @@ fn host_unknown_name_errors() {
     let repo = TestRepo::new();
     let ssh = common::write_fake_ssh(repo.base());
 
-    repo.wtm()
+    wtm_posix(&repo)
         .env("WTM_SSH", &ssh)
         .args(["host", "scan", "nope"])
         .assert()
@@ -428,13 +498,13 @@ fn host_ssh_connection_failure_is_reported_without_login_hint() {
         "#!/bin/sh\necho 'ssh: connect to host x port 22: Connection refused' >&2\nexit 255\n",
     );
 
-    repo.wtm()
+    wtm_posix(&repo)
         .env("WTM_SSH", &ssh)
         .args(["host", "add", "vps", "ubuntu@example.com"])
         .assert()
         .success();
 
-    repo.wtm()
+    wtm_posix(&repo)
         .env("WTM_SSH", &ssh)
         .args(["host", "scan", "vps"])
         .assert()
@@ -451,13 +521,13 @@ fn host_ssh_login_failure_suggests_an_interactive_login() {
         &ssh,
         "#!/bin/sh\necho 'ubuntu@example.com: Permission denied (publickey).' >&2\nexit 255\n",
     );
-    repo.wtm()
+    wtm_posix(&repo)
         .env("WTM_SSH", &ssh)
         .args(["host", "add", "vps", "ubuntu@example.com"])
         .assert()
         .success();
 
-    repo.wtm()
+    wtm_posix(&repo)
         .env("WTM_SSH", &ssh)
         .args(["host", "scan", "vps"])
         .assert()
@@ -477,12 +547,12 @@ fn host_ssh_ignores_configured_port_forwards() {
         &ssh,
         &format!(
             "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\ncase \" $* \" in\n  *' ClearAllForwardings=yes '*) exec sh -s ;;\nesac\necho 'Error: remote port forwarding failed for listen port 8317' >&2\nexit 255\n",
-            args_file.display()
+            posix(&args_file).display()
         ),
     );
     host_add(&repo, &ssh, "ubuntu@example.com", &[repo.base()]).success();
 
-    repo.wtm()
+    wtm_posix(&repo)
         .env("WTM_SSH", &ssh)
         .args(["host", "scan", "vps", "--no-size", "--json"])
         .assert()
@@ -505,7 +575,7 @@ fn host_rm_targeted_uses_one_ssh_call_and_handles_detached_missing_and_override(
         &ssh,
         &format!(
             "#!/bin/sh\necho 1 >> '{}'\nexec sh -s\n",
-            count_file.display()
+            posix(&count_file).display()
         ),
     );
 
@@ -518,8 +588,8 @@ fn host_rm_targeted_uses_one_ssh_call_and_handles_detached_missing_and_override(
     repo.commit_file_in(&broken_repo, "a.txt", "a\n");
     fs::write(broken_repo.join(".worktree.toml"), "not valid toml [[[").unwrap();
 
-    repo.wtm().args(["add", "feat-1"]).assert().success();
-    repo.wtm()
+    wtm_posix(&repo).args(["add", "feat-1"]).assert().success();
+    wtm_posix(&repo)
         .args(["add", "--detach", "det-1"])
         .assert()
         .success();
@@ -529,11 +599,10 @@ fn host_rm_targeted_uses_one_ssh_call_and_handles_detached_missing_and_override(
     host_add(&repo, &ssh, "ubuntu@example.com", &[repo.base()]).success();
 
     // 1) Targeted removal with --with-branch on repo without .worktree.toml -> 1 SSH RTT
-    let assert = repo
-        .wtm()
+    let assert = wtm_posix(&repo)
         .env("WTM_SSH", &ssh)
         .args(["host", "rm", "vps"])
-        .arg(&feat_path)
+        .arg(posix(&feat_path))
         .args(["--with-branch", "--json"])
         .assert()
         .success();
@@ -550,11 +619,10 @@ fn host_rm_targeted_uses_one_ssh_call_and_handles_detached_missing_and_override(
 
     // 2) Targeted removal of detached worktree with --with-branch -> 1 SSH RTT
     fs::remove_file(&count_file).unwrap();
-    let assert = repo
-        .wtm()
+    let assert = wtm_posix(&repo)
         .env("WTM_SSH", &ssh)
         .args(["host", "rm", "vps"])
-        .arg(&det_path)
+        .arg(posix(&det_path))
         .args(["--with-branch", "--json"])
         .assert()
         .success();
@@ -566,14 +634,13 @@ fn host_rm_targeted_uses_one_ssh_call_and_handles_detached_missing_and_override(
     assert!(!det_path.exists());
 
     // 3) Repo `.worktree.toml` that unprotects `develop` (overriding global defaults)
-    repo.wtm().args(["add", "develop"]).assert().success();
+    wtm_posix(&repo).args(["add", "develop"]).assert().success();
     let dev_path = repo.default_worktree_path("develop");
     repo.write_repo_config("[prune]\nprotected_branches = [\"main\"]\n");
-    let assert = repo
-        .wtm()
+    let assert = wtm_posix(&repo)
         .env("WTM_SSH", &ssh)
         .args(["host", "rm", "vps"])
-        .arg(&dev_path)
+        .arg(posix(&dev_path))
         .args(["--with-branch", "--json"])
         .assert()
         .success();
@@ -583,14 +650,16 @@ fn host_rm_targeted_uses_one_ssh_call_and_handles_detached_missing_and_override(
 
     // 4) Missing directory fallback (remove broken repo first so light scan of root succeeds)
     fs::remove_dir_all(&broken_repo).unwrap();
-    repo.wtm().args(["add", "vanished"]).assert().success();
+    wtm_posix(&repo)
+        .args(["add", "vanished"])
+        .assert()
+        .success();
     let vanished_path = repo.default_worktree_path("vanished");
     fs::remove_dir_all(&vanished_path).unwrap();
-    let assert = repo
-        .wtm()
+    let assert = wtm_posix(&repo)
         .env("WTM_SSH", &ssh)
         .args(["host", "rm", "vps"])
-        .arg(&vanished_path)
+        .arg(posix(&vanished_path))
         .args(["--with-branch", "--json"])
         .assert()
         .success();
@@ -603,7 +672,10 @@ fn host_rm_targeted_uses_one_ssh_call_and_handles_detached_missing_and_override(
 fn host_prune_in_repo_scans_only_that_repo() {
     let repo = TestRepo::new();
     let ssh = common::write_fake_ssh(repo.base());
-    repo.wtm().args(["add", "merged-br"]).assert().success();
+    wtm_posix(&repo)
+        .args(["add", "merged-br"])
+        .assert()
+        .success();
     let merged_path = repo.default_worktree_path("merged-br");
 
     // Another repo under the same host root has broken config; `--in` must ignore it.
@@ -615,11 +687,10 @@ fn host_prune_in_repo_scans_only_that_repo() {
 
     host_add(&repo, &ssh, "ubuntu@example.com", &[repo.base()]).success();
 
-    let assert = repo
-        .wtm()
+    let assert = wtm_posix(&repo)
         .env("WTM_SSH", &ssh)
         .args(["host", "prune", "vps", "--in"])
-        .arg(repo.root())
+        .arg(posix(repo.root()))
         .args(["--merged", "--json"])
         .assert()
         .success();
@@ -628,10 +699,10 @@ fn host_prune_in_repo_scans_only_that_repo() {
     assert!(!merged_path.exists());
 
     // Unknown repo path reports clearly
-    repo.wtm()
+    wtm_posix(&repo)
         .env("WTM_SSH", &ssh)
         .args(["host", "prune", "vps", "--in"])
-        .arg(repo.base().join("nope"))
+        .arg(posix(&repo.base().join("nope")))
         .arg("--merged")
         .assert()
         .failure()
@@ -647,7 +718,7 @@ fn host_prune_multi_repo_batches_removal_into_one_ssh_round_trip() {
         &ssh,
         &format!(
             "#!/bin/sh\necho 1 >> '{}'\nexec sh -s\n",
-            count_file.display()
+            posix(&count_file).display()
         ),
     );
 
@@ -701,8 +772,7 @@ fn host_prune_multi_repo_batches_removal_into_one_ssh_round_trip() {
 
     host_add(&repo, &ssh, "ubuntu@example.com", &[&root]).success();
 
-    let assert = repo
-        .wtm()
+    let assert = wtm_posix(&repo)
         .env("WTM_SSH", &ssh)
         .args(["host", "prune", "vps", "--merged", "--json"])
         .assert()
@@ -726,7 +796,9 @@ fn host_prune_multi_repo_batches_removal_into_one_ssh_round_trip() {
     }
 }
 
+// Windows OpenSSH has no connection sharing, so there is no ControlPath.
 #[test]
+#[cfg(unix)]
 fn host_ssh_mux_falls_back_to_private_tmp_dir_on_long_home() {
     let repo = TestRepo::new();
     let args_file = repo.base().join("ssh-mux-args");
@@ -735,7 +807,7 @@ fn host_ssh_mux_falls_back_to_private_tmp_dir_on_long_home() {
         &ssh,
         &format!(
             "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexec sh -s\n",
-            args_file.display()
+            posix(&args_file).display()
         ),
     );
     host_add(&repo, &ssh, "ubuntu@example.com", &[repo.base()]).success();
@@ -743,7 +815,7 @@ fn host_ssh_mux_falls_back_to_private_tmp_dir_on_long_home() {
     // TestRepo sets HOME to a tempdir without `.ssh` (and typically long path);
     // verify ControlMaster falls back to `/tmp/wtm-ssh-<euid>/%C` while keeping
     // all required security flags intact.
-    repo.wtm()
+    wtm_posix(&repo)
         .env("WTM_SSH", &ssh)
         .args(["host", "scan", "vps", "--no-size", "--json"])
         .assert()
@@ -774,16 +846,18 @@ fn host_prune_fails_cleanly_without_deleting_worktrees_when_remote_mktemp_fails(
         &ssh,
         &format!(
             "#!/bin/sh\necho 1 >> '{0}'\ncalls=$(wc -l < '{0}')\nif [ \"$((calls))\" -ge 2 ]; then\n  TMPDIR=/nonexistent exec sh -s\nfi\nexec sh -s\n",
-            count_file.display()
+            posix(&count_file).display()
         ),
     );
 
-    repo.wtm().args(["add", "merged-safe"]).assert().success();
+    wtm_posix(&repo)
+        .args(["add", "merged-safe"])
+        .assert()
+        .success();
     let wt_path = repo.default_worktree_path("merged-safe");
     host_add(&repo, &ssh, "ubuntu@example.com", &[repo.base()]).success();
 
-    let assert = repo
-        .wtm()
+    let assert = wtm_posix(&repo)
         .env("WTM_SSH", &ssh)
         .args(["host", "prune", "vps", "--merged", "--json"])
         .assert()
@@ -817,7 +891,7 @@ fn host_rm_rejects_relative_path_without_invoking_ssh() {
         &ssh,
         &format!(
             "#!/bin/sh\necho 1 >> '{}'\nexec sh -s\n",
-            count_file.display()
+            posix(&count_file).display()
         ),
     );
 
@@ -830,7 +904,7 @@ fn host_rm_rejects_relative_path_without_invoking_ssh() {
     );
     host_add(&repo, &ssh, "ubuntu@example.com", &[repo.base()]).success();
 
-    repo.wtm()
+    wtm_posix(&repo)
         .env("WTM_SSH", &ssh)
         .args(["host", "rm", "vps", "wt", "--with-branch"])
         .assert()
@@ -842,4 +916,22 @@ fn host_rm_rejects_relative_path_without_invoking_ssh() {
     assert!(repo
         .git(repo.root(), &["branch", "--list", "rel-wt"])
         .contains("rel-wt"));
+}
+
+#[test]
+fn host_missing_ssh_program_is_reported() {
+    let repo = TestRepo::new();
+    let ssh = repo.base().join("no-such-ssh");
+    host_add(&repo, &ssh, "ubuntu@example.com", &[]).success();
+
+    let assert = wtm_posix(&repo)
+        .env("WTM_SSH", &ssh)
+        .args(["host", "scan", "vps"])
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&assert.get_output().stderr).into_owned();
+    assert!(stderr.contains("could not run"), "{stderr}");
+    if cfg!(windows) {
+        assert!(stderr.contains("OpenSSH"), "{stderr}");
+    }
 }

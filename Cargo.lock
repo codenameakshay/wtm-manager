@@ -8186,6 +8186,7 @@ name = "wtm-gui"
 version = "0.12.0"
 dependencies = [
  "anyhow",
+ "embed-resource",
  "git2 0.21.0",
  "gpui",
  "notify",

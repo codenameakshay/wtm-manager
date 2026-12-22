@@ -322,7 +322,7 @@ impl RepoConfig {
             std::env::var("GIT_CONFIG_SYSTEM").ok(),
             std::env::var("GIT_CONFIG_GLOBAL").ok(),
             std::env::var("XDG_CONFIG_HOME").ok(),
-            std::env::var("HOME").ok(),
+            crate::platform::home_env().map(|h| h.to_string_lossy().into_owned()),
         ];
         let stamp = StatusConfigStamp { files, env_sig };
 
@@ -372,7 +372,7 @@ fn global_config_paths() -> Vec<PathBuf> {
     }
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
         paths.push(PathBuf::from(xdg).join("git").join("config"));
-    } else if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+    } else if let Some(home) = crate::platform::home_env().filter(|v| !v.is_empty()) {
         paths.push(
             PathBuf::from(&home)
                 .join(".config")
@@ -380,7 +380,7 @@ fn global_config_paths() -> Vec<PathBuf> {
                 .join("config"),
         );
     }
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+    if let Some(home) = crate::platform::home_env().filter(|v| !v.is_empty()) {
         paths.push(PathBuf::from(home).join(".gitconfig"));
     }
     paths
@@ -426,7 +426,7 @@ fn default_global_attributes_path() -> Option<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(xdg).join("git").join("attributes"));
     }
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+    if let Some(home) = crate::platform::home_env().filter(|v| !v.is_empty()) {
         return Some(
             PathBuf::from(home)
                 .join(".config")
@@ -443,7 +443,7 @@ pub(crate) fn expand_git_path(raw: &str) -> Option<PathBuf> {
         return None;
     }
     if let Some(rest) = trimmed.strip_prefix("~/") {
-        let home = std::env::var_os("HOME")?;
+        let home = crate::platform::home_env()?;
         return Some(PathBuf::from(home).join(rest));
     }
     Some(PathBuf::from(trimmed))

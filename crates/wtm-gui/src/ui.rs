@@ -22,6 +22,7 @@
 //! 5. **Icon stroke matches text weight** — the set is Lucide 24×24
 //!    stroke-2 throughout; nothing here introduces a second stroke weight.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -29,7 +30,8 @@ use std::sync::OnceLock;
 use gpui::prelude::*;
 use gpui::{
     div, linear_color_stop, linear_gradient, point, px, svg, AnyElement, AnyView, App, Context,
-    Div, ElementId, Font, FontWeight, Hsla, Render, ScrollHandle, SharedString, Stateful, Window,
+    Div, ElementId, Font, FontWeight, Hsla, Modifiers, Render, ScrollHandle, SharedString,
+    Stateful, Window,
 };
 
 use crate::motion;
@@ -350,6 +352,59 @@ pub fn main_badge(theme: &Theme) -> impl IntoElement {
         .child("main")
 }
 
+/// The gpui keystroke for a binding written in macOS terms (`cmd-shift-p`):
+/// Windows reads `cmd` as Ctrl, every other platform gets the spec back as is.
+/// Works on a space-separated sequence too, for the test harness.
+pub fn keystroke(spec: &str) -> String {
+    if !cfg!(windows) {
+        return spec.to_string();
+    }
+    spec.split(' ')
+        .map(|step| match step.strip_prefix("cmd-") {
+            Some(rest) => format!("ctrl-{rest}"),
+            None => step.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A shortcut label (`⌘⇧P`, `⇧-click extends`) in the words the platform
+/// uses: `Ctrl+Shift+P` on Windows. Other platforms get the text back as is.
+pub fn key_label(text: &str) -> Cow<'_, str> {
+    if !cfg!(windows) {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(
+        text.replace(['⌘', '⌃'], "Ctrl+")
+            .replace('⌥', "Alt+")
+            .replace('⇧', "Shift+")
+            .replace('⌫', "Backspace")
+            .replace('⌦', "Delete")
+            .replace('⏎', "Enter")
+            .replace('⎋', "Esc")
+            .replace('⇥', "Tab")
+            .replace("+-click", "+click"),
+    )
+}
+
+/// The "extend the selection" click modifier: ⌘ on macOS and Linux, Ctrl on
+/// Windows. Shift is the same everywhere and is checked directly.
+pub fn primary_held(modifiers: Modifiers) -> bool {
+    if cfg!(windows) {
+        modifiers.control
+    } else {
+        modifiers.platform
+    }
+}
+
+/// The reveal action's name in the platform's file manager. Linux keeps its
+/// existing wording.
+pub const REVEAL_LABEL: &str = if cfg!(windows) {
+    "Show in File Explorer"
+} else {
+    "Reveal in Finder"
+};
+
 /// A small keyboard-shortcut badge, for next to a button's label or inside
 /// an [`action_row`]. Distinct from a bare shortcut string: this renders as
 /// its own small chip.
@@ -367,7 +422,7 @@ pub fn kbd(keys: &str, theme: &Theme) -> impl IntoElement {
         .font_family(theme.font_mono)
         .text_size(px(TEXT_XS))
         .text_color(theme.text_ghost)
-        .child(keys.to_string())
+        .child(key_label(keys).into_owned())
 }
 
 // ---------------------------------------------------------------------------
@@ -542,7 +597,8 @@ impl Render for Tooltip {
 pub fn tooltip(
     text: impl Into<SharedString>,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-    let text = text.into();
+    let text: SharedString = text.into();
+    let text = SharedString::from(key_label(&text).into_owned());
     move |_window, cx| cx.new(|_cx| Tooltip { text: text.clone() }).into()
 }
 

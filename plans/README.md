@@ -18,7 +18,7 @@ Status values: TODO | IN PROGRESS | DONE | BLOCKED | REJECTED
 
 ## Findings considered and rejected (not 0.10.0)
 
-- **Windows GUI/CLI.** `src/lib.rs` is a hard `compile_error` for anything but macOS/Linux. Linux GUI is still CI-only. Windows in 0.10 is a platform rewrite.
+- **Windows GUI/CLI.** Rejected for 0.10 (planned 2026-09-07). At that point `src/lib.rs` was a hard `compile_error` for anything but macOS/Linux, and Windows needed a platform rewrite. Windows is now supported for the CLI, TUI and desktop app; see the README's Windows section.
 - **MCP server.** No MCP surface exists. Wrapping today's holes (no unique add, no mutation JSON, no leftover prune) would freeze a weak contract. Candidate for 0.11 after the CLI contract lands.
 - **wtm-owned worktree database / plugin system.** 0.1.0 already decided git's registry is source of truth. Provenance belongs in an overlay later, not a parallel manager.
 - **Apple notarization.** Real Gatekeeper friction, but it is an Apple Developer ID / CI secrets problem, not a feature. Track as 0.11 ops.

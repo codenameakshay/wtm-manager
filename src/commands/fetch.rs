@@ -424,7 +424,9 @@ Fetching origin
         .unwrap();
         let cfg_path = main.join(".git/config");
         let mut cfg = std::fs::read_to_string(&cfg_path).unwrap();
-        cfg.push_str(&format!("\n[include]\n\tpath = {}\n", extra.display()));
+        // Git reads `\` in a config value as an escape, so Windows paths need `/`.
+        let extra = extra.display().to_string().replace('\\', "/");
+        cfg.push_str(&format!("\n[include]\n\tpath = {extra}\n"));
         std::fs::write(&cfg_path, cfg).unwrap();
 
         assert_eq!(fast_remote_names_from_config(&cfg_path), None);

@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest]
+        os: [macos-latest, ubuntu-latest, windows-latest]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -45,7 +45,12 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --no-deps --all-features --locked
 
+      # Skipped on Windows: the budgets were set for the native Unix status
+      # scanner. Windows status goes through libgit2 (src/gitfast/status_windows.rs),
+      # so these numbers would not measure what this gate guards. Calibrate a
+      # Windows budget before enabling it there.
       - name: Performance gate
+        if: runner.os != 'Windows'
         run: cargo test --release --test perf_gate --locked -- --ignored --nocapture
 
   # Guards crates/wtm-gui, the GPUI desktop app, on every platform it
@@ -61,22 +66,24 @@ jobs:
   # root Cargo.toml — default-members deliberately excludes this crate from
   # every bare `cargo build`/`test`/`clippy` above).
   #
-  # One matrix job rather than two separate `gui-macos`/`gui-linux` jobs:
-  # both platforms run the exact same four gates (fmt, clippy, test, build)
-  # against the same package, so a matrix keeps that step list defined once
-  # instead of two copies drifting apart over time. The only real platform
-  # difference — apt packages gpui's Linux backend needs to link against
-  # X11/Wayland/Vulkan, which macOS doesn't need because it uses the
-  # AppKit/Metal SDK already on the runner image — is expressed with a
-  # single `if: matrix.os == 'ubuntu-latest'` step below rather than a
-  # second job body.
+  # One matrix job rather than one job per OS: all three platforms run the
+  # exact same four gates (fmt, clippy, test, build) against the same
+  # package, so a matrix keeps that step list defined once instead of
+  # copies drifting apart over time. The only real platform difference —
+  # apt packages gpui's Linux backend needs to link against
+  # X11/Wayland/Vulkan, which macOS and Windows don't need because they use
+  # the AppKit/Metal and Windows SDKs already on the runner image — is
+  # expressed with a single `if: matrix.os == 'ubuntu-latest'` step below
+  # rather than a separate job body.
   gui:
     name: gui (wtm-gui, ${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest]
+        # windows-latest: gpui's DirectX renderer compiles its HLSL shaders
+        # with fxc.exe, which the runner image gets from the Windows SDK.
+        os: [macos-latest, ubuntu-latest, windows-latest]
     steps:
       - name: Checkout
         uses: actions/checkout@v4

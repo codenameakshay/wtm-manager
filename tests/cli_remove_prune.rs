@@ -4,6 +4,8 @@
 
 mod common;
 
+use std::path::Path;
+
 use common::{canon, find_entry, stdout_str, TestRepo};
 use predicates::prelude::*;
 
@@ -394,10 +396,25 @@ fn remove_with_branch_cleans_branch_config_section() {
     );
 }
 
+/// Mark `path` read-only: mode bits on Unix, the read-only attribute on Windows.
+fn set_read_only(path: &Path, is_dir: bool) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if is_dir { 0o555 } else { 0o444 };
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let _ = is_dir;
+        let mut permissions = std::fs::metadata(path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(path, permissions).unwrap();
+    }
+}
+
 #[test]
 fn remove_handles_readonly_files_and_dirs_with_force() {
-    use std::os::unix::fs::PermissionsExt;
-
     let repo = TestRepo::new();
     repo.wtm().args(["add", "ro-wt"]).assert().success();
     let wt = canon(&repo.default_worktree_path("ro-wt"));
@@ -405,9 +422,9 @@ fn remove_handles_readonly_files_and_dirs_with_force() {
     std::fs::create_dir_all(&nested).unwrap();
     let file = nested.join("readonly.txt");
     std::fs::write(&file, "locked content\n").unwrap();
-    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
-    std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o555)).unwrap();
-    std::fs::set_permissions(wt.join("ro_dir"), std::fs::Permissions::from_mode(0o555)).unwrap();
+    set_read_only(&file, false);
+    set_read_only(&nested, true);
+    set_read_only(&wt.join("ro_dir"), true);
 
     repo.wtm()
         .args(["remove", "ro-wt", "--force"])

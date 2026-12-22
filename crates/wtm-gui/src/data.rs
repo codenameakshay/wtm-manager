@@ -474,7 +474,7 @@ pub fn reveal_in_finder(path: &Path) -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 fn reveal_target(target: &Path) -> Result<(), String> {
-    std::process::Command::new("open")
+    wtm::platform::command("open")
         .arg("-R")
         .arg(target)
         .status()
@@ -488,17 +488,33 @@ fn reveal_target(target: &Path) -> Result<(), String> {
         })
 }
 
+/// Windows: `explorer.exe /select,"<path>"` opens the containing folder with
+/// the item selected. Explorer exits with status 1 even when it succeeds, so
+/// only a failure to start it is an error. The argument goes in raw because
+/// Explorer parses its own quoting, and a path with spaces needs the quotes.
+#[cfg(windows)]
+fn reveal_target(target: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+
+    let mut command = wtm::platform::command("explorer.exe");
+    command.raw_arg(format!("/select,\"{}\"", target.display()));
+    command
+        .spawn()
+        .map(drop)
+        .map_err(|e| format!("could not launch Explorer: {e}"))
+}
+
 /// Linux: try the D-Bus `FileManager1.ShowItems` call first -- it can select
 /// `target` itself, not just open its directory -- and only fall back to
 /// `xdg-open` when that fails outright, so a working file manager still gets
 /// the more precise result.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn reveal_target(target: &Path) -> Result<(), String> {
     let Err(dbus_err) = reveal_via_dbus(target) else {
         return Ok(());
     };
     let dir = xdg_open_fallback_target(target);
-    std::process::Command::new("xdg-open")
+    wtm::platform::command("xdg-open")
         .arg(dir)
         .status()
         .map_err(|e| {
@@ -520,10 +536,10 @@ fn reveal_target(target: &Path) -> Result<(), String> {
 /// `target` itself selected. Implemented via the `dbus-send` CLI rather than
 /// pulling in a D-Bus client library -- this is the one D-Bus call in the
 /// whole app, not worth a new dependency for.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn reveal_via_dbus(target: &Path) -> Result<(), String> {
     let uri = format!("file://{}", target.display());
-    std::process::Command::new("dbus-send")
+    wtm::platform::command("dbus-send")
         .args([
             "--session",
             "--dest=org.freedesktop.FileManager1",
@@ -549,7 +565,7 @@ fn reveal_via_dbus(target: &Path) -> Result<(), String> {
 /// has no notion of "open this folder with this file selected". Split out of
 /// `reveal_target` so the directory-vs-parent choice is unit tested without
 /// spawning `xdg-open`.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn xdg_open_fallback_target(target: &Path) -> &Path {
     if target.is_dir() {
         target
@@ -572,10 +588,15 @@ fn existing_ancestor(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+/// Windows only: terminals to try, in order, when nothing explicit is
+/// configured. `wt` is Windows Terminal; the last two are always installed.
+#[cfg(windows)]
+const WINDOWS_TERMINAL_CANDIDATES: &[&str] = &["wt", "pwsh", "powershell", "cmd"];
+
 /// Linux only: emulators to try, in order, when nothing explicit is
 /// configured -- `x-terminal-emulator`, `gnome-terminal`, `konsole`,
 /// `alacritty`, `kitty`, `wezterm`, `foot`, `xterm`.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 const LINUX_TERMINAL_CANDIDATES: &[&str] = &[
     "x-terminal-emulator",
     "gnome-terminal",
@@ -605,7 +626,7 @@ pub fn effective_terminal(app: Option<&str>) -> String {
     {
         "Terminal".to_string()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         LINUX_TERMINAL_CANDIDATES
             .iter()
@@ -613,12 +634,21 @@ pub fn effective_terminal(app: Option<&str>) -> String {
             .unwrap_or(&LINUX_TERMINAL_CANDIDATES[LINUX_TERMINAL_CANDIDATES.len() - 1])
             .to_string()
     }
+    #[cfg(windows)]
+    {
+        let last = WINDOWS_TERMINAL_CANDIDATES.len() - 1;
+        WINDOWS_TERMINAL_CANDIDATES
+            .iter()
+            .find(|name| wtm::platform::find_program(name).is_some())
+            .unwrap_or(&WINDOWS_TERMINAL_CANDIDATES[last])
+            .to_string()
+    }
 }
 
 /// Whether an executable named `name` exists on `$PATH`. Used only to pick
 /// the most honest `effective_terminal` fallback name; `open_in_terminal`
 /// itself doesn't need this since it just tries each candidate in turn.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn on_path(name: &str) -> bool {
     std::env::var_os("PATH")
         .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(name).is_file()))
@@ -643,7 +673,7 @@ pub fn open_in_terminal(path: &Path, app: Option<&str>) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         let terminal = effective_terminal(app);
-        std::process::Command::new("open")
+        wtm::platform::command("open")
             .arg("-a")
             .arg(&terminal)
             .arg(path)
@@ -657,7 +687,7 @@ pub fn open_in_terminal(path: &Path, app: Option<&str>) -> Result<(), String> {
                 }
             })
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         let explicit = app
             .filter(|t| !t.is_empty())
@@ -676,6 +706,95 @@ pub fn open_in_terminal(path: &Path, app: Option<&str>) -> Result<(), String> {
             LINUX_TERMINAL_CANDIDATES.join(", ")
         ))
     }
+    #[cfg(windows)]
+    {
+        let explicit = app
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .or_else(|| std::env::var("WTM_TERMINAL").ok().filter(|t| !t.is_empty()));
+        if let Some(explicit) = explicit {
+            return spawn_terminal(&explicit, path);
+        }
+        for name in WINDOWS_TERMINAL_CANDIDATES {
+            if spawn_terminal(name, path).is_ok() {
+                return Ok(());
+            }
+        }
+        Err(format!(
+            "no terminal found (tried: {})",
+            WINDOWS_TERMINAL_CANDIDATES.join(", ")
+        ))
+    }
+}
+
+/// Launch one Windows terminal, detached. `program` is a name (`wt`, `git-bash`)
+/// or a path. A name is looked up on `PATH`; if that finds nothing it is handed
+/// to `CreateProcess` as is, which also resolves Windows Terminal's app
+/// execution alias. A missing program is an `Err`, so the caller moves on to
+/// the next candidate.
+///
+/// The console shells get their own visible console and the working directory
+/// they should open in. Standard streams are left alone: redirecting them would
+/// make the new shell read end-of-file and exit at once.
+#[cfg(windows)]
+fn spawn_terminal(program: &str, path: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+
+    let name = Path::new(program)
+        .file_stem()
+        .and_then(|n| n.to_str())
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    let resolved =
+        windows_terminal_program(program, &name).unwrap_or_else(|| PathBuf::from(program));
+
+    let mut command = wtm::platform::command(&resolved);
+    command.args(terminal_args(&name, path)).current_dir(path);
+    // Shells need a console window of their own; these open their own windows.
+    if !matches!(name.as_str(), "wt" | "wezterm" | "alacritty" | "git-bash") {
+        command.creation_flags(CREATE_NEW_CONSOLE);
+    }
+    command
+        .spawn()
+        .map(drop)
+        .map_err(|e| format!("could not launch {program}: {e}"))
+}
+
+/// Where `program` lives. `git-bash` ships in Git for Windows' install root
+/// rather than on `PATH`, so it is found from `git` instead.
+#[cfg(windows)]
+fn windows_terminal_program(program: &str, name: &str) -> Option<PathBuf> {
+    if name == "git-bash" {
+        let from_path = wtm::platform::find_program(program);
+        return from_path.or_else(|| {
+            let git = wtm::platform::find_program("git")?;
+            let root = git.parent()?.parent()?;
+            Some(root.join("git-bash.exe")).filter(|p| p.is_file())
+        });
+    }
+    wtm::platform::find_program(program)
+}
+
+/// Extra arguments that make a Windows terminal open in `path`, keyed on the
+/// executable's name without its extension. The console shells take none: the
+/// working directory set by `spawn_terminal` is what they open in. Pure, so it
+/// is unit tested without starting anything.
+#[cfg(windows)]
+fn terminal_args(name: &str, path: &Path) -> Vec<std::ffi::OsString> {
+    let path = path.as_os_str();
+    match name {
+        "wt" => vec!["-d".into(), path.to_os_string()],
+        "wezterm" => vec!["start".into(), "--cwd".into(), path.to_os_string()],
+        "alacritty" => vec!["--working-directory".into(), path.to_os_string()],
+        "git-bash" => {
+            let mut arg = std::ffi::OsString::from("--cd=");
+            arg.push(path);
+            vec![arg]
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// Launch one Linux terminal candidate, detached. `program` may be a bare
@@ -684,13 +803,13 @@ pub fn open_in_terminal(path: &Path, app: Option<&str>) -> Result<(), String> {
 /// matches against to decide which working-directory flag it needs. `Err`
 /// covers both "not installed" (spawn failed) and any other spawn failure --
 /// both mean the caller should try the next candidate rather than stop.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn spawn_terminal(program: &str, path: &Path) -> Result<(), String> {
     let match_name = Path::new(program)
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(program);
-    std::process::Command::new(program)
+    wtm::platform::command(program)
         // Set unconditionally: load-bearing for the terminals that inherit
         // cwd from the spawning process (see `terminal_args`), harmless for
         // the ones that need an explicit flag instead.
@@ -714,7 +833,7 @@ fn spawn_terminal(program: &str, path: &Path) -> Result<(), String> {
 /// over D-Bus whose own cwd is what a new window inherits by default,
 /// regardless of the client process's cwd, so those need an explicit flag.
 /// Pure and unit tested directly -- no process is spawned to test this.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn terminal_args(program: &str, path: &Path) -> Vec<std::ffi::OsString> {
     let path = path.as_os_str();
     match program {
@@ -1859,7 +1978,7 @@ pub fn run_command_streaming(
         command: command.to_string(),
     });
 
-    let mut child = std::process::Command::new("sh")
+    let mut child = wtm::platform::shell()
         .arg("-c")
         .arg(command)
         .current_dir(worktree)
@@ -2015,37 +2134,50 @@ fn encode_path_segment(segment: &str) -> String {
 }
 
 /// Open `url` in the system's default browser: `open <url>` on macOS,
-/// `xdg-open <url>` elsewhere. Does not decide *when* to open anything —
-/// launching a browser is a UI decision made on user action, not something
-/// the data layer initiates on its own.
+/// `xdg-open <url>` on Linux, the default URL handler on Windows. Does not decide
+/// *when* to open anything — launching a browser is a UI decision made on user
+/// action, not something the data layer initiates on its own.
 pub fn open_url(url: &str) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    let tool = "open";
-    #[cfg(not(target_os = "macos"))]
-    let tool = "xdg-open";
+    #[cfg(windows)]
+    {
+        // Not `explorer.exe <url>`: Explorer opens a folder instead of the
+        // browser for some addresses with a query string.
+        wtm::platform::command("rundll32.exe")
+            .arg("url.dll,FileProtocolHandler")
+            .arg(url)
+            .spawn()
+            .map(drop)
+            .map_err(|e| format!("could not open the browser: {e}"))
+    }
+    #[cfg(not(windows))]
+    {
+        #[cfg(target_os = "macos")]
+        let tool = "open";
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let tool = "xdg-open";
 
-    std::process::Command::new(tool)
-        .arg(url)
-        .status()
-        .map_err(|e| format!("could not launch {tool}: {e}"))
-        .and_then(|status| {
-            if status.success() {
-                Ok(())
-            } else {
-                Err(format!("{tool} exited with {status}"))
-            }
-        })
+        wtm::platform::command(tool)
+            .arg(url)
+            .status()
+            .map_err(|e| format!("could not launch {tool}: {e}"))
+            .and_then(|status| {
+                if status.success() {
+                    Ok(())
+                } else {
+                    Err(format!("{tool} exited with {status}"))
+                }
+            })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
 
     // ---- shared git fixture helper (same pattern as worktree.rs's tests) ----
 
     fn git(dir: &Path, args: &[&str]) {
-        let out = Command::new("git")
+        let out = wtm::platform::command("git")
             .args(["-c", "commit.gpgsign=false"])
             .args(args)
             .current_dir(dir)
@@ -2122,14 +2254,14 @@ mod tests {
         assert_eq!(existing_ancestor(path), None);
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn xdg_open_fallback_target_is_the_dir_itself_for_a_directory() {
         let tmp = tempfile::TempDir::new().unwrap();
         assert_eq!(xdg_open_fallback_target(tmp.path()), tmp.path());
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn xdg_open_fallback_target_is_the_parent_for_a_file() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -2140,7 +2272,7 @@ mod tests {
 
     // ---------------- open_in_terminal (Linux) ----------------
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn terminal_args_uses_equals_form_for_gnome_terminal_and_foot() {
         let path = Path::new("/repo/wt");
@@ -2154,7 +2286,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn terminal_args_uses_separate_flag_and_value_for_konsole_alacritty_kitty() {
         let path = Path::new("/repo/wt");
@@ -2181,7 +2313,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn terminal_args_wezterm_uses_start_cwd_subcommand() {
         let path = Path::new("/repo/wt");
@@ -2195,7 +2327,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn terminal_args_xterm_and_x_terminal_emulator_rely_on_inherited_cwd() {
         let path = Path::new("/repo/wt");
@@ -2204,6 +2336,39 @@ mod tests {
         // An unrecognized name (e.g. a custom $WTM_TERMINAL) degrades the
         // same way rather than guessing at flags it might not support.
         assert!(terminal_args("some-custom-term", path).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_terminal_args_point_each_terminal_at_the_worktree() {
+        let path = Path::new(r"C:\repo with space\wt");
+        let os = std::ffi::OsString::from;
+        assert_eq!(
+            terminal_args("wt", path),
+            vec![os("-d"), os(r"C:\repo with space\wt")]
+        );
+        assert_eq!(
+            terminal_args("wezterm", path),
+            vec![os("start"), os("--cwd"), os(r"C:\repo with space\wt")]
+        );
+        assert_eq!(
+            terminal_args("alacritty", path),
+            vec![os("--working-directory"), os(r"C:\repo with space\wt")]
+        );
+        assert_eq!(
+            terminal_args("git-bash", path),
+            vec![os(r"--cd=C:\repo with space\wt")]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_console_shells_take_no_arguments() {
+        // They open in the working directory `spawn_terminal` sets instead.
+        let path = Path::new(r"C:\repo");
+        for shell in ["pwsh", "powershell", "cmd"] {
+            assert!(terminal_args(shell, path).is_empty(), "{shell}");
+        }
     }
 
     #[test]

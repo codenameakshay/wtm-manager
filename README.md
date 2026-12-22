@@ -8,15 +8,15 @@
 
 <p>
   <img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue">
-  <img alt="Platform: macOS · Linux" src="https://img.shields.io/badge/platform-macOS%20%C2%B7%20Linux-lightgrey">
+  <img alt="Platform: macOS · Linux · Windows" src="https://img.shields.io/badge/platform-macOS%20%C2%B7%20Linux%20%C2%B7%20Windows-lightgrey">
   <img alt="Built with Rust" src="https://img.shields.io/badge/built%20with-Rust-CE422B">
 </p>
 
 </div>
 
 `wtm` makes `git worktree` pleasant to use day to day. It is a native
-desktop app for macOS and Linux, with a CLI and full-screen TUI alongside it
-for the terminal. All three discover worktrees straight from git's own
+desktop app for macOS, Linux and Windows (new on Windows), with a CLI and
+full-screen TUI alongside it for the terminal. All three discover worktrees straight from git's own
 registry (so it works no matter where they live on disk, even ones created
 by a raw `git worktree add`), compute status (dirty/ahead/behind/merged) in
 parallel, and stay out of your way.
@@ -60,6 +60,10 @@ is right-click → **Open** (details in [App](#app)).
   [`.deb`](https://github.com/codenameakshay/wtm-manager/releases/latest/download/WTM-linux-aarch64.deb)
   or the
   [tarball](https://github.com/codenameakshay/wtm-manager/releases/latest/download/WTM-linux-aarch64.tar.xz).
+- **Windows x86_64:** download `wtm-gui-<version>-x86_64-windows.zip` from the
+  [latest release](https://github.com/codenameakshay/wtm-manager/releases/latest),
+  extract it, and run `install.ps1` from the extracted folder (see
+  [App](#app)).
 
 Every link above always points at the newest release; the
 [releases page](https://github.com/codenameakshay/wtm-manager/releases)
@@ -71,11 +75,18 @@ has older versions and checksums.
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/codenameakshay/wtm-manager/releases/latest/download/wtm-installer.sh | sh
 ```
 
+On Windows, run this in PowerShell instead:
+
+```powershell
+powershell -ExecutionPolicy ByPass -c "irm https://github.com/codenameakshay/wtm-manager/releases/latest/download/wtm-installer.ps1 | iex"
+```
+
 The script downloads the right prebuilt `wtm` binary for your platform and
 puts it on your `PATH`. Binaries are published for:
 
 - macOS: `aarch64` (Apple Silicon), `x86_64` (Intel)
 - Linux: `x86_64`, `aarch64`
+- Windows: `x86_64`
 
 You can also grab an archive by hand from the
 [GitHub Releases](https://github.com/codenameakshay/wtm-manager/releases)
@@ -149,7 +160,7 @@ UI.
   <img src="assets/app.png" alt="wtm's main window: a sidebar listing three repositories (one flagged missing), a worktree list with New Worktree/Fetch/Prune…/Filter controls, four worktree rows showing dirty/merged and gone/merged status pills, and a detail panel open on the Details tab showing path, HEAD, upstream, remote, ahead/behind, and recent commits" width="840">
 </p>
 
-**Installing it.** macOS and Linux are both supported now; Windows is not.
+**Installing it.** macOS, Linux and Windows are supported.
 
 **macOS:**
 
@@ -203,15 +214,32 @@ sudo apt install libvulkan1 libwayland-client0 libxkbcommon-x11-0 \
 verified in CI — it compiles, passes `wtm-gui`'s test suite, and passes
 Clippy on `ubuntu-latest` (x86_64) and `ubuntu-24.04-arm` (aarch64) — but it
 has **not** been run on a real Linux desktop by the maintainer. Treat it as
-"builds and tests cleanly," not "battle-tested," until that changes. Windows
-remains unsupported: GPUI has a Windows backend, but this app has never been
-built against it.
+"builds and tests cleanly," not "battle-tested," until that changes.
+
+**Windows** (`x86_64`):
+
+- Download `wtm-gui-<version>-x86_64-windows.zip` from the
+  [latest release](https://github.com/codenameakshay/wtm-manager/releases/latest),
+  extract it, and run `install.ps1` in PowerShell from the extracted folder:
+
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\wtm-gui-<version>-x86_64-windows\install.ps1
+  ```
+
+  It copies `wtm-gui.exe` to `%LOCALAPPDATA%\Programs\wtm`, adds a Start
+  menu shortcut named "wtm", and needs no administrator rights. Run the same
+  script with `-Uninstall` to remove both.
+- The build is new on Windows and is **not code-signed**, so SmartScreen may
+  warn on first launch. Choose **More info**, then **Run anyway**.
+- The app is built and tested in CI on `windows-latest`, but, like Linux, it
+  has not been run on a Windows desktop by the maintainer.
 
 Once installed, the CLI finds it automatically, checking in order:
 `$WTM_APP` (an explicit path, for development); on macOS,
 `/Applications/WTM.app` then `~/Applications/WTM.app`; a `wtm-gui` binary
 next to the `wtm` binary itself; on Linux, `~/.local/bin/wtm-gui`,
-`/usr/local/bin/wtm-gui`, then `/usr/bin/wtm-gui`; and finally `wtm-gui` on
+`/usr/local/bin/wtm-gui`, then `/usr/bin/wtm-gui`; on Windows,
+`%LOCALAPPDATA%\Programs\wtm\wtm-gui.exe`; and finally `wtm-gui` on
 `$PATH`.
 
 **Adding a repository.** Click the `+` next to "Repositories" in the
@@ -303,7 +331,8 @@ bound.
 repository list) and `~/.config/wtm/gui.json` (appearance, panel visibility,
 window frame, last-opened repo, terminal app, sort mode, and recent Run
 Command suggestions). Neither is read by the CLI. Saved hosts live in
-`~/.config/wtm/hosts.json`, which the app and `wtm host` share. The app never
+`~/.config/wtm/hosts.json`, which the app and `wtm host` share. On Windows
+`~` is your user profile, so these are under `%USERPROFILE%\.config\wtm`. The app never
 writes to `.worktree.toml` or `config.toml` — those stay exactly what the
 [Configuration](#configuration) section below describes, shared read-only
 with the CLI (the settings sheet shows the effective values with a link to
@@ -383,6 +412,15 @@ eval "$(command wtm init zsh)"
 ```sh
 eval "$(command wtm init bash)"
 ```
+
+**Windows.** PowerShell (Windows PowerShell 5.1 or PowerShell 7) reads the
+`$PROFILE` file. Open it in an editor (create it if it doesn't exist) and add:
+
+```powershell
+wtm init powershell | Out-String | Invoke-Expression
+```
+
+Git Bash uses `~/.bashrc` with the bash line above.
 
 **fish** (completions only — there is no `wtm init fish` cd wrapper yet):
 
@@ -666,6 +704,28 @@ editor = "code --wait"
 commands = ["npm install"]
 ```
 
+## Windows
+
+wtm runs on Windows as a CLI, a TUI and the desktop app. A few things differ:
+
+- **Git for Windows is required.** It supplies the `sh` that wtm uses for
+  `editor`, `setup.commands` and `wtm open --with`. wtm looks for its `sh.exe`
+  in the Git for Windows folder, then falls back to `sh` on `PATH`.
+- **`setup.copy` with `mode = "symlink"` needs Developer Mode** (or an
+  elevated shell). Without it, the setup step fails with an error that says
+  so. `mode = "copy"` works without it.
+- **A worktree that another program has open is refused.** Without `--force`,
+  `wtm remove` and `wtm prune` stop with an error and delete nothing. With
+  `--force`, wtm deletes in place, and a locked file can stop it partway
+  through.
+- **Status and creation are slower than on macOS and Linux.** They use libgit2
+  and `git` rather than wtm's native fast path.
+- **SSH hosts work** through the Windows OpenSSH client (`ssh`, or `$WTM_SSH`),
+  but connection sharing is Unix-only, so each host operation opens a new
+  connection.
+- **The desktop app is new on Windows and is not code-signed,** so SmartScreen
+  may warn (see [App](#app)).
+
 ## Safety model
 
 - `wtm remove`/`wtm prune` refuse to touch a worktree with uncommitted
@@ -705,7 +765,8 @@ To measure it yourself:
 cargo bench                 # criterion benchmarks, benches/list.rs
 ```
 
-CI enforces a release-mode performance gate on every push. The gate builds a
+CI enforces a release-mode performance gate on every push (macOS and Linux
+only; the Windows status path has no budget yet). The gate builds a
 64-linked-worktree fixture (65 worktrees including main), audits cold-start
 and warm behavior separately, and requires the first full status load to stay
 under 1 second and the median of 11 warm runs to stay under 500ms. These are
@@ -751,7 +812,8 @@ Codex and other agents that read a repo-root `AGENTS.md` pick up
 something like "install and use the wtm worktree manager" just works. The
 skill's `skills/wtm/scripts/install.sh` also works standalone as an
 automated installer (git check, best-available install method, optional
-zsh/bash shell integration). Fish users can run `wtm completions fish`.
+zsh/bash shell integration). On Windows, `skills/wtm/scripts/install.ps1`
+does the same for PowerShell. Fish users can run `wtm completions fish`.
 
 ## License
 

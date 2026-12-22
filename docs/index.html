@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>wtm — a native Git worktree manager</title>
-  <meta name="description" content="wtm is a native Git worktree manager for macOS and Linux. Every repo and every worktree in one window, with a CLI and TUI for the terminal.">
+  <meta name="description" content="wtm is a native Git worktree manager for macOS, Linux and Windows. Every repo and every worktree in one window, with a CLI and TUI for the terminal.">
   <link rel="icon" href="https://raw.githubusercontent.com/codenameakshay/wtm-manager/main/assets/wtm-icon.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -35,7 +35,7 @@
       <div class="container hero-grid">
         <div class="hero-copy">
           <h1>Every branch gets its own folder. wtm keeps them all in view.</h1>
-          <p class="lede">A native Git worktree manager for macOS and Linux. See every repository and every worktree with its status, then create, switch, and prune without leaving the window. A CLI and a full-screen TUI ship alongside it for the terminal.</p>
+          <p class="lede">A native Git worktree manager for macOS, Linux and Windows. See every repository and every worktree with its status, then create, switch, and prune without leaving the window. A CLI and a full-screen TUI ship alongside it for the terminal.</p>
           <div class="hero-actions">
             <a class="button button-primary" id="hero-download" href="https://github.com/codenameakshay/wtm-manager/releases/latest/download/WTM-macOS.zip" data-download-primary>Download for macOS</a>
             <a class="text-link" href="#download">Linux and CLI downloads</a>
@@ -160,7 +160,7 @@ wtm prune --merged --gone</code></pre>
                 <td class="size"><span data-asset="WTM-linux-aarch64.deb"></span><br><span data-asset="WTM-linux-aarch64.tar.xz"></span></td>
                 <td><a class="button button-small" href="https://github.com/codenameakshay/wtm-manager/releases/latest/download/WTM-linux-aarch64.deb">Download .deb</a></td>
               </tr>
-              <tr class="note-row"><td colspan="4">The tarball contains <code>install.sh</code>, which installs into <code>~/.local</code> without root. Windows is not supported.</td></tr>
+              <tr class="note-row"><td colspan="4">The tarball contains <code>install.sh</code>, which installs into <code>~/.local</code> without root. The Windows zip contains <code>install.ps1</code>, which installs into <code>%LOCALAPPDATA%</code> without administrator rights and adds a Start menu shortcut. The build is not code-signed, so SmartScreen may warn.</td></tr>
             </tbody>
           </table>
 
@@ -172,6 +172,11 @@ wtm prune --merged --gone</code></pre>
                 <th scope="row">Any<small>installer script</small></th>
                 <td colspan="2"><code class="wrap">curl --proto '=https' --tlsv1.2 -LsSf https://github.com/codenameakshay/wtm-manager/releases/latest/download/wtm-installer.sh | sh</code></td>
                 <td><a class="button button-small" href="https://github.com/codenameakshay/wtm-manager/releases/latest/download/wtm-installer.sh">Installer</a></td>
+              </tr>
+              <tr>
+                <th scope="row">Windows<small>x86_64, PowerShell</small></th>
+                <td colspan="2"><code class="wrap">powershell -ExecutionPolicy ByPass -c "irm https://github.com/codenameakshay/wtm-manager/releases/latest/download/wtm-installer.ps1 | iex"</code></td>
+                <td><a class="button button-small" href="https://github.com/codenameakshay/wtm-manager/releases/latest/download/wtm-installer.ps1">Installer</a></td>
               </tr>
               <tr>
                 <th scope="row">macOS<small>Apple Silicon</small></th>
@@ -197,7 +202,7 @@ wtm prune --merged --gone</code></pre>
                 <td class="size" data-asset="wtm-aarch64-unknown-linux-gnu.tar.xz"></td>
                 <td><a class="button button-small" href="https://github.com/codenameakshay/wtm-manager/releases/latest/download/wtm-aarch64-unknown-linux-gnu.tar.xz">Download</a></td>
               </tr>
-              <tr class="note-row"><td colspan="4">Or build from source with <code>cargo install --git https://github.com/codenameakshay/wtm-manager --locked</code> (Rust 1.88 or newer). Then run <code>wtm init zsh</code> or <code>wtm init bash</code> so <code>wtm switch</code> can change your shell's directory.</td></tr>
+              <tr class="note-row"><td colspan="4">Or build from source with <code>cargo install --git https://github.com/codenameakshay/wtm-manager --locked</code> (Rust 1.88 or newer). Then run <code>wtm init zsh</code> or <code>wtm init bash</code> (or <code>wtm init powershell</code> on Windows) so <code>wtm switch</code> can change your shell's directory.</td></tr>
             </tbody>
           </table>
         </div>

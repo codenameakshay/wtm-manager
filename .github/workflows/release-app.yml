@@ -1,6 +1,7 @@
 # Builds the wtm-gui desktop app for every platform it targets — macOS
-# (WTM.app) and Linux (a tarball + a .deb, for x86_64 and aarch64) — and
-# attaches them to the same GitHub Release that .github/workflows/release.yml
+# (WTM.app), Linux (a tarball + a .deb, for x86_64 and aarch64) and Windows
+# (a zip, x86_64) — and attaches them to the same GitHub Release that
+# .github/workflows/release.yml
 # (dist-generated) creates for the wtm CLI.
 #
 # This file used to be release-gui.yml and cover macOS only; it was renamed
@@ -288,6 +289,60 @@ jobs:
           TARBALL: ${{ steps.rename.outputs.tarball }}
           DEB: ${{ steps.rename.outputs.deb }}
         run: gh release upload "$TAG" "$TARBALL" "$DEB" --clobber
+
+  # Builds and packages wtm-gui for Windows (x86_64 only), on a native
+  # windows-latest runner, via scripts/package-windows.ps1. The zip holds
+  # wtm-gui.exe, both licenses and install.ps1; install.ps1 copies the exe to
+  # %LOCALAPPDATA%\Programs\wtm, which is where `wtm app` looks for it.
+  #
+  # The build is not code-signed, so SmartScreen can warn on first launch.
+  # This job does not edit the release body, so it cannot race the macOS and
+  # Linux note jobs for it. If a Windows note is wanted, add it to
+  # note-linux-status (which runs once after the Linux legs) rather than here.
+  package-windows:
+    name: Build and upload wtm-gui for Windows
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    # Same guard as the other jobs: only tag-triggered, successful "Release" runs.
+    if: >-
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.conclusion == 'success'
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          # Own prefix: this is a --release build of the GUI on Windows, so it
+          # must not share a cache with the CI debug builds or the Linux legs.
+          prefix-key: "release-app-windows-v1"
+
+      - name: Determine release tag
+        id: tag
+        env:
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=$env:HEAD_BRANCH"
+
+      # The script runs `cargo build --release -p wtm-gui --locked` itself, the
+      # same way package-linux.sh does, then writes the zip and its .sha256
+      # into target/dist-windows.
+      - name: Package wtm-gui for Windows
+        run: ./scripts/package-windows.ps1 -Configuration release -Output target/dist-windows
+
+      - name: Upload Windows artifacts to the release
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          $assets = @(Get-ChildItem -Path target/dist-windows -File | ForEach-Object { $_.FullName })
+          if ($assets.Count -eq 0) { throw "no artifacts in target/dist-windows" }
+          gh release upload $env:TAG @assets --clobber
 
   # Separate job, run once after both package-linux matrix legs finish,
   # rather than a step inside package-linux itself: two matrix legs racing

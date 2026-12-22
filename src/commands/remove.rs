@@ -213,6 +213,9 @@ mod tests {
         }
     }
 
+    /// Windows keeps a process's working directory locked, so the worktree
+    /// cannot be moved aside; see the Windows test below for the refusal.
+    #[cfg(unix)]
     #[test]
     fn remove_worktree_does_not_refuse_process_cwd() {
         let _guard = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -233,5 +236,31 @@ mod tests {
             "GUI callers must be able to remove a worktree that happens to contain the process cwd",
         );
         assert!(!dest.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn remove_worktree_refuses_process_cwd_without_deleting_on_windows() {
+        let _guard = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::TempDir::new().unwrap();
+        let main = tmp.path().join("main");
+        init_repo(&main);
+        let dest = tmp.path().join("wt-feat");
+        git(
+            &main,
+            &["worktree", "add", "-b", "feat", dest.to_str().unwrap()],
+        );
+        std::fs::write(dest.join("keep.txt"), "keep\n").unwrap();
+        git(&dest, &["add", "."]);
+        git(&dest, &["commit", "-m", "keep"]);
+        let ctx = crate::repo::discover(Some(&main)).unwrap();
+        let target = worktree::find(&ctx, "feat").unwrap();
+
+        let _restore = RestoreCwd(std::env::current_dir().unwrap());
+        std::env::set_current_dir(&dest).unwrap();
+        let err = remove_worktree(&ctx, &target, false, true).unwrap_err();
+        assert!(err.to_string().contains("Nothing was deleted"), "{err}");
+        assert!(dest.join("keep.txt").is_file());
+        assert!(main.join(".git/worktrees/wt-feat").is_dir());
     }
 }

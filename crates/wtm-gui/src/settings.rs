@@ -209,7 +209,11 @@ fn render_terminal_section(terminal_input: Entity<TextInput>, theme: &Theme) -> 
         .gap(px(SPACE_4))
         .child(terminal_input)
         .child(dim_note(
-            "Empty uses $WTM_TERMINAL, then the platform default. macOS: an app name like iTerm. Linux: a binary on PATH.",
+            if cfg!(windows) {
+                "Empty uses $WTM_TERMINAL, then the first of wt, pwsh, powershell and cmd found. Windows: a program name such as wezterm, or a full path."
+            } else {
+                "Empty uses $WTM_TERMINAL, then the platform default. macOS: an app name like iTerm. Linux: a binary on PATH."
+            },
             theme,
         ))
 }

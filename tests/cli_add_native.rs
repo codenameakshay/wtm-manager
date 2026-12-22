@@ -4,10 +4,14 @@
 mod common;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use common::{canon, stdout_str, TestRepo};
+
+/// A path spelled for `sh`: forward slashes on Windows, unchanged elsewhere.
+fn sh_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
 
 #[test]
 fn add_native_new_existing_detached_and_from_pass_git_fsck_and_clean_status() {
@@ -27,8 +31,12 @@ fn add_native_new_existing_detached_and_from_pass_git_fsck_and_clean_status() {
     .unwrap();
     let script = repo.root().join("src").join("run.sh");
     fs::write(&script, "#!/bin/sh\necho ok\n").unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    std::os::unix::fs::symlink("lib.rs", repo.root().join("src").join("link.rs")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink("lib.rs", repo.root().join("src").join("link.rs")).unwrap();
+    }
     repo.git(repo.root(), &["add", "."]);
     repo.git(repo.root(), &["commit", "-m", "rich tree"]);
 
@@ -40,18 +48,22 @@ fn add_native_new_existing_detached_and_from_pass_git_fsck_and_clean_status() {
     let wt_new = canon(&repo.default_worktree_path("feat-new"));
     assert_eq!(repo.git(&wt_new, &["status", "--porcelain"]).trim(), "");
     repo.git(&wt_new, &["fsck", "--full"]);
-    assert_eq!(
-        fs::metadata(wt_new.join("src").join("run.sh"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o100,
-        0o100
-    );
-    assert_eq!(
-        fs::read_link(wt_new.join("src").join("link.rs")).unwrap(),
-        Path::new("lib.rs")
-    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(wt_new.join("src").join("run.sh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o100,
+            0o100
+        );
+        assert_eq!(
+            fs::read_link(wt_new.join("src").join("link.rs")).unwrap(),
+            Path::new("lib.rs")
+        );
+    }
     assert_eq!(
         fs::read_to_string(wt_new.join("src").join("nested").join("café.txt")).unwrap(),
         "naïve\n"
@@ -157,10 +169,14 @@ fn add_falls_back_and_runs_executable_post_checkout_hook() {
     let hook = repo.root().join(".git").join("hooks").join("post-checkout");
     fs::write(
         &hook,
-        format!("#!/bin/sh\necho ran-default > {:?}\n", marker.as_os_str()),
+        format!("#!/bin/sh\necho ran-default > \"{}\"\n", sh_path(&marker)),
     )
     .unwrap();
-    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     repo.wtm().args(["add", "hook-default"]).assert().success();
     assert_eq!(
@@ -178,13 +194,17 @@ fn add_falls_back_and_runs_executable_post_checkout_hook() {
     let custom_hook = custom_hooks.join("post-checkout");
     fs::write(
         &custom_hook,
-        format!("#!/bin/sh\necho ran-custom > {:?}\n", marker.as_os_str()),
+        format!("#!/bin/sh\necho ran-custom > \"{}\"\n", sh_path(&marker)),
     )
     .unwrap();
-    fs::set_permissions(&custom_hook, fs::Permissions::from_mode(0o755)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&custom_hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     repo.git(
         repo.root(),
-        &["config", "core.hooksPath", custom_hooks.to_str().unwrap()],
+        &["config", "core.hooksPath", &sh_path(&custom_hooks)],
     );
 
     repo.wtm().args(["add", "hook-custom"]).assert().success();

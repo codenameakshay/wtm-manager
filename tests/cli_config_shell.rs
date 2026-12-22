@@ -4,7 +4,7 @@
 
 mod common;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::{canon, stdout_str, TestRepo};
@@ -62,20 +62,47 @@ fn init_emits_cd_file_shell_wrapper_for_zsh_and_bash() {
     }
 }
 
-#[cfg(unix)]
-fn available_shells() -> Vec<&'static str> {
+/// The shells the wrapper tests drive, with the program each one runs. On
+/// Windows that is Git for Windows' bash; zsh is Unix-only.
+fn available_shells() -> Vec<(&'static str, PathBuf)> {
     ["bash", "zsh"]
         .into_iter()
-        .filter(|sh| {
-            std::process::Command::new(sh)
-                .arg("--version")
-                .output()
-                .is_ok_and(|o| o.status.success())
-        })
+        .filter_map(|sh| shell_program(sh).map(|program| (sh, program)))
         .collect()
 }
 
 #[cfg(unix)]
+fn shell_program(name: &str) -> Option<PathBuf> {
+    std::process::Command::new(name)
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+        .then(|| PathBuf::from(name))
+}
+
+/// Git for Windows' `bash.exe`, beside the `sh.exe` that wtm runs commands
+/// through. WSL's `bash.exe` in System32 is never used: it has another
+/// filesystem.
+#[cfg(windows)]
+fn shell_program(name: &str) -> Option<PathBuf> {
+    if name != "bash" {
+        return None;
+    }
+    let sh = PathBuf::from(wtm::platform::shell().get_program());
+    let bash = sh.parent()?.join("bash.exe");
+    bash.is_file().then_some(bash)
+}
+
+/// Prints the working directory as a path wtm can compare: `pwd -W` gives the
+/// Windows spelling in Git Bash.
+fn pwd_command() -> &'static str {
+    if cfg!(windows) {
+        "pwd -W"
+    } else {
+        "pwd"
+    }
+}
+
 fn shell_path_with(extra_dirs: &[&Path]) -> std::ffi::OsString {
     let mut dirs: Vec<std::path::PathBuf> = extra_dirs.iter().map(|p| p.to_path_buf()).collect();
     if let Some(existing) = std::env::var_os("PATH") {
@@ -84,7 +111,6 @@ fn shell_path_with(extra_dirs: &[&Path]) -> std::ffi::OsString {
     std::env::join_paths(dirs).expect("join PATH")
 }
 
-#[cfg(unix)]
 #[test]
 fn shell_wrapper_bypasses_mktemp_for_non_cd_commands() {
     let repo = TestRepo::new();
@@ -104,7 +130,7 @@ fn shell_wrapper_bypasses_mktemp_for_non_cd_commands() {
     let shells = available_shells();
     assert!(!shells.is_empty(), "expected at least bash or zsh");
 
-    for shell in shells {
+    for (shell, program) in shells {
         let script = format!(
             r#"
 eval "$(command wtm init {shell})"
@@ -116,7 +142,7 @@ wtm -C "$REPO_ROOT" list --fast >/dev/null || exit 15
 wtm --repo="$REPO_ROOT" path >/dev/null || exit 16
 "#
         );
-        let mut cmd = std::process::Command::new(shell);
+        let mut cmd = std::process::Command::new(&program);
         if shell == "zsh" {
             cmd.arg("-f");
         } else {
@@ -146,7 +172,6 @@ wtm --repo="$REPO_ROOT" path >/dev/null || exit 16
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn shell_wrapper_cds_for_add_cd_switch_and_dash_c_switch() {
     let wtm_bin = Path::new(env!("CARGO_BIN_EXE_wtm"));
@@ -156,29 +181,30 @@ fn shell_wrapper_cds_for_add_cd_switch_and_dash_c_switch() {
     let shells = available_shells();
     assert!(!shells.is_empty(), "expected at least bash or zsh");
 
-    for shell in shells {
+    for (shell, program) in shells {
         let repo = TestRepo::new();
         let outside = repo.base().join("outside");
         std::fs::create_dir_all(&outside).unwrap();
         let cache_dir = repo.base().join("xdg-cache");
         std::fs::create_dir_all(&cache_dir).unwrap();
 
+        let pwd = pwd_command();
         let script = format!(
             r#"
 eval "$(command wtm init {shell})"
 wtm add feat --cd >/dev/null || exit 21
-pwd
+{pwd}
 wtm switch main || exit 22
-pwd
+{pwd}
 builtin cd -- "$OUTSIDE" || exit 23
 wtm -C "$REPO_ROOT" switch feat || exit 24
-pwd
+{pwd}
 builtin cd -- "$OUTSIDE" || exit 25
 wtm --repo="$REPO_ROOT" switch main || exit 26
-pwd
+{pwd}
 "#
         );
-        let mut cmd = std::process::Command::new(shell);
+        let mut cmd = std::process::Command::new(&program);
         if shell == "zsh" {
             cmd.arg("-f");
         } else {
@@ -226,10 +252,82 @@ pwd
     }
 }
 
+#[test]
+fn shell_wrapper_cd_handles_spaces_and_removes_its_temp_file() {
+    let wtm_bin = Path::new(env!("CARGO_BIN_EXE_wtm"));
+    let wtm_dir = wtm_bin.parent().expect("wtm binary parent dir");
+    let path_env = shell_path_with(&[wtm_dir]);
+
+    let shells = available_shells();
+    assert!(!shells.is_empty(), "expected at least bash or zsh");
+
+    for (shell, program) in shells {
+        let repo = TestRepo::new();
+        let feat = repo.base().join("dir with space").join("feat-sp");
+        std::fs::create_dir_all(feat.parent().unwrap()).unwrap();
+        repo.wtm()
+            .args(["add", "feat-sp", "--path", feat.to_str().unwrap()])
+            .assert()
+            .success();
+        let outside = repo.base().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let temp = repo.base().join("temp");
+        std::fs::create_dir_all(&temp).unwrap();
+
+        let pwd = pwd_command();
+        let script = format!(
+            r#"
+eval "$(command wtm init {shell})"
+builtin cd -- "$OUTSIDE" || exit 41
+wtm -C "$REPO_ROOT" switch feat-sp || exit 42
+{pwd}
+for leftover in "$TMPDIR"/wtm-cd.*; do
+  [ -e "$leftover" ] && exit 43
+done
+exit 0
+"#
+        );
+        let mut cmd = std::process::Command::new(&program);
+        if shell == "zsh" {
+            cmd.arg("-f");
+        } else {
+            cmd.args(["--norc", "--noprofile"]);
+        }
+        let out = cmd
+            .args(["-c", &script])
+            .current_dir(repo.root())
+            .env("PATH", &path_env)
+            .env("OUTSIDE", &outside)
+            .env("REPO_ROOT", repo.root())
+            .env("TMPDIR", &temp)
+            .env("XDG_CACHE_HOME", repo.base().join("xdg-cache"))
+            .env("WTM_CONFIG_DIR", repo.base().join("wtm-config"))
+            .output()
+            .expect("spawn shell");
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            out.status.success(),
+            "{shell}: switch through the wrapper failed ({}):\nstdout:\n{stdout}\nstderr:\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert_eq!(
+            canon(Path::new(stdout.trim())),
+            canon(&feat),
+            "{shell}: switch must cd into the path with spaces"
+        );
+        assert_eq!(
+            std::fs::read_dir(&temp).unwrap().count(),
+            0,
+            "{shell}: the wrapper must remove its temp cd file"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn zsh_init_caches_completions_when_newer_than_binary() {
-    if !available_shells().contains(&"zsh") {
+    if !available_shells().iter().any(|(shell, _)| *shell == "zsh") {
         return;
     }
     let repo = TestRepo::new();
@@ -418,17 +516,13 @@ fn invalid_editor_is_reported_before_success() {
         );
 }
 
-#[cfg(unix)]
 #[test]
 fn quoted_editor_path_with_spaces_passes_preflight() {
-    use std::os::unix::fs::PermissionsExt;
-
     let repo = TestRepo::new();
     let editor_dir = repo.base().join("editor tools");
     std::fs::create_dir(&editor_dir).unwrap();
     let editor = editor_dir.join("mock editor");
-    std::fs::write(&editor, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_executable_script(&editor, "#!/bin/sh\nexit 0\n");
     let command = format!("'{}' --reuse-window", editor.display());
     std::fs::write(
         repo.root().join(".worktree.local.toml"),
@@ -616,4 +710,193 @@ fn config_path_prints_config_locations() {
         .assert()
         .success()
         .stdout(predicate::str::contains("config.toml"));
+}
+
+// ---------------------------------------------------------------------------
+// PowerShell wrapper (Windows PowerShell 5.1 and PowerShell 7)
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+mod powershell {
+    use super::*;
+
+    /// Run inside each host after the wrapper is loaded. Paths and names come
+    /// from environment variables, and the output is ASCII only, so the
+    /// result reads the same in Windows PowerShell 5.1 and PowerShell 7.
+    const CHECKS: &str = r#"
+& wtm init powershell | Out-String | Invoke-Expression
+
+$repo = $env:WTM_TEST_REPO
+$outside = $env:WTM_TEST_OUTSIDE
+$feat = $env:WTM_TEST_FEAT
+$featName = $env:WTM_TEST_FEAT_NAME
+$cdPath = $env:WTM_TEST_CD
+$cdName = $env:WTM_TEST_CD_NAME
+$tempDir = $env:TEMP
+$script:failures = 0
+
+function Here { (Get-Location).ProviderPath }
+function Count-CdFiles { @(Get-ChildItem -LiteralPath $tempDir -Filter 'wtm-cd.*' -Force -ErrorAction SilentlyContinue).Count }
+function Report([string]$name, [bool]$ok, [string]$detail = '') {
+    if ($ok) {
+        Write-Output ('ok:' + $name)
+    } else {
+        $script:failures++
+        Write-Output ('FAIL:' + $name + ':' + [Uri]::EscapeDataString($detail))
+    }
+}
+
+Set-Location -LiteralPath $repo
+wtm switch $featName
+Report 'switch-cd' ((Here) -eq $feat) ('pwd=' + (Here) + ' exit=' + $LASTEXITCODE)
+
+Set-Location -LiteralPath $repo
+wtm add $cdName --cd
+Report 'add-cd' ((Here) -eq $cdPath) ('pwd=' + (Here) + ' exit=' + $LASTEXITCODE)
+
+Set-Location -LiteralPath $outside
+$before = Count-CdFiles
+wtm -C $repo list | Out-Null
+$after = Count-CdFiles
+Report 'list-no-cd' ((Here) -eq $outside) ('pwd=' + (Here))
+Report 'list-no-temp-file' ($before -eq $after -and $LASTEXITCODE -eq 0) ('before=' + $before + ' after=' + $after + ' exit=' + $LASTEXITCODE)
+
+Set-Location -LiteralPath $outside
+wtm -q -C $repo list
+Report 'quiet-list-no-cd' ((Here) -eq $outside -and $LASTEXITCODE -eq 0) ('pwd=' + (Here) + ' exit=' + $LASTEXITCODE)
+
+Set-Location -LiteralPath $outside
+wtm -C $repo switch $featName
+Report 'dash-c-switch-cd' ((Here) -eq $feat) ('pwd=' + (Here) + ' exit=' + $LASTEXITCODE)
+
+Set-Location -LiteralPath $outside
+wtm ('--repo=' + $repo) switch main
+Report 'repo-equals-switch-cd' ((Here) -eq $repo) ('pwd=' + (Here) + ' exit=' + $LASTEXITCODE)
+
+Set-Location -LiteralPath $outside
+wtm -C $repo switch no-such-worktree
+$rc = $LASTEXITCODE
+Report 'failure-keeps-pwd' ((Here) -eq $outside) ('pwd=' + (Here))
+Report 'failure-exit-code' ($rc -eq 1) ('exit=' + $rc)
+
+$texts = @((TabExpansion2 'wtm sw' 6).CompletionMatches | ForEach-Object { $_.CompletionText })
+Report 'completion-switch' ($texts -contains 'switch') ('matches=' + ($texts -join ','))
+
+Report 'no-temp-file-left' ((Count-CdFiles) -eq 0) ('left=' + (Count-CdFiles))
+exit $script:failures
+"#;
+
+    /// The `ok:` lines a passing run prints, in the order the checks run.
+    const EXPECTED_OK: &[&str] = &[
+        "ok:switch-cd",
+        "ok:add-cd",
+        "ok:list-no-cd",
+        "ok:list-no-temp-file",
+        "ok:quiet-list-no-cd",
+        "ok:dash-c-switch-cd",
+        "ok:repo-equals-switch-cd",
+        "ok:failure-keeps-pwd",
+        "ok:failure-exit-code",
+        "ok:completion-switch",
+        "ok:no-temp-file-left",
+    ];
+
+    /// Hosts that are installed. A missing host is skipped; an installed one
+    /// that cannot run the checks fails the test.
+    fn hosts() -> Vec<&'static str> {
+        ["pwsh", "powershell"]
+            .into_iter()
+            .filter(|host| {
+                let installed = std::process::Command::new(host)
+                    .args(["-NoProfile", "-NonInteractive", "-Command", "exit 0"])
+                    .output()
+                    .is_ok();
+                if !installed {
+                    eprintln!("skipping {host}: not installed");
+                }
+                installed
+            })
+            .collect()
+    }
+
+    #[test]
+    fn wrapper_changes_directory_and_registers_completions() {
+        let hosts = hosts();
+        assert!(
+            !hosts.is_empty(),
+            "expected pwsh (PowerShell 7) or powershell (5.1) on PATH"
+        );
+
+        let repo = TestRepo::new();
+        let wtm_dir = Path::new(env!("CARGO_BIN_EXE_wtm"))
+            .parent()
+            .expect("wtm binary parent dir")
+            .to_path_buf();
+        let path_env = shell_path_with(&[&wtm_dir]);
+
+        // A worktree whose path has a space and a non-ASCII letter.
+        let feat_name = "feat-café";
+        let feat_path = repo.base().join("dir with é").join("café");
+        std::fs::create_dir_all(feat_path.parent().unwrap()).unwrap();
+        repo.wtm()
+            .args(["add", feat_name, "--path", feat_path.to_str().unwrap()])
+            .assert()
+            .success();
+
+        let outside = repo.base().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let script = repo.base().join("wtm-checks.ps1");
+        std::fs::write(&script, CHECKS).unwrap();
+
+        // Each host gets its own branch: the worktrees persist between hosts.
+        for host in hosts {
+            let cd_name = format!("feat-cd-{host}");
+            let cd_path = repo.default_worktree_path(&cd_name);
+            let temp = repo.base().join(format!("temp-{host}"));
+            std::fs::create_dir_all(&temp).unwrap();
+            let output = repo
+                .hermetic_command(host)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                ])
+                .arg(&script)
+                .env("PATH", &path_env)
+                .env("TEMP", &temp)
+                .env("TMP", &temp)
+                .env("WTM_TEST_REPO", repo.root())
+                .env("WTM_TEST_OUTSIDE", &outside)
+                .env("WTM_TEST_FEAT", &feat_path)
+                .env("WTM_TEST_FEAT_NAME", feat_name)
+                .env("WTM_TEST_CD", &cd_path)
+                .env("WTM_TEST_CD_NAME", &cd_name)
+                .output()
+                .expect("spawn powershell");
+            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            assert!(
+                output.status.success(),
+                "{host}: checks failed ({}):\n{stdout}\n--- stderr:\n{stderr}",
+                output.status
+            );
+            for expected in EXPECTED_OK {
+                assert!(
+                    stdout.lines().any(|line| line.trim() == *expected),
+                    "{host}: missing `{expected}`:\n{stdout}\n--- stderr:\n{stderr}"
+                );
+            }
+            let leftovers: Vec<_> = std::fs::read_dir(&temp)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .filter(|name| name.to_string_lossy().starts_with("wtm-cd."))
+                .collect();
+            assert!(
+                leftovers.is_empty(),
+                "{host}: wtm-cd files left in TEMP: {leftovers:?}"
+            );
+        }
+    }
 }

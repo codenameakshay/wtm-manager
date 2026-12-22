@@ -11,7 +11,7 @@
 
 use std::ffi::OsString;
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use wtm::commands::prune;
 use wtm::remote::{RemoteRepo, RemoveOutcome};
@@ -215,12 +215,20 @@ const SSH_MUX_OPTIONS: &[&str] = &[
 ];
 
 fn ssh_program() -> OsString {
+    #[cfg(windows)]
+    return wtm::remote::ssh_program();
+    #[cfg(not(windows))]
     std::env::var_os("WTM_SSH")
         .filter(|p| !p.is_empty())
         .unwrap_or_else(|| OsString::from("ssh"))
 }
 
 fn ssh_mux_available() -> bool {
+    // Connection sharing needs Unix-domain control sockets, which Windows'
+    // OpenSSH does not provide reliably. Each call runs its own connection there.
+    if cfg!(windows) {
+        return false;
+    }
     let Some(home) = std::env::var_os("HOME") else {
         return false;
     };
@@ -244,7 +252,7 @@ fn needs_login_hint(stderr: &str) -> bool {
 /// `$WTM_SSH` and ControlMaster multiplexing just like `wtm::remote`.
 fn run_ssh_script(host: &Host, script: &str) -> Result<String, String> {
     let program = ssh_program();
-    let mut cmd = Command::new(&program);
+    let mut cmd = wtm::platform::command(&program);
     cmd.args(SSH_OPTIONS);
     if ssh_mux_available() {
         cmd.args(SSH_MUX_OPTIONS);
@@ -1307,7 +1315,11 @@ impl WtmApp {
                     .when(!view.selected.is_empty(), |this| {
                         this.child(self.render_selection_bar(
                             view.selected.len(),
-                            "click toggles · ⎋ clears",
+                            if cfg!(windows) {
+                                "click toggles · Esc clears"
+                            } else {
+                                "click toggles · ⎋ clears"
+                            },
                             &theme,
                             cx,
                         ))

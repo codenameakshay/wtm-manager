@@ -138,14 +138,14 @@ fn write_json<W: Write>(writer: &mut W, value: &impl serde::Serialize) {
     let _ = writer.write_all(b"\n");
 }
 
-/// Replace a leading `$HOME` prefix with `~`.
+/// Replace a leading `$HOME` prefix with `~`, using the platform's separator.
 pub fn abbreviate_path(path: &Path, home: Option<&Path>) -> String {
     if let Some(home) = home {
         if let Ok(rest) = path.strip_prefix(home) {
             return if rest.as_os_str().is_empty() {
                 "~".to_string()
             } else {
-                format!("~/{}", rest.display())
+                format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display())
             };
         }
     }
@@ -277,9 +277,18 @@ mod tests {
     #[test]
     fn abbreviates_home_prefix() {
         let home = PathBuf::from("/Users/me");
+        let sep = std::path::MAIN_SEPARATOR;
         assert_eq!(
-            abbreviate_path(Path::new("/Users/me/dev/x"), Some(&home)),
-            "~/dev/x"
+            abbreviate_path(&home.join("dev").join("x"), Some(&home)),
+            format!("~{sep}dev{sep}x")
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            abbreviate_path(
+                Path::new(r"C:\Users\me\AppData\Local\x"),
+                Some(Path::new(r"C:\Users\me"))
+            ),
+            r"~\AppData\Local\x"
         );
         assert_eq!(abbreviate_path(Path::new("/Users/me"), Some(&home)), "~");
         assert_eq!(

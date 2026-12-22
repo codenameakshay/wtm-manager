@@ -11,7 +11,7 @@
 //! - A process without a console (the desktop app) opens a console window for
 //!   every console program it starts unless told not to.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -31,6 +31,17 @@ pub fn native_path(raw: &str) -> PathBuf {
     return PathBuf::from(raw.replace('/', "\\"));
     #[cfg(not(windows))]
     PathBuf::from(raw)
+}
+
+/// `$HOME`, which git uses for `~/` paths. Windows usually leaves it unset
+/// and uses `%USERPROFILE%`, so that is the fallback there.
+pub fn home_env() -> Option<OsString> {
+    #[cfg(windows)]
+    return std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|home| !home.is_empty()));
+    #[cfg(not(windows))]
+    std::env::var_os("HOME")
 }
 
 /// `Command::new(program)`, without a console window when the current process

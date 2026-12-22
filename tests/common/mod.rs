@@ -155,6 +155,20 @@ impl TestRepo {
         cmd
     }
 
+    /// A plain child process (a shell, say) with the same hermetic environment
+    /// as [`TestRepo::wtm`], started in the main worktree.
+    pub fn hermetic_command(&self, program: impl AsRef<std::ffi::OsStr>) -> StdCommand {
+        let mut cmd = StdCommand::new(program);
+        cmd.current_dir(&self.root);
+        for key in SCRUBBED_ENV {
+            cmd.env_remove(key);
+        }
+        for (key, value) in hermetic_env_pairs(&self.home, &self.wtm_config) {
+            cmd.env(key, value);
+        }
+        cmd
+    }
+
     /// Run a fixture git command hermetically (fixed identity, no signing),
     /// panicking on failure. Returns captured stdout.
     pub fn git(&self, cwd: &Path, args: &[&str]) -> String {
