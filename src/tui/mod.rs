@@ -119,6 +119,12 @@ pub fn run(global: &GlobalArgs) -> Result<()> {
     if let Some(path) = result? {
         if !cdfile::request(&path)? {
             println!("{}", path.display());
+            #[cfg(windows)]
+            eprintln!(
+                "hint: add `wtm init powershell | Out-String | Invoke-Expression` to your \
+                 $PROFILE to cd automatically"
+            );
+            #[cfg(not(windows))]
             eprintln!(
                 "hint: install the shell wrapper with `eval \"$(command wtm init zsh)\"` \
                  (or bash) to cd automatically"

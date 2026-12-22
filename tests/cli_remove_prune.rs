@@ -522,6 +522,27 @@ mod entries_from_linux {
         assert!(linux.join("HEAD").is_file());
     }
 
+    /// `open --with` must not run the command in an unrelated `C:\home\...`.
+    #[test]
+    fn open_and_switch_refuse_them_but_path_prints_them() {
+        let (repo, _, _) = fixture(false);
+        for args in [
+            &["open", "wt-linux", "--with", "echo ran"][..],
+            &["open", "wt-linux"][..],
+            &["switch", "wt-linux"][..],
+        ] {
+            repo.wtm()
+                .args(args)
+                .env("EDITOR", "true")
+                .assert()
+                .failure()
+                .stdout("")
+                .stderr(predicates::str::contains("created on Linux or WSL"));
+        }
+        let path = repo.wtm().args(["path", "wt-linux"]).assert().success();
+        assert_eq!(stdout_str(&path).trim(), LINUX_PATH);
+    }
+
     #[test]
     fn remove_refuses_them_even_with_force() {
         let (repo, linux, _) = fixture(false);

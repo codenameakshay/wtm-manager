@@ -505,6 +505,7 @@ impl WtmApp {
         let mut worktrees: Vec<(String, PathBuf)> = self
             .rows
             .iter()
+            .filter(|row| wtm::platform::ensure_local(&row.path).is_ok())
             .map(|row| (row.name.clone(), row.path.clone()))
             .collect();
         worktrees.sort();

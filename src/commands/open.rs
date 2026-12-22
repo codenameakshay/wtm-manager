@@ -11,6 +11,7 @@ use crate::error::{Error, Result};
 pub fn run(args: &OpenArgs, global: &GlobalArgs) -> Result<()> {
     let (ctx, config) = super::prepare(global)?;
     let target = super::resolve_target(&ctx, args.name.as_deref(), "open")?;
+    crate::platform::ensure_local(&target.path)?;
 
     match &args.with {
         Some(cmd) => run_command_in(cmd, &target.path),
@@ -47,6 +48,7 @@ fn run_command_in(cmd: &str, worktree: &Path) -> Result<()> {
 /// editor value may contain arguments, so it runs through `sh -c` with the
 /// path passed safely as `$0`.
 pub fn spawn_editor(config: &Config, path: &Path) -> Result<()> {
+    crate::platform::ensure_local(path)?;
     let editor = config
         .editor
         .clone()

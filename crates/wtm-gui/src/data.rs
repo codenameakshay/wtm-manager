@@ -201,7 +201,7 @@ pub fn list_worktrees_refreshing_metadata(
 /// Recompute status for a single worktree in O(1) without scanning the rest
 /// of the repository. Used by the watcher's targeted `WorktreeDirty` refresh.
 pub fn refresh_worktree_status(repo: &OpenRepo, row: &WorktreeInfo) -> Option<WorktreeStatus> {
-    if row.is_missing {
+    if row.is_missing || wtm::platform::ensure_local(&row.path).is_err() {
         return None;
     }
     let wt_repo = git2::Repository::open(&row.path).ok()?;
@@ -449,6 +449,7 @@ pub fn open_in_editor(repo: &OpenRepo, path: &Path) -> Result<(), String> {
 /// sheet's config files are often not created yet, so a missing `path` walks
 /// up to the nearest existing ancestor directory instead of failing outright.
 pub fn reveal_in_finder(path: &Path) -> Result<(), String> {
+    wtm::platform::ensure_local(path).map_err(|e| e.to_string())?;
     let Some(target) = existing_ancestor(path) else {
         // Only possible for a relative path with no existing prefix at all
         // (an absolute path always bottoms out at a filesystem root).
@@ -670,6 +671,7 @@ fn on_path(name: &str) -> bool {
 /// and don't return control until their window closes, so waiting on them
 /// here would block for as long as the user keeps the terminal open.
 pub fn open_in_terminal(path: &Path, app: Option<&str>) -> Result<(), String> {
+    wtm::platform::ensure_local(path).map_err(|e| e.to_string())?;
     #[cfg(target_os = "macos")]
     {
         let terminal = effective_terminal(app);
@@ -1974,6 +1976,7 @@ pub fn run_command_streaming(
     command: &str,
     sink: &mut dyn FnMut(CommandEvent),
 ) -> Result<(), String> {
+    wtm::platform::ensure_local(worktree).map_err(|e| e.to_string())?;
     sink(CommandEvent::Started {
         command: command.to_string(),
     });
@@ -2336,6 +2339,24 @@ mod tests {
         // An unrecognized name (e.g. a custom $WTM_TERMINAL) degrades the
         // same way rather than guessing at flags it might not support.
         assert!(terminal_args("some-custom-term", path).is_empty());
+    }
+
+    /// Windows would resolve `/home/me/wt` to `C:\home\me\wt` and act on an
+    /// unrelated folder.
+    #[cfg(windows)]
+    #[test]
+    fn worktrees_from_linux_are_never_opened() {
+        let path = Path::new("/home/me/wt");
+        let mut events = 0;
+        for result in [
+            reveal_in_finder(path),
+            open_in_terminal(path, None),
+            run_command_streaming(path, "exit 0", &mut |_| events += 1),
+        ] {
+            let error = result.unwrap_err();
+            assert!(error.contains("created on Linux or WSL"), "{error}");
+        }
+        assert_eq!(events, 0, "the command must not start");
     }
 
     #[cfg(windows)]

@@ -80,6 +80,18 @@ fn is_unc_forward_slash(bytes: &[u8]) -> bool {
     sep > 0 && rest.get(sep + 1).is_some_and(|&b| b != b'/' && b != b'\\')
 }
 
+/// Refuse to open a local worktree that only another operating system can see.
+/// Windows would resolve `/home/me/wt` to an unrelated `C:\home\me\wt`.
+pub fn ensure_local(path: &Path) -> crate::error::Result<()> {
+    if is_foreign_path(path) {
+        return Err(crate::error::Error::Other(format!(
+            "{} was {FOREIGN_LOCK_REASON}; open it there",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Lock reason shown for a worktree with a foreign path.
 pub(crate) const FOREIGN_LOCK_REASON: &str = "created on Linux or WSL";
 
