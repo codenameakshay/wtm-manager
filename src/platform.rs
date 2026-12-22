@@ -51,25 +51,28 @@ pub fn home_env() -> Option<OsString> {
 }
 
 /// Is this local worktree path from another operating system? A repository
-/// shared with WSL or Linux has registry entries like `/home/me/wt`. Windows
-/// cannot tell whether they still exist, so they must never count as missing.
-/// Always false on macOS and Linux. Not for paths on remote hosts.
+/// shared between Windows and WSL has registry entries from both, such as
+/// `/home/me/wt` and `C:/Users/me/wt`. Neither side can tell whether the
+/// other's worktrees still exist, so they must never count as missing.
+/// Not for paths on remote hosts.
 #[cfg(windows)]
 pub(crate) fn is_foreign_path(path: &Path) -> bool {
     let bytes = path.as_os_str().as_encoded_bytes();
     bytes.first() == Some(&b'/') && !is_unc_forward_slash(bytes)
 }
 
-/// Always false on macOS and Linux.
+/// The macOS and Linux side: `C:/...`, or `//server/share` as Windows writes
+/// `\\wsl.localhost\...`. Git never writes either for a path on this system.
 #[cfg(not(windows))]
-pub(crate) fn is_foreign_path(_path: &Path) -> bool {
-    false
+pub(crate) fn is_foreign_path(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    matches!(bytes, [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
+        || is_unc_forward_slash(bytes)
 }
 
 /// `//server/share` (and `//?/C:/...`, `//./...`) as git writes it on Windows:
 /// two leading slashes followed by two non-empty slash-separated components.
 /// Redundant-slash POSIX paths like `///home/me/wt` or bare `//wt` are not UNC.
-#[cfg(windows)]
 fn is_unc_forward_slash(bytes: &[u8]) -> bool {
     let Some(rest) = bytes.strip_prefix(b"//") else {
         return false;
@@ -81,7 +84,7 @@ fn is_unc_forward_slash(bytes: &[u8]) -> bool {
 }
 
 /// Refuse to open a local worktree that only another operating system can see.
-/// Windows would resolve `/home/me/wt` to an unrelated `C:\home\me\wt`.
+/// Windows, for one, would resolve `/home/me/wt` to an unrelated `C:\home\me\wt`.
 pub fn ensure_local(path: &Path) -> crate::error::Result<()> {
     if is_foreign_path(path) {
         return Err(crate::error::Error::Other(format!(
@@ -93,7 +96,11 @@ pub fn ensure_local(path: &Path) -> crate::error::Result<()> {
 }
 
 /// Lock reason shown for a worktree with a foreign path.
-pub(crate) const FOREIGN_LOCK_REASON: &str = "created on Linux or WSL";
+pub(crate) const FOREIGN_LOCK_REASON: &str = if cfg!(windows) {
+    "created on Linux or WSL"
+} else {
+    "created on Windows"
+};
 
 /// `Command::new(program)`, without a console window when the current process
 /// has no console of its own. Use it for every non-interactive child process.
@@ -150,6 +157,34 @@ fn search_dirs(path: &OsStr) -> impl Iterator<Item = PathBuf> + '_ {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn is_foreign_path_accepts_only_windows_paths() {
+        for foreign in [
+            "C:/Users/me/wt",
+            "d:/wt",
+            r"C:\wt",
+            "//wsl.localhost/Ubuntu/home/me/wt",
+        ] {
+            assert!(is_foreign_path(Path::new(foreign)), "{foreign}");
+            assert!(ensure_local(Path::new(foreign)).is_err(), "{foreign}");
+        }
+        for local in [
+            "/home/me/wt",
+            "/mnt/c/wt",
+            "/",
+            "//",
+            "//wt",
+            "../wt",
+            "C:",
+            "CC:/x",
+            "",
+        ] {
+            assert!(!is_foreign_path(Path::new(local)), "{local}");
+            assert!(ensure_local(Path::new(local)).is_ok(), "{local}");
+        }
+    }
 
     #[test]
     fn search_dirs_keeps_an_empty_entry_on_unix_and_skips_it_on_windows() {

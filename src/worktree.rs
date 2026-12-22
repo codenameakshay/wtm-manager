@@ -1357,11 +1357,8 @@ fn linked_info(ctx: &RepoContext, main_repo: &git2::Repository, name: &str) -> W
         Err(_) => (registered_path(&ctx.git_dir, name), false, None, true),
     };
 
-    let foreign = if cfg!(windows) {
-        registered_path(&ctx.git_dir, name).filter(|p| crate::platform::is_foreign_path(p))
-    } else {
-        None
-    };
+    let foreign =
+        registered_path(&ctx.git_dir, name).filter(|p| crate::platform::is_foreign_path(p));
     let (is_locked, lock_reason, is_prunable) = if foreign.is_some() {
         let reason = lock_reason
             .filter(|r| !r.is_empty())
@@ -2339,32 +2336,36 @@ mod tests {
     }
 
     /// Every listing path, including the libgit2 one, must report a worktree
-    /// registered from Linux as locked instead of missing.
-    #[cfg(windows)]
+    /// registered from another system as locked instead of missing.
     #[test]
-    fn entries_with_linux_paths_are_locked_not_missing() {
+    fn entries_from_another_system_are_locked_not_missing() {
+        let foreign = if cfg!(windows) {
+            "/home/me/wt-foreign"
+        } else {
+            "C:/Users/me/wt-foreign"
+        };
         let (tmp, ctx) = fixture();
-        let dest = tmp.path().join("wt-linux");
-        add_worktree(&ctx, &dest, "wt-linux");
+        let dest = tmp.path().join("wt-foreign");
+        add_worktree(&ctx, &dest, "wt-foreign");
         fs::remove_dir_all(&dest).unwrap();
-        let entry = ctx.git_dir.join("worktrees").join("wt-linux");
-        fs::write(entry.join("gitdir"), "/home/me/wt-linux/.git\n").unwrap();
+        let entry = ctx.git_dir.join("worktrees").join("wt-foreign");
+        fs::write(entry.join("gitdir"), format!("{foreign}/.git\n")).unwrap();
 
         let opts = ListOptions::default();
         for items in [
             list(&ctx, &opts).unwrap(),
             list_via_git2(&ctx, &opts).unwrap(),
         ] {
-            let info = items.iter().find(|i| i.name == "wt-linux").unwrap();
-            assert_eq!(info.path.as_os_str(), "/home/me/wt-linux");
+            let info = items.iter().find(|i| i.name == "wt-foreign").unwrap();
+            assert_eq!(info.path.as_os_str(), foreign);
             assert!(!info.is_missing && !info.is_prunable && info.is_locked);
             assert_eq!(
                 info.lock_reason.as_deref(),
                 Some(crate::platform::FOREIGN_LOCK_REASON)
             );
         }
-        let light = find_light(&ctx, "wt-linux").unwrap();
-        assert_eq!(light.path.as_os_str(), "/home/me/wt-linux");
+        let light = find_light(&ctx, "wt-foreign").unwrap();
+        assert_eq!(light.path.as_os_str(), foreign);
         assert!(!light.is_missing);
     }
 

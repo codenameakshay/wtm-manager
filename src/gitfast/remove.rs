@@ -467,7 +467,7 @@ pub(crate) fn worktree_prune_native(git_dir: &Path, main_root: &Path) -> Result<
         match entry {
             Ok(e) => raw_entries.push(e),
             Err(_) => {
-                if cfg!(windows) && raw_entries.iter().any(entry_is_foreign) {
+                if raw_entries.iter().any(entry_is_foreign) {
                     return Ok(());
                 }
                 return gitcmd::worktree_prune(main_root);
@@ -482,7 +482,7 @@ pub(crate) fn worktree_prune_native(git_dir: &Path, main_root: &Path) -> Result<
 
     // `git worktree prune` would drop entries that only another system can
     // see, so git must not run when there are any.
-    let has_foreign = cfg!(windows) && raw_entries.iter().any(entry_is_foreign);
+    let has_foreign = raw_entries.iter().any(entry_is_foreign);
 
     let mut to_prune: Vec<(PathBuf, bool)> = Vec::new();
     for entry in raw_entries {
