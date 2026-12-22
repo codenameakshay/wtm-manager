@@ -28,7 +28,11 @@ pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
 /// this returns it with native separators.
 pub fn native_path(raw: &str) -> PathBuf {
     #[cfg(windows)]
-    return PathBuf::from(raw.replace('/', "\\"));
+    if !is_foreign_path(Path::new(raw)) {
+        return PathBuf::from(raw.replace('/', "\\"));
+    }
+    #[cfg(windows)]
+    return PathBuf::from(raw);
     #[cfg(not(windows))]
     PathBuf::from(raw)
 }
@@ -43,6 +47,22 @@ pub fn home_env() -> Option<OsString> {
     #[cfg(not(windows))]
     std::env::var_os("HOME")
 }
+
+/// Is this local worktree path from another operating system? A repository
+/// shared with WSL or Linux has registry entries like `/home/me/wt`. Windows
+/// cannot tell whether they still exist, so they must never count as missing.
+/// Always false on macOS and Linux. Not for paths on remote hosts.
+pub(crate) fn is_foreign_path(path: &Path) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let bytes = path.as_os_str().as_encoded_bytes();
+    // `//server/share` is a UNC path as git writes it.
+    bytes.first() == Some(&b'/') && bytes.get(1) != Some(&b'/')
+}
+
+/// Lock reason shown for a worktree with a foreign path.
+pub(crate) const FOREIGN_LOCK_REASON: &str = "created on Linux or WSL";
 
 /// `Command::new(program)`, without a console window when the current process
 /// has no console of its own. Use it for every non-interactive child process.
@@ -368,6 +388,27 @@ mod windows {
                     plain,
                     "{verbatim}"
                 );
+            }
+        }
+
+        #[test]
+        fn is_foreign_path_accepts_only_posix_paths() {
+            for foreign in ["/home/me/wt", "/mnt/c/wt", "/"] {
+                assert!(
+                    super::super::is_foreign_path(Path::new(foreign)),
+                    "{foreign}"
+                );
+                assert_eq!(super::super::native_path(foreign).as_os_str(), foreign);
+            }
+            for local in [
+                "C:/wt",
+                r"C:\wt",
+                "//server/share/wt",
+                r"\\server\share",
+                "../wt",
+                "",
+            ] {
+                assert!(!super::super::is_foreign_path(Path::new(local)), "{local}");
             }
         }
 

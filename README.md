@@ -712,6 +712,9 @@ wtm runs on Windows as a CLI, a TUI and the desktop app. A few things differ:
 - **Git for Windows is required.** It supplies the `sh` that wtm uses for
   `editor`, `setup.commands` and `wtm open --with`. wtm looks for its `sh.exe`
   in the Git for Windows folder, then falls back to `sh` on `PATH`.
+- **Worktrees created on Linux or WSL** (paths like `/home/me/wt`) show as
+  locked. Windows can't see whether they still exist, so `prune` keeps them
+  and `remove` refuses. Clean them up from the system that made them.
 - **`setup.copy` with `mode = "symlink"` needs Developer Mode** (or an
   elevated shell). Without it, the setup step fails with an error that says
   so. `mode = "copy"` works without it.

@@ -251,6 +251,25 @@ fn read_one_entry(
         });
     };
 
+    // Locked, not missing: nothing may prune what this system cannot see.
+    if crate::platform::is_foreign_path(&raw_wt_path) {
+        return Some(PreCanonEntry {
+            name,
+            raw_path: raw_wt_path,
+            needs_parent_canon: false,
+            is_missing: false,
+            is_locked: true,
+            lock_reason: admin
+                .lock_reason
+                .or_else(|| Some(crate::platform::FOREIGN_LOCK_REASON.to_string())),
+            is_prunable: false,
+            head_content: Some(admin.head_content),
+            branch: admin.branch,
+            pre_resolved_oid,
+            index_stamp: probe.index_stamp,
+        });
+    }
+
     let (raw_path, needs_parent_canon, is_missing, is_dir) =
         match fs::symlink_metadata(&raw_wt_path) {
             Err(_) => (raw_wt_path, false, true, false),
@@ -386,7 +405,7 @@ fn parse_gitdir_target(entry_dir: &Path, content: &str) -> Option<PathBuf> {
         return None;
     }
     let raw = crate::platform::native_path(trimmed);
-    if raw.is_absolute() {
+    if raw.is_absolute() || crate::platform::is_foreign_path(&raw) {
         Some(raw)
     } else {
         Some(crate::template::normalize(&entry_dir.join(raw)))

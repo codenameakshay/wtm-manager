@@ -129,6 +129,15 @@ fn remove_worktree_core(
         });
     }
 
+    if crate::platform::is_foreign_path(target.path) {
+        return Err(Error::Other(format!(
+            "cannot remove worktree '{}': it was {} ({}); remove it there",
+            target.display_name,
+            crate::platform::FOREIGN_LOCK_REASON,
+            target.path.display()
+        )));
+    }
+
     // Single dirty check before admin lookup so unmanaged/unreadable paths
     // report dirty/unreadable consistently with the existing contract.
     if !force
@@ -458,10 +467,21 @@ pub(crate) fn worktree_prune_native(git_dir: &Path, main_root: &Path) -> Result<
         return Ok(());
     }
 
+    // `git worktree prune` would drop entries that only another system can
+    // see, so git must not run when there are any.
+    let has_foreign = cfg!(windows)
+        && raw_entries.iter().any(|entry| {
+            fs::read_to_string(entry.path().join("gitdir"))
+                .is_ok_and(|raw| crate::platform::is_foreign_path(Path::new(raw.trim())))
+        });
+
     let mut to_prune: Vec<(PathBuf, bool)> = Vec::new();
     for entry in raw_entries {
         let entry_path = entry.path();
         let Ok(ft) = entry.file_type() else {
+            if has_foreign {
+                continue;
+            }
             return gitcmd::worktree_prune(main_root);
         };
         if !ft.is_dir() {
@@ -484,6 +504,9 @@ pub(crate) fn worktree_prune_native(git_dir: &Path, main_root: &Path) -> Result<
             to_prune.push((entry_path, true));
             continue;
         };
+        if crate::platform::is_foreign_path(&dotgit_path) {
+            continue;
+        }
         if matches!(
             fs::symlink_metadata(&dotgit_path),
             Err(ref e) if e.kind() == io::ErrorKind::NotFound
@@ -493,6 +516,9 @@ pub(crate) fn worktree_prune_native(git_dir: &Path, main_root: &Path) -> Result<
     }
 
     if !to_prune.is_empty() && has_worktree_prune_expire_config(git_dir) {
+        if has_foreign {
+            return Ok(());
+        }
         return gitcmd::worktree_prune(main_root);
     }
 
@@ -621,7 +647,7 @@ fn parse_gitdir_target(admin_dir: &Path, content: &str) -> Option<PathBuf> {
         return None;
     }
     let raw = crate::platform::native_path(trimmed);
-    if raw.is_absolute() {
+    if raw.is_absolute() || crate::platform::is_foreign_path(&raw) {
         Some(raw)
     } else {
         Some(crate::template::normalize(&admin_dir.join(raw)))

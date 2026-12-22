@@ -435,3 +435,108 @@ fn remove_handles_readonly_files_and_dirs_with_force() {
         "worktree with read-only files must be removed"
     );
 }
+
+/// A repository shared with WSL has registry entries with Linux paths. Windows
+/// cannot see those worktrees, so nothing may treat them as missing.
+#[cfg(windows)]
+mod entries_from_linux {
+    use super::common::{find_entry, stdout_str, TestRepo};
+    use std::fs;
+    use std::path::PathBuf;
+
+    const LINUX_PATH: &str = "/home/me/wt-linux";
+
+    /// A repo with one worktree registered from Linux (detached when asked)
+    /// and one whose directory is really gone. Returns both admin directories.
+    fn fixture(detached: bool) -> (TestRepo, PathBuf, PathBuf) {
+        let repo = TestRepo::new();
+        for name in ["wt-linux", "wt-gone"] {
+            let path = repo.base().join(name);
+            repo.add_worktree_raw(name, &path);
+            if detached && name == "wt-linux" {
+                repo.git(&path, &["checkout", "--detach"]);
+            }
+            fs::remove_dir_all(&path).unwrap();
+        }
+        let admin = repo.root().join(".git").join("worktrees");
+        let linux = admin.join("wt-linux");
+        fs::write(linux.join("gitdir"), format!("{LINUX_PATH}/.git\n")).unwrap();
+        (repo, linux, admin.join("wt-gone"))
+    }
+
+    #[test]
+    fn list_shows_them_as_locked_with_their_linux_path() {
+        let (repo, _, _) = fixture(false);
+        for extra in [&[][..], &["--fast"][..]] {
+            let items = repo.list_json(extra);
+            let entry = find_entry(&items, "wt-linux").unwrap();
+            assert_eq!(entry["path"], LINUX_PATH);
+            assert_eq!(entry["is_missing"], false);
+            assert_eq!(entry["is_prunable"], false);
+            assert_eq!(entry["is_locked"], true);
+            assert_eq!(entry["lock_reason"], "created on Linux or WSL");
+            assert_eq!(find_entry(&items, "wt-gone").unwrap()["is_missing"], true);
+        }
+    }
+
+    #[test]
+    fn prune_keeps_them_and_still_removes_missing_entries() {
+        for detached in [false, true] {
+            let (repo, linux, gone) = fixture(detached);
+            let dry = repo
+                .wtm()
+                .args([
+                    "prune",
+                    "--merged",
+                    "--gone",
+                    "--detached",
+                    "--json",
+                    "--dry-run",
+                ])
+                .assert()
+                .success();
+            let dry: serde_json::Value = serde_json::from_str(&stdout_str(&dry)).unwrap();
+            assert_eq!(dry["candidates"], serde_json::json!(["wt-gone"]));
+
+            repo.wtm()
+                .args(["prune", "--merged", "--gone", "--detached", "--force"])
+                .assert()
+                .success();
+            assert!(!gone.exists());
+            assert!(linux.join("HEAD").is_file(), "detached={detached}");
+
+            // With nothing left to prune, the final tidy-up must keep it too.
+            repo.wtm().arg("prune").assert().success();
+            assert!(linux.join("HEAD").is_file(), "detached={detached}");
+        }
+    }
+
+    /// This setting makes wtm hand the tidy-up to `git worktree prune`, which
+    /// would drop the entry.
+    #[test]
+    fn prune_keeps_them_when_git_prune_expiry_is_configured() {
+        let (repo, linux, _) = fixture(false);
+        repo.git(repo.root(), &["config", "gc.worktreePruneExpire", "now"]);
+        repo.wtm().arg("prune").assert().success();
+        repo.wtm().args(["prune", "--force"]).assert().success();
+        assert!(linux.join("HEAD").is_file());
+    }
+
+    #[test]
+    fn remove_refuses_them_even_with_force() {
+        let (repo, linux, _) = fixture(false);
+        for args in [
+            &["remove", "wt-linux"][..],
+            &["remove", "wt-linux", "--force"][..],
+        ] {
+            repo.wtm()
+                .args(args)
+                .assert()
+                .failure()
+                .stderr(predicates::str::contains("created on Linux or WSL"))
+                .stderr(predicates::str::contains(LINUX_PATH));
+        }
+        assert!(linux.join("HEAD").is_file());
+        assert!(repo.branch_exists("wt-linux"));
+    }
+}

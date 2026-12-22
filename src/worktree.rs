@@ -772,6 +772,9 @@ pub fn containing_light(ctx: &RepoContext, path: &Path) -> Result<Option<LightWo
             let Some(wt_path) = registered_path(&ctx.git_dir, &entry_name) else {
                 continue;
             };
+            if crate::platform::is_foreign_path(&wt_path) {
+                continue;
+            }
             let Ok(canon_wt) = crate::platform::canonicalize(&wt_path) else {
                 continue;
             };
@@ -1342,7 +1345,18 @@ fn linked_info(ctx: &RepoContext, main_repo: &git2::Repository, name: &str) -> W
         Err(_) => (registered_path(&ctx.git_dir, name), false, None, true),
     };
 
-    let (path, is_missing) = match path {
+    let foreign =
+        registered_path(&ctx.git_dir, name).filter(|p| crate::platform::is_foreign_path(p));
+    let (is_locked, lock_reason, is_prunable) = if foreign.is_some() {
+        let reason =
+            lock_reason.unwrap_or_else(|| crate::platform::FOREIGN_LOCK_REASON.to_string());
+        (true, Some(reason), false)
+    } else {
+        (is_locked, lock_reason, is_prunable)
+    };
+
+    let (path, is_missing) = match foreign.clone().or(path) {
+        Some(p) if foreign.is_some() => (p, false),
         Some(p) if p.exists() => (crate::repo::canonicalize_lossy(&p), false),
         Some(p) => (p, true),
         None => (ctx.git_dir.join("worktrees").join(name), true),
@@ -1376,7 +1390,7 @@ fn registered_path(git_dir: &Path, name: &str) -> Option<PathBuf> {
         return None;
     }
     let raw = Path::new(trimmed);
-    let dotgit = if raw.is_absolute() {
+    let dotgit = if raw.is_absolute() || crate::platform::is_foreign_path(raw) {
         raw.to_path_buf()
     } else {
         crate::template::normalize(&entry_dir.join(raw))
@@ -1388,6 +1402,7 @@ fn registered_path(git_dir: &Path, name: &str) -> Option<PathBuf> {
 /// whether its directory is missing.
 fn linked_path(git_dir: &Path, name: &str) -> (PathBuf, bool) {
     match registered_path(git_dir, name) {
+        Some(p) if crate::platform::is_foreign_path(&p) => (p, false),
         Some(p) if p.exists() => (crate::repo::canonicalize_lossy(&p), false),
         Some(p) => (p, true),
         None => (git_dir.join("worktrees").join(name), true),
@@ -2313,5 +2328,35 @@ mod tests {
             entry(&infos, "feat").status.as_ref().unwrap().dirty_count,
             1
         );
+    }
+
+    /// Every listing path, including the libgit2 one, must report a worktree
+    /// registered from Linux as locked instead of missing.
+    #[cfg(windows)]
+    #[test]
+    fn entries_with_linux_paths_are_locked_not_missing() {
+        let (tmp, ctx) = fixture();
+        let dest = tmp.path().join("wt-linux");
+        add_worktree(&ctx, &dest, "wt-linux");
+        fs::remove_dir_all(&dest).unwrap();
+        let entry = ctx.git_dir.join("worktrees").join("wt-linux");
+        fs::write(entry.join("gitdir"), "/home/me/wt-linux/.git\n").unwrap();
+
+        let opts = ListOptions::default();
+        for items in [
+            list(&ctx, &opts).unwrap(),
+            list_via_git2(&ctx, &opts).unwrap(),
+        ] {
+            let info = items.iter().find(|i| i.name == "wt-linux").unwrap();
+            assert_eq!(info.path.as_os_str(), "/home/me/wt-linux");
+            assert!(!info.is_missing && !info.is_prunable && info.is_locked);
+            assert_eq!(
+                info.lock_reason.as_deref(),
+                Some(crate::platform::FOREIGN_LOCK_REASON)
+            );
+        }
+        let light = find_light(&ctx, "wt-linux").unwrap();
+        assert_eq!(light.path.as_os_str(), "/home/me/wt-linux");
+        assert!(!light.is_missing);
     }
 }
