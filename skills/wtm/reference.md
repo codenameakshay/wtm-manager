@@ -527,9 +527,10 @@ Then `wtm add <branch>` copies it in after creation (skip with `--no-setup`).
   PowerShell, or pass them with `-LiteralPath`.
 - **Config and state** live in `%USERPROFILE%\.config\wtm` (the same
   `$WTM_CONFIG_DIR` and `$XDG_CONFIG_HOME` overrides apply).
-- **Worktrees created on Linux or WSL** (paths like `/home/me/wt`) show as
-  locked. Windows can't see whether they still exist, so `prune` keeps them
-  and `remove` refuses. Clean them up from the system that made them.
+- **A repository shared between Windows and WSL** has worktrees from both.
+  Each side shows the other's (`/home/me/wt` on Windows, `C:/Users/me/wt` in
+  WSL) as locked, because it can't see whether they still exist: `prune` keeps
+  them, and `remove`, `open` and `switch` refuse. Use the system that made them.
 - **`setup.copy` with `mode = "symlink"`** needs Developer Mode, or an
   elevated shell. `mode = "copy"` works without either.
 - **A worktree that another program has open** is refused by `wtm remove`

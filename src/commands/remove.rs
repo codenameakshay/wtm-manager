@@ -200,6 +200,7 @@ pub(crate) static CWD_LOCK: Mutex<()> = Mutex::new(());
 
 /// Uncommitted changes (including untracked, excluding ignored/submodules)?
 pub fn is_dirty(path: &Path) -> Result<bool> {
+    crate::platform::ensure_local(path)?;
     crate::gitfast::status::is_dirty_fast(path)
 }
 
@@ -276,5 +277,25 @@ mod tests {
         let foreign_cwd = cwd_s.get(2..).unwrap().replace('\\', "/");
         assert!(!contains_cwd(Path::new("/")));
         assert!(!contains_cwd(Path::new(&foreign_cwd)));
+    }
+
+    #[test]
+    fn is_dirty_refuses_foreign_paths() {
+        let foreign = if cfg!(windows) {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let repo = tmp.path().join("other");
+            init_repo(&repo);
+            let canon = crate::platform::canonicalize(&repo).unwrap();
+            let s = canon.to_string_lossy();
+            s.get(2..).unwrap().replace('\\', "/")
+        } else {
+            "C:/Users/me/wt-foreign".to_string()
+        };
+        let err = is_dirty(Path::new(&foreign)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(crate::platform::FOREIGN_LOCK_REASON),
+            "expected foreign refusal, got: {err}"
+        );
     }
 }

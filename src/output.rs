@@ -393,11 +393,14 @@ mod tests {
         assert_eq!(json_str, format!("{}\n", render_json(&items)));
     }
 
-    #[cfg(windows)]
     #[test]
     fn table_shows_locked_not_unavailable_for_foreign_worktree() {
-        let mut foreign = info("wt-linux", Some("wt-linux"), false);
-        foreign.path = PathBuf::from("/home/me/wt-linux");
+        let mut foreign = info("wt-foreign", Some("wt-foreign"), false);
+        foreign.path = PathBuf::from(if cfg!(windows) {
+            "/home/me/wt-foreign"
+        } else {
+            "C:/Users/me/wt-foreign"
+        });
         foreign.is_locked = true;
         foreign.lock_reason = Some(crate::platform::FOREIGN_LOCK_REASON.to_string());
         foreign.status = None;

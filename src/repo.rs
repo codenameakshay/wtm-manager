@@ -339,6 +339,49 @@ pub(crate) fn resolve_relative(base: &Path, target: &str) -> PathBuf {
     }
 }
 
+/// Parse `<git_dir>/worktrees/<name>/gitdir` (`<worktree>/.git`) and return the
+/// worktree directory path. On Unix, foreign Windows paths with backslashes
+/// (`C:\Users\me\wt\.git`) or at a drive root (`C:/.git`) need Windows-aware
+/// parent splitting because `\` is not a separator there.
+pub(crate) fn parse_worktree_path(entry_dir: &Path, content: &str) -> Option<PathBuf> {
+    let dotgit = parse_worktree_gitdir(entry_dir, content)?;
+    #[cfg(unix)]
+    if crate::platform::is_foreign_path(&dotgit) {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let parent = foreign_windows_parent_bytes(dotgit.as_os_str().as_bytes())?;
+        return Some(PathBuf::from(OsStr::from_bytes(parent)));
+    }
+    dotgit.parent().map(Path::to_path_buf)
+}
+
+#[cfg(any(unix, test))]
+fn foreign_windows_parent_bytes(mut bytes: &[u8]) -> Option<&[u8]> {
+    while bytes.len() > 1 && matches!(bytes.last(), Some(b'/' | b'\\')) {
+        if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            break;
+        }
+        bytes = &bytes[..bytes.len() - 1];
+    }
+    let sep = bytes.iter().rposition(|&b| b == b'/' || b == b'\\')?;
+    if sep == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        if bytes.len() == 3 {
+            return None;
+        }
+        return Some(&bytes[..=sep]);
+    }
+    let prefix = &bytes[..sep];
+    let mut end = prefix.len();
+    while end > 3 && matches!(prefix[end - 1], b'/' | b'\\') {
+        end -= 1;
+    }
+    let parent = &prefix[..end];
+    if !crate::platform::is_foreign_unix_bytes(parent) {
+        return None;
+    }
+    Some(parent)
+}
+
 /// Parse `<git_dir>/worktrees/<name>/gitdir`, resolving relative paths against
 /// `entry_dir`. On Windows, a relative path that climbs past `entry_dir`'s
 /// root (written by Linux/WSL with `worktree.useRelativePaths = true`) is
@@ -702,5 +745,85 @@ mod tests {
         );
         assert_eq!(parse_worktree_gitdir(entry_dir, ""), None);
         assert_eq!(parse_worktree_gitdir(entry_dir, "   \r\n"), None);
+    }
+
+    #[test]
+    fn foreign_windows_parent_bytes_handles_backslashes_roots_and_unc() {
+        for (dotgit, expected) in [
+            ("C:/Users/me/wt/.git", Some("C:/Users/me/wt")),
+            (r"C:\Users\me\wt\.git", Some(r"C:\Users\me\wt")),
+            (r"C:\wt\.git", Some(r"C:\wt")),
+            ("C:/.git", Some("C:/")),
+            (r"C:\.git", Some(r"C:\")),
+            ("C:///.git", Some("C:/")),
+            (r"C:/Users\me\wt\.git", Some(r"C:/Users\me\wt")),
+            ("C:/Users/me/wt/.git/", Some("C:/Users/me/wt")),
+            (
+                "//wsl.localhost/Ubuntu/home/me/wt/.git",
+                Some("//wsl.localhost/Ubuntu/home/me/wt"),
+            ),
+            ("//server/share/.git", Some("//server/share")),
+            (
+                r"\\wsl.localhost\Ubuntu\home\me\wt\.git",
+                Some(r"\\wsl.localhost\Ubuntu\home\me\wt"),
+            ),
+            (r"\\?\C:\Users\me\wt\.git", Some(r"\\?\C:\Users\me\wt")),
+            ("C:/", None),
+            (r"C:\", None),
+            ("//server/share", None),
+            (r"\\server\share", None),
+        ] {
+            let got = foreign_windows_parent_bytes(dotgit.as_bytes());
+            assert_eq!(got, expected.map(str::as_bytes), "{dotgit}");
+            if let Some(parent) = got {
+                assert!(
+                    crate::platform::is_foreign_unix_bytes(parent),
+                    "parent of {dotgit} must remain foreign"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_worktree_path_preserves_windows_backslash_drive_root_and_unc() {
+        let entry_dir = Path::new("/home/me/repo/.git/worktrees/wt");
+        for (raw, expected) in [
+            ("C:/Users/me/wt/.git\r\n", "C:/Users/me/wt"),
+            ("C:\\Users\\me\\wt\\.git\n", r"C:\Users\me\wt"),
+            ("C:/.git\n", "C:/"),
+            ("C:\\.git\n", r"C:\"),
+            (
+                "//wsl.localhost/Ubuntu/home/me/wt/.git\n",
+                "//wsl.localhost/Ubuntu/home/me/wt",
+            ),
+            (
+                "\\\\wsl.localhost\\Ubuntu\\home\\me\\wt\\.git\n",
+                r"\\wsl.localhost\Ubuntu\home\me\wt",
+            ),
+        ] {
+            let got = parse_worktree_path(entry_dir, raw).unwrap();
+            assert_eq!(got.as_os_str(), expected, "{raw:?}");
+            assert!(crate::platform::is_foreign_path(&got), "{raw:?}");
+        }
+        // Normal Unix paths (including inside a directory named `C:`) stay local.
+        assert_eq!(
+            parse_worktree_path(entry_dir, "/tmp/C:/wt/.git\n"),
+            Some(PathBuf::from("/tmp/C:/wt"))
+        );
+        assert_eq!(
+            parse_worktree_path(entry_dir, "../../../../wt/.git\n"),
+            Some(PathBuf::from("/home/me/wt"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_relative_and_commondir_preserve_windows_paths() {
+        let base = Path::new("/home/me/wt");
+        let resolved = resolve_relative(base, "C:/Users/me/repo/.git/worktrees/wt");
+        assert_eq!(resolved.as_os_str(), "C:/Users/me/repo/.git/worktrees/wt");
+        assert!(crate::platform::is_foreign_path(&resolved));
+        assert_eq!(read_commondir(&resolved), None);
     }
 }

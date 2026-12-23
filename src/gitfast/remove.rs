@@ -467,7 +467,7 @@ pub(crate) fn worktree_prune_native(git_dir: &Path, main_root: &Path) -> Result<
         match entry {
             Ok(e) => raw_entries.push(e),
             Err(_) => {
-                if cfg!(windows) && raw_entries.iter().any(entry_is_foreign) {
+                if raw_entries.iter().any(entry_is_foreign) {
                     return Ok(());
                 }
                 return gitcmd::worktree_prune(main_root);
@@ -480,15 +480,17 @@ pub(crate) fn worktree_prune_native(git_dir: &Path, main_root: &Path) -> Result<
         return Ok(());
     }
 
-    // `git worktree prune` would drop entries that only another system can
-    // see, so git must not run when there are any.
-    let has_foreign = cfg!(windows) && raw_entries.iter().any(entry_is_foreign);
+    // `git worktree prune` would drop unlocked entries that only another system
+    // can see, so track whether any exist during the single pass below instead
+    // of re-reading every `gitdir` up front.
+    let mut has_foreign = false;
 
     let mut to_prune: Vec<(PathBuf, bool)> = Vec::new();
-    for entry in raw_entries {
+    for (idx, entry) in raw_entries.iter().enumerate() {
         let entry_path = entry.path();
         let Ok(ft) = entry.file_type() else {
-            if has_foreign {
+            if has_foreign || raw_entries[idx + 1..].iter().any(entry_is_foreign) {
+                has_foreign = true;
                 continue;
             }
             return gitcmd::worktree_prune(main_root);
@@ -499,7 +501,7 @@ pub(crate) fn worktree_prune_native(git_dir: &Path, main_root: &Path) -> Result<
             continue;
         }
 
-        // Locked entries are never pruned.
+        // Locked entries are never pruned (nor by `git worktree prune`).
         if fs::symlink_metadata(entry_path.join("locked")).is_ok() {
             continue;
         }
@@ -514,6 +516,7 @@ pub(crate) fn worktree_prune_native(git_dir: &Path, main_root: &Path) -> Result<
             continue;
         };
         if crate::platform::is_foreign_path(&dotgit_path) {
+            has_foreign = true;
             continue;
         }
         if matches!(
@@ -1668,8 +1671,7 @@ fn collect_checked_out_branches(git_dir: &Path) -> std::collections::HashMap<Str
         let admin = entry.path();
         let wt_path = fs::read_to_string(admin.join("gitdir"))
             .ok()
-            .and_then(|c| crate::repo::parse_worktree_gitdir(&admin, &c))
-            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .and_then(|c| crate::repo::parse_worktree_path(&admin, &c))
             .unwrap_or_else(|| admin.clone());
         collect_worktree_in_use_branches(&admin, &wt_path, &mut map);
     }
@@ -2551,6 +2553,44 @@ mod tests {
         assert!(
             !admin_dir_owns_target(&admin, &wt_canon, false),
             "foreign admin entry must not match a Windows path"
+        );
+    }
+
+    #[test]
+    fn worktree_prune_native_keeps_foreign_when_expire_and_stale_entries_exist() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let main = tmp.path().join("main");
+        init_repo(&main);
+        git(&main, &["config", "gc.worktreePruneExpire", "now"]);
+
+        let wt_foreign = tmp.path().join("wt-foreign");
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "wt-foreign",
+                wt_foreign.to_str().unwrap(),
+            ],
+        );
+        fs::remove_dir_all(&wt_foreign).unwrap();
+
+        let admin = main.join(".git/worktrees/wt-foreign");
+        let foreign_gitdir = if cfg!(windows) {
+            "/home/me/wt-foreign/.git\n"
+        } else {
+            "C:/Users/me/wt-foreign/.git\n"
+        };
+        fs::write(admin.join("gitdir"), foreign_gitdir).unwrap();
+        // A non-empty `to_prune` forces the `gc.worktreePruneExpire` branch.
+        fs::write(main.join(".git/worktrees/stray-file"), "junk\n").unwrap();
+
+        let ctx = repo_ctx(&main);
+        worktree_prune_native(&ctx.git_dir, &ctx.main_root).unwrap();
+        assert!(
+            admin.join("HEAD").is_file(),
+            "foreign entry must survive even when to_prune is non-empty and pruneExpire is set"
         );
     }
 }

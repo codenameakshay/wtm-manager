@@ -647,4 +647,49 @@ mod tests {
         assert!(admin_a.join("HEAD").is_file());
         assert!(admin_b.join("HEAD").is_file());
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_bulk_remove_refuses_windows_foreign_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = temp.path().join("main");
+        init_repo(&main);
+
+        let wt1 = temp.path().join("wt-a");
+        let wt2 = temp.path().join("wt-b");
+        for (name, path) in [("wt-a", &wt1), ("wt-b", &wt2)] {
+            git(
+                &main,
+                &["worktree", "add", "-b", name, path.to_str().unwrap()],
+            );
+            std::fs::remove_dir_all(path).unwrap();
+        }
+        let admin_a = main.join(".git").join("worktrees").join("wt-a");
+        let admin_b = main.join(".git").join("worktrees").join("wt-b");
+        std::fs::write(admin_a.join("gitdir"), "C:/Users/me/wt-a/.git\n").unwrap();
+        std::fs::write(admin_b.join("gitdir"), "C:\\Users\\me\\wt-b\\.git\n").unwrap();
+
+        let ctx = RepoContext {
+            main_root: main.clone(),
+            git_dir: main.join(".git"),
+            repo_name: "main".to_string(),
+        };
+        let items = worktree::list(&ctx, &ListOptions::default()).unwrap();
+        let foreign_rows: Vec<_> = items.into_iter().filter(|i| !i.is_main).collect();
+        let cands = selection_candidates(foreign_rows, &[]);
+        assert_eq!(cands.len(), 2);
+
+        let report = execute(&ctx, &cands, true, false, &|_| {});
+        assert_eq!(report.removed, 0);
+        assert!(report.skipped.is_empty(), "skipped: {:?}", report.skipped);
+        assert_eq!(report.failures.len(), 2, "failures: {:?}", report.failures);
+        for f in &report.failures {
+            assert!(
+                f.contains(crate::platform::FOREIGN_LOCK_REASON),
+                "expected foreign refusal, got: {f}"
+            );
+        }
+        assert!(admin_a.join("HEAD").is_file());
+        assert!(admin_b.join("HEAD").is_file());
+    }
 }

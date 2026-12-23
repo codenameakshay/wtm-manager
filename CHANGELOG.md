@@ -28,6 +28,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Worktrees from another system are kept.** In a repository shared between
+  Windows and WSL, `wtm prune` on one side used to treat the other side's
+  worktrees as missing and remove their entries. They now show as locked, and
+  `remove`, `open` and `switch` refuse them. On macOS and Linux this changes
+  how entries with Windows paths (`C:/...`) are listed.
 - **CI.** The `test` and `gui` jobs run on `windows-latest`. The performance
   gate is skipped there, because its budgets were set for the native Unix
   status path.
