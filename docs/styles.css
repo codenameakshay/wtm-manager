@@ -20,6 +20,7 @@ h1, h2 { font-family: var(--display); font-weight: 400; letter-spacing: -.025em;
 p { text-wrap: pretty; }
 a { color: inherit; text-underline-offset: .22em; text-decoration-thickness: 1px; }
 button { font: inherit; color: inherit; cursor: pointer; }
+button.button { border: 0; font-weight: 600; color: #fff; }
 img { display: block; max-width: 100%; height: auto; }
 code, kbd { font-family: var(--mono); font-size: .88em; }
 kbd { padding: .08em .4em; border: 1px solid currentColor; border-radius: 5px; }
@@ -55,6 +56,8 @@ header a:hover { text-decoration: underline; }
 .hero h1 { max-width: 9ch; font-size: clamp(46px, min(9.4vw, 17vh), 158px); }
 .hero p { max-width: 44ch; margin-top: 26px; font-size: 1.16em; font-weight: 500; }
 .hero .note { margin-top: 14px; font-size: .94em; font-weight: 400; }
+.hero .note + .note { margin-top: 4px; }
+#site-link { font-weight: 600; overflow-wrap: anywhere; }
 .go { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 24px; margin-top: 28px; font-weight: 500; }
 .pile { align-content: end; }
 .pile h2 { max-width: 12ch; font-size: clamp(34px, 4.4vw, 74px); }
@@ -92,6 +95,11 @@ header a:hover { text-decoration: underline; }
 .end h2 { font-size: clamp(40px, 6.6vw, 108px); }
 .end h3 { margin: 56px 0 14px; font-size: 1.22em; font-weight: 600; }
 .release { margin-top: 16px; }
+h3 + p + ul { margin-top: 14px; }
+.steps { max-width: 68ch; margin-top: 28px; }
+.steps h4 { margin: 0; font-size: 1em; font-weight: 600; }
+.steps ol { margin: 10px 0 0; padding-left: 1.4em; }
+.steps li { padding: 4px 0; }
 .files li, .commands li { display: grid; align-items: center; gap: 4px 20px; padding: 13px 0; border-top: 1px solid #22104d33; }
 .files li { grid-template-columns: 11rem 1fr auto; }
 .files li:last-child, .commands li:last-child { border-bottom: 1px solid #22104d33; }
@@ -170,4 +178,10 @@ footer :focus-visible { outline-color: var(--manila); }
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
   *, *::before, *::after { transition-duration: .01ms !important; }
+}
+
+/* Without scripts the copy buttons and recording choices can't do anything. */
+@media (scripting: none) {
+  [data-copy] { display: none; }
+  .demos button { pointer-events: none; }
 }

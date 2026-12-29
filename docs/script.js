@@ -4,26 +4,43 @@ const LATEST = REPO + "/releases/latest/download/";
 const $ = (selector) => document.querySelector(selector);
 const announce = (message) => { const el = $("#status"); if (el) el.textContent = message; };
 
-import("./scene.js?v=2").catch((error) => {
+import("./scene.js?v=3").catch((error) => {
   console.warn("wtm: showing the page without 3D.", error);
   document.documentElement.classList.remove("ready");
   document.documentElement.classList.add("no-webgl");
 });
 
-// Offer the visitor's own platform first. Browsers can't tell ARM Linux apart, so that build stays in the list below.
+// Offer the visitor's own platform first. Anything unknown keeps the neutral "See the downloads".
 const agent = navigator.userAgent;
 const windows = /windows/i.test(agent);
 const handheld = /android|iphone|ipad|mobile/i.test(agent) || (/mac/i.test(agent) && navigator.maxTouchPoints > 1);
 const linux = !handheld && /linux/i.test(agent);
+const mac = !handheld && /macintosh/i.test(agent);
+const main = $("[data-download-primary]");
 function primary(href, label, note) {
-  const link = $("[data-download-primary]");
-  link.href = href;
-  link.textContent = label;
+  main.href = href;
+  main.textContent = label;
   $("#hero-note").textContent = note;
+  $("#all-downloads").hidden = false;
 }
-if (handheld) primary("#download", "See the downloads", "For macOS and Linux. Free and open source.");
-else if (windows) primary("#download", "See the downloads", "Free and open source.");
-else if (linux) primary(LATEST + "WTM-linux-x86_64.deb", "Download for Linux", "x86_64 .deb. Free and open source.");
+const linuxApp = (arm) => primary(LATEST + `WTM-linux-${arm ? "aarch64" : "x86_64"}.deb`, "Download for Linux", `${arm ? "ARM64" : "x86_64"} .deb. Free and open source.`);
+if (handheld) {
+  main.hidden = $("#hero-note").hidden = true;
+  $('[data-copy="#site-link"]').hidden = $("#phone-note").hidden = $("#all-downloads").hidden = false;
+} else if (windows) primary("#windows", "See Windows options", "Free and open source.");
+else if (linux) linuxApp(/aarch64|arm64/i.test(agent));
+else if (mac) {
+  primary(LATEST + "WTM-macOS.zip", "Download for macOS", "Apple Silicon. Free and open source.");
+  $("#intel-note").hidden = false;
+}
+// Chrome and Edge also know the processor. Safari and Firefox don't say, so the notes on the page cover them.
+if (mac || linux) navigator.userAgentData?.getHighEntropyValues(["architecture"]).then(({ architecture }) => {
+  if (linux && architecture === "arm") linuxApp(true);
+  if (mac && architecture === "x86") {
+    primary("#cli", "Get the terminal version", "For Intel Macs. The app needs Apple Silicon. Free and open source.");
+    $("#intel-note").hidden = true;
+  }
+}).catch(() => {});
 if (windows) $("#palette-key").textContent = "Ctrl K";
 else if (linux) $("#palette-key").textContent = "Super K";
 
@@ -41,7 +58,7 @@ fetch("https://api.github.com/repos/codenameakshay/wtm-manager/releases/latest")
       if (asset) slot.textContent = size(asset);
     }
 
-    const zip = assets.find((a) => /^wtm-gui-.*windows\.zip$/.test(a.name));
+    const zip = assets.find((a) => /^wtm-(gui|windows).*\.zip$/i.test(a.name));
     const file = $("#windows .file"), get = $("#windows .button");
     if (zip) {
       const name = document.createElement("code");
@@ -53,11 +70,16 @@ fetch("https://api.github.com/repos/codenameakshay/wtm-manager/releases/latest")
       get.setAttribute("aria-label", "Download for Windows, x86_64");
       $("#windows-note").hidden = false;
       if (windows && !handheld) primary(zip.browser_download_url, "Download for Windows", "x86_64. Free and open source.");
-      else if (handheld) $("#hero-note").textContent = "For macOS, Linux and Windows. Free and open source.";
     } else {
-      file.textContent = `Not in ${tag}. It’s coming in a later release.`;
+      const source = document.createElement("a");
+      source.href = "#source";
+      source.textContent = "build the command line from source";
+      file.replaceChildren(`Not in ${tag}. Until a release has it, `, source, ".");
       get.hidden = true;
+      if (windows && !handheld) $("#hero-note").textContent = `There’s no Windows download in ${tag} yet. You can build the command line from source.`;
     }
+    // ponytail: v0.11.1 breaks zsh by naming a variable "status". The page's line works around it; drop the workaround once v0.11.1 is old news.
+    if (tag !== "v0.11.1") $("#zsh-line").textContent = String.raw`printf '\neval "$(command wtm init zsh)"\n' >> ~/.zshrc`;
     $("#powershell").hidden = !assets.some((a) => a.name === "wtm-installer.ps1");
   })
   .catch(() => {});
@@ -65,8 +87,10 @@ fetch("https://api.github.com/repos/codenameakshay/wtm-manager/releases/latest")
 // Recordings play only while they can be seen, and only by hand when the visitor prefers less motion.
 const video = $("#demo");
 const still = matchMedia("(prefers-reduced-motion: reduce)");
-let seen = false, current = "tui";
-const play = () => { if (seen && !still.matches) video.play().catch(() => {}); };
+let seen = false, current = "tui", stopped = false; // stopped: the visitor paused it, so scrolling back must not restart it
+const play = () => { if (seen && !stopped && !still.matches) video.play().catch(() => {}); };
+video.addEventListener("play", () => { stopped = false; });
+video.addEventListener("pause", () => { if (seen && !document.hidden) stopped = true; });
 new IntersectionObserver(([entry]) => {
   seen = entry.isIntersecting;
   if (seen) play(); else video.pause();
@@ -74,6 +98,7 @@ new IntersectionObserver(([entry]) => {
 for (const button of document.querySelectorAll("[data-demo]")) {
   button.addEventListener("click", () => {
     const name = button.dataset.demo;
+    stopped = false;
     if (name === current) { play(); return; }
     current = name;
     for (const other of document.querySelectorAll("[data-demo]")) other.setAttribute("aria-pressed", String(other === button));
@@ -88,7 +113,7 @@ for (const button of document.querySelectorAll("[data-demo]")) {
 for (const button of document.querySelectorAll("[data-copy]")) {
   let timer;
   button.addEventListener("click", async () => {
-    const code = button.previousElementSibling;
+    const code = button.dataset.copy ? $(button.dataset.copy) : button.previousElementSibling, label = button.dataset.label ??= button.textContent;
     clearTimeout(timer);
     try {
       await navigator.clipboard.writeText(code.textContent);
@@ -97,8 +122,8 @@ for (const button of document.querySelectorAll("[data-copy]")) {
     } catch {
       getSelection()?.selectAllChildren(code);
       button.textContent = handheld ? "Selected" : /mac/i.test(agent) ? "Press ⌘C" : "Press Ctrl C";
-      announce("Command selected.");
+      announce(button.dataset.copy ? "Link selected." : "Command selected.");
     }
-    timer = setTimeout(() => (button.textContent = "Copy"), 1600);
+    timer = setTimeout(() => (button.textContent = label), 1600);
   });
 }

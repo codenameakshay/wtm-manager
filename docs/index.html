@@ -6,13 +6,14 @@
   <!-- The plain layout is the default. It stays if scripts are off, and script.js puts it back if the 3D scene fails. -->
   <script>if ("noModule" in HTMLScriptElement.prototype) document.documentElement.classList.remove("no-webgl")</script>
   <title>wtm: every Git worktree in one window</title>
-  <meta name="description" content="wtm is a native Git worktree manager. It gathers every worktree on your machine into one window, with a command line and a full-screen terminal UI alongside.">
+  <meta name="description" content="Work on several Git branches at once, each in its own folder. wtm is a free app and command line that keeps track of them all.">
   <meta name="theme-color" content="#cdbfff">
   <link rel="canonical" href="https://codenameakshay.github.io/wtm-manager/">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://codenameakshay.github.io/wtm-manager/">
-  <meta property="og:title" content="44 folders. One window.">
-  <meta property="og:description" content="wtm gathers every Git worktree on your machine into one native window.">
+  <meta property="og:site_name" content="wtm">
+  <meta property="og:title" content="wtm: every Git worktree in one window">
+  <meta property="og:description" content="Work on several Git branches at once, each in its own folder. wtm is a free app and command line that keeps track of them all.">
   <meta property="og:image" content="https://codenameakshay.github.io/wtm-manager/media/share.jpg">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
@@ -21,12 +22,12 @@
   <link rel="icon" href="media/icon.png">
   <link rel="preload" href="fonts/special-gothic-expanded-one.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="fonts/special-gothic.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="styles.css?v=2">
+  <link rel="stylesheet" href="styles.css?v=3">
   <script type="importmap">{ "imports": { "three": "./vendor/three/three.module.min.js" } }</script>
   <link rel="modulepreload" href="vendor/three/three.module.min.js">
   <link rel="modulepreload" href="vendor/three/three.core.min.js">
   <link rel="modulepreload" href="vendor/three/RoomEnvironment.js">
-  <link rel="modulepreload" href="scene.js?v=2">
+  <link rel="modulepreload" href="scene.js?v=3">
 </head>
 <body>
   <a class="skip" href="#main">Skip to content</a>
@@ -48,12 +49,16 @@
         <div class="pin">
           <div class="beat hero on">
             <h1>44 folders. One window.</h1>
-            <p>Worktrees let you open every branch at once. wtm makes sure you can still find them.</p>
+            <p>Fix a bug on <code>main</code> without stashing the feature you’re halfway through. Git worktrees give each branch its own folder, and wtm keeps track of them all.</p>
             <div class="go">
-              <a class="button" data-download-primary href="https://github.com/codenameakshay/wtm-manager/releases/latest/download/WTM-macOS.zip">Download for macOS</a>
-              <a href="#download">All downloads</a>
+              <!-- Neutral until script.js knows the platform, so nobody is offered a file that won’t run. -->
+              <a class="button" data-download-primary href="#download">See the downloads</a>
+              <button class="button" type="button" data-copy="#site-link" hidden>Copy link</button>
+              <a id="all-downloads" href="#download" hidden>All downloads</a>
             </div>
-            <p class="note" id="hero-note">Apple Silicon. Free and open source.</p>
+            <p class="note" id="hero-note">Free and open source.</p>
+            <p class="note" id="intel-note" hidden>Intel Mac? <a href="#cli">Use the terminal version</a>.</p>
+            <p class="note" id="phone-note" hidden>wtm runs on a computer. Open <span id="site-link">https://codenameakshay.github.io/wtm-manager/</span> there.</p>
           </div>
           <div class="beat pile">
             <h2>They pile up quickly.</h2>
@@ -61,7 +66,7 @@
           </div>
           <div class="beat list">
             <h2>Now they’re a list.</h2>
-            <p>wtm reads Git’s own registry, so it finds every worktree wherever it lives, even the ones it didn’t make. Each row shows what’s dirty, ahead, behind, merged or gone, and updates when you commit somewhere else.</p>
+            <p>wtm asks Git itself, so it finds every worktree wherever it lives, even the ones it didn’t make. Each row shows what still needs committing, pushing or pulling and which branches are already merged. It updates when you commit somewhere else.</p>
             <img class="flat" src="media/app.webp" width="2360" height="1520" loading="lazy" alt="The wtm window: repositories on the left, the worktree list in the middle with its status labels, and the selected worktree’s details on the right.">
           </div>
         </div>
@@ -94,7 +99,7 @@
       <section class="shot long" id="clean">
         <div>
           <h2>Then clear out the finished ones</h2>
-          <p>wtm gathers the merged and abandoned worktrees and shows exactly what will go. On a remote machine it also tells you how much space comes back. Uncommitted work stays unless you force it.</p>
+          <p>wtm gathers the worktrees whose branches are merged, or deleted on the server, and shows exactly what will go. On a remote machine it also tells you how much space comes back. Uncommitted work stays unless you force it.</p>
           <img class="flat" src="media/app-hosts-cleanup.webp" width="2360" height="1522" loading="lazy" alt="The Clean Up dialog listing three merged worktrees to remove, with a note that it frees about 395 MB.">
         </div>
       </section>
@@ -110,7 +115,7 @@
           <button type="button" data-demo="add" aria-pressed="false"><code>wtm add feature/login</code><span>A new branch in its own folder, with setup already run.</span></button>
           <button type="button" data-demo="list" aria-pressed="false"><code>wtm list</code><span>Every worktree and where it stands.</span></button>
           <button type="button" data-demo="switch" aria-pressed="false"><code>wtm switch feature/login</code><span>Move your shell into a worktree.</span></button>
-          <button type="button" data-demo="prune" aria-pressed="false"><code>wtm prune --merged --gone</code><span>Preview with <code>--dry-run</code>, then remove.</span></button>
+          <button type="button" data-demo="prune" aria-pressed="false"><code>wtm prune --merged --gone</code><span>Remove folders whose branches are merged or deleted. Add <code>--dry-run</code> to preview.</span></button>
         </div>
         <video id="demo" src="media/tui.mp4" poster="media/tui.webp" width="1380" height="760" muted loop playsinline controls preload="none" aria-label="Recording of wtm tui"></video>
       </div>
@@ -128,9 +133,10 @@
         <p class="release"><span id="release"></span><a href="https://github.com/codenameakshay/wtm-manager/releases">All releases and checksums</a></p>
 
         <h3>The app</h3>
+        <p class="fine">Using a screen reader? The app doesn’t work with one yet. Use <a href="#cli">the command line</a> instead: commands such as <code>wtm list</code> print plain text.</p>
         <ul class="files">
           <li><span class="os">macOS <small>Apple Silicon</small></span>
-            <span class="file"><code>WTM-macOS.zip</code> <span data-size="WTM-macOS.zip"></span></span>
+            <span class="file"><code>WTM-macOS.zip</code> <span data-size="WTM-macOS.zip"></span><br>Intel Mac? <a href="#cli">Use the terminal version</a></span>
             <a class="button" href="https://github.com/codenameakshay/wtm-manager/releases/latest/download/WTM-macOS.zip" aria-label="Download for macOS, Apple Silicon">Download</a></li>
           <li><span class="os">Linux <small>x86_64</small></span>
             <span class="file"><code>WTM-linux-x86_64.deb</code> <span data-size="WTM-linux-x86_64.deb"></span> or <a href="https://github.com/codenameakshay/wtm-manager/releases/latest/download/WTM-linux-x86_64.tar.xz" aria-label="Linux x86_64 tarball">tarball</a></span>
@@ -142,20 +148,37 @@
             <span class="file">Look for a <code>windows.zip</code> file in the latest release</span>
             <a class="button" href="https://github.com/codenameakshay/wtm-manager/releases/latest" aria-label="See the latest release for Windows">See release</a></li>
         </ul>
-        <p class="fine">The macOS app is signed ad hoc, not notarized by Apple, so right-click <code>WTM.app</code> and choose Open the first time. The Linux tarball has an <code>install.sh</code> that installs into <code>~/.local</code> without root.<span id="windows-note" hidden> The Windows zip has an <code>install.ps1</code> that needs no administrator rights. It isn’t code-signed, so SmartScreen may warn. Git for Windows is required.</span></p>
+        <div class="steps" id="mac-first-open">
+          <h4>Opening the Mac app the first time</h4>
+          <p>macOS blocks it once, because the app isn’t notarized by Apple.</p>
+          <ol>
+            <li>Unzip the download, move <code>WTM.app</code> to Applications and open it. When macOS says it was not opened, choose Done.</li>
+            <li>Open System Settings, then Privacy &amp; Security. Scroll down to Security and choose Open Anyway next to WTM.</li>
+            <li>Confirm with Open Anyway and your password. After that it opens normally.</li>
+          </ol>
+        </div>
+        <p class="fine">The Linux tarball has an <code>install.sh</code> that installs into <code>~/.local</code> without root.<span id="windows-note" hidden> The Windows zip has an <code>install.ps1</code> that needs no administrator rights. It isn’t code-signed, so SmartScreen may warn. Git for Windows is required.</span></p>
 
         <h3 id="cli">The command line</h3>
         <ul class="commands">
-          <li><span class="os">macOS and Linux</span><code>curl --proto '=https' --tlsv1.2 -LsSf https://github.com/codenameakshay/wtm-manager/releases/latest/download/wtm-installer.sh | sh</code><button type="button" data-copy aria-label="Copy the macOS and Linux command">Copy</button></li>
+          <li><span class="os">macOS and Linux <small>Intel and ARM</small></span><code>curl --proto '=https' --tlsv1.2 -LsSf https://github.com/codenameakshay/wtm-manager/releases/latest/download/wtm-installer.sh | sh</code><button type="button" data-copy aria-label="Copy the macOS and Linux command">Copy</button></li>
           <li id="powershell" hidden><span class="os">Windows PowerShell</span><code>powershell -ExecutionPolicy ByPass -c "irm https://github.com/codenameakshay/wtm-manager/releases/latest/download/wtm-installer.ps1 | iex"</code><button type="button" data-copy aria-label="Copy the Windows PowerShell command">Copy</button></li>
-          <li><span class="os">From source <small>Rust 1.88 or newer</small></span><code>cargo install --git https://github.com/codenameakshay/wtm-manager --locked</code><button type="button" data-copy aria-label="Copy the cargo command">Copy</button></li>
+          <li id="source"><span class="os">From source <small>macOS, Linux or Windows, with Rust 1.88 or newer</small></span><code>cargo install --git https://github.com/codenameakshay/wtm-manager --locked</code><button type="button" data-copy aria-label="Copy the cargo command">Copy</button></li>
         </ul>
         <p class="fine">Or download the binary for
           <a href="https://github.com/codenameakshay/wtm-manager/releases/latest/download/wtm-aarch64-apple-darwin.tar.xz">macOS on Apple Silicon</a>,
           <a href="https://github.com/codenameakshay/wtm-manager/releases/latest/download/wtm-x86_64-apple-darwin.tar.xz">macOS on Intel</a>,
           <a href="https://github.com/codenameakshay/wtm-manager/releases/latest/download/wtm-x86_64-unknown-linux-gnu.tar.xz">Linux x86_64</a> or
-          <a href="https://github.com/codenameakshay/wtm-manager/releases/latest/download/wtm-aarch64-unknown-linux-gnu.tar.xz">Linux ARM64</a>.
-          To let <code>wtm switch</code> move your shell, <a href="https://github.com/codenameakshay/wtm-manager#shell-setup">add one line to your shell’s startup file</a>.</p>
+          <a href="https://github.com/codenameakshay/wtm-manager/releases/latest/download/wtm-aarch64-unknown-linux-gnu.tar.xz">Linux ARM64</a>.</p>
+        <p class="fine">Don’t run <code>cargo install wtm</code>. That name belongs to a different worktree tool by someone else.</p>
+
+        <h3 id="shell">Let <code>wtm switch</code> move your shell</h3>
+        <p>Without this step, <code>wtm switch</code> only prints the folder. Run the line for your shell once, then open a new terminal window.</p>
+        <ul class="commands">
+          <li><span class="os">zsh <small>The default on a Mac</small></span><code id="zsh-line">printf '\neval "$(command wtm init zsh | sed s/status/rc/g)"\n' &gt;&gt; ~/.zshrc</code><button type="button" data-copy aria-label="Copy the zsh line">Copy</button></li>
+          <li><span class="os">bash <small>The default on most Linux systems</small></span><code>printf '\neval "$(command wtm init bash)"\n' &gt;&gt; ~/.bashrc</code><button type="button" data-copy aria-label="Copy the bash line">Copy</button></li>
+        </ul>
+        <p class="fine">Using PowerShell or fish? <a href="https://github.com/codenameakshay/wtm-manager#shell-setup">See the shell setup guide</a>.</p>
       </div>
     </section>
     <p class="sr-only" id="status" aria-live="polite"></p>
@@ -167,6 +190,6 @@
     <a href="https://github.com/codenameakshay/wtm-manager#readme">Documentation</a>
     <a href="https://github.com/codenameakshay/wtm-manager/blob/main/CHANGELOG.md">Changelog</a>
   </footer>
-  <script type="module" src="script.js?v=2"></script>
+  <script type="module" src="script.js?v=3"></script>
 </body>
 </html>
