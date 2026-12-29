@@ -121,22 +121,32 @@ fn installed_command(known: &Known) -> Option<String> {
         return Some(name.to_string());
     }
     // Places a desktop session's PATH often lacks.
-    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    let toolbox = home.join(".local/share/JetBrains/Toolbox/scripts");
-    let in_dirs = known
-        .programs
-        .iter()
-        .flat_map(|name| [toolbox.join(name), Path::new("/snap/bin").join(name)]);
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(std::path::PathBuf::from);
+    let toolbox = home
+        .as_ref()
+        .map(|h| h.join(".local/share/JetBrains/Toolbox/scripts"));
+    let in_dirs = known.programs.iter().flat_map(|name| {
+        toolbox
+            .iter()
+            .map(|dir| dir.join(name))
+            .chain(std::iter::once(Path::new("/snap/bin").join(name)))
+            .collect::<Vec<_>>()
+    });
     let flatpak = (!known.flatpak.is_empty())
         .then(|| {
-            [
-                home.join(".local/share/flatpak/exports/bin"),
-                "/var/lib/flatpak/exports/bin".into(),
-            ]
+            home.as_ref()
+                .map(|h| h.join(".local/share/flatpak/exports/bin"))
+                .into_iter()
+                .chain(std::iter::once(std::path::PathBuf::from(
+                    "/var/lib/flatpak/exports/bin",
+                )))
+                .map(|dir| dir.join(known.flatpak))
+                .collect::<Vec<_>>()
         })
         .into_iter()
-        .flatten()
-        .map(|dir| dir.join(known.flatpak));
+        .flatten();
     let program = in_dirs
         .chain(flatpak)
         .find(|path| wtm::platform::is_executable_file(path))?;
@@ -205,10 +215,11 @@ pub fn choose(app_setting: Option<&str>, configured: Option<(String, &str)>) -> 
 /// Why `command` cannot be used here, if it is an editor that draws inside a
 /// terminal. The app has none, so it would start and never be seen.
 pub fn terminal_only(command: &str) -> Option<String> {
-    let program = open::first_shell_word(command)?;
+    let program = open::editor_program(command)?;
     let name = Path::new(&program).file_stem()?.to_str()?;
+    let lower = name.to_ascii_lowercase();
     let mut args = command.split_whitespace().skip(1);
-    let terminal = match name {
+    let terminal = match lower.as_str() {
         "vi" | "vim" | "nvim" => !args.any(|arg| arg == "-g"),
         "emacs" => args.any(|arg| matches!(arg, "-nw" | "--no-window-system")),
         "ed" | "ex" | "hx" | "helix" | "joe" | "kak" | "micro" | "nano" | "ne" | "pico"
@@ -231,9 +242,15 @@ pub fn label<'a>(command: &'a str, installed: &[Editor]) -> &'a str {
 pub fn launch(command: &str, path: &Path) -> Result<(), String> {
     let mut child = open::launch_editor(command, path).map_err(|e| e.to_string())?;
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(child.wait());
-    });
+    if std::thread::Builder::new()
+        .name("editor-wait".to_string())
+        .spawn(move || {
+            let _ = tx.send(child.wait());
+        })
+        .is_err()
+    {
+        return Ok(());
+    }
     match rx.recv_timeout(Duration::from_secs(1)) {
         Ok(Ok(status)) if !status.success() => Err(format!("`{command}` failed ({status})")),
         _ => Ok(()),
@@ -258,10 +275,24 @@ mod tests {
             panic!("vim must not be started without a terminal");
         };
         assert!(reason.contains("$EDITOR") && reason.contains("vim"));
-        for command in ["/usr/bin/nvim -p", "nano", "hx", "emacs -nw"] {
+        for command in [
+            "/usr/bin/nvim -p",
+            "nano",
+            "hx",
+            "emacs -nw",
+            "VIM",
+            "Nano.exe",
+        ] {
             assert!(terminal_only(command).is_some(), "{command}");
         }
-        for command in ["code --wait", "vim -g", "emacs", "open -b dev.zed.Zed", ""] {
+        for command in [
+            "code --wait",
+            "vim -g",
+            "VIM -g",
+            "emacs",
+            "open -b dev.zed.Zed",
+            "",
+        ] {
             assert!(terminal_only(command).is_none(), "{command}");
         }
     }

@@ -813,7 +813,7 @@ impl WtmApp {
                                                             // a plain click — shift/⌘
                                                             // build a selection, they
                                                             // never open anything.
-                                                            if event.click_count() >= 2 {
+                                                            if event.click_count() == 2 {
                                                                 this.open_row_in_editor(ix, window, cx);
                                                             }
                                                         }

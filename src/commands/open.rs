@@ -260,6 +260,14 @@ fn is_literal_program(program: &str) -> bool {
     !assignment && !program.starts_with('~') && !program.contains('$') && !program.contains('`')
 }
 
+/// Extract the executable token from an editor command, normalizing native
+/// Windows drive paths first.
+pub fn editor_program(editor: &str) -> Option<String> {
+    #[cfg(windows)]
+    let editor = &shell_editor_command(editor);
+    first_shell_word(editor)
+}
+
 /// Extract the executable token without executing shell expansions. This
 /// covers ordinary commands and quoted executable paths while keeping the
 /// availability check side-effect free.

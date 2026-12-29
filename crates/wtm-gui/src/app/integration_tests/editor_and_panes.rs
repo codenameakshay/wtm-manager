@@ -202,3 +202,155 @@ fn one_press_opens_and_closes_the_panel_in_a_narrow_window(cx: &mut TestAppConte
     cx.simulate_keystrokes(&ui::keystroke("cmd-i"));
     assert_eq!(shown(&view, cx), (true, None));
 }
+
+#[gpui::test]
+fn failing_or_terminal_editor_chosen_in_dialog_is_not_saved(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    clear_editor_variables();
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+
+    view.update_in(cx, |app, window, cx| {
+        app.choose_editor("definitely-not-a-real-wtm-editor".into(), window, cx)
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |app, cx| {
+        let prompt = app
+            .editor_prompt
+            .as_ref()
+            .expect("must stay open on failure");
+        assert!(prompt.problem.is_some());
+        assert_eq!(app.prefs.editor, None, "failing choice must not be stored");
+        assert_eq!(
+            crate::prefs::load().editor,
+            None,
+            "failing choice must not be written to gui.json"
+        );
+        assert_eq!(
+            app.editor_input.read(cx).value(),
+            "definitely-not-a-real-wtm-editor",
+            "the typed command stays in the field so the user can edit it"
+        );
+    });
+
+    view.update_in(cx, |app, window, cx| {
+        app.choose_editor("vim".into(), window, cx)
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |app, cx| {
+        let prompt = app.editor_prompt.as_ref().expect("vim must ask again");
+        let problem = prompt.problem.as_deref().expect("must explain why");
+        assert!(problem.contains("vim"), "{problem}");
+        assert!(
+            !problem.contains("Set in Settings"),
+            "must not blame Settings for a command typed in the dialog: {problem}"
+        );
+        assert_eq!(app.prefs.editor, None);
+        assert_eq!(crate::prefs::load().editor, None);
+        assert_eq!(app.editor_input.read(cx).value(), "vim");
+    });
+
+    cx.simulate_keystrokes("escape");
+    view.read_with(cx, |app, _| {
+        assert!(!app.overlay_open());
+        assert_eq!(app.prefs.editor, None);
+        assert_eq!(crate::prefs::load().editor, None);
+    });
+}
+
+#[gpui::test]
+fn rapid_enter_presses_do_not_launch_editor_twice(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    clear_editor_variables();
+    let out = tempfile::tempdir().unwrap();
+    let log = out.path().join("launches");
+    let log_str = log.to_string_lossy().replace('\\', "/");
+    let prefs = Prefs {
+        editor: Some(format!("sh -c 'printf x >> \"{log_str}\"'")),
+        ..Prefs::default()
+    };
+    let (view, cx) = open_app_with_prefs(cx, Some(fx.open()), prefs);
+    cx.run_until_parked();
+
+    view.update_in(cx, |app, window, cx| {
+        app.on_open_selected(&OpenSelected, window, cx);
+        assert!(app.opening_editor);
+        app.on_open_selected(&OpenSelected, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap_or_default(),
+        "x",
+        "second press while an open is in flight must not launch twice"
+    );
+
+    // Once finished, pressing Enter again opens normally.
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(std::fs::read_to_string(&log).unwrap_or_default(), "xx");
+    view.read_with(cx, |app, _| assert!(!app.opening_editor));
+}
+
+#[gpui::test]
+fn sidebar_shortcut_opens_sidebar_in_one_press_when_hidden_behind_wide_tab(
+    cx: &mut TestAppContext,
+) {
+    let fx = Fixture::new();
+    let prefs = Prefs {
+        sidebar_visible: false,
+        ..Prefs::default()
+    };
+    let (view, cx) = open_app_with_prefs(cx, Some(fx.open()), prefs);
+    cx.simulate_resize(size(px(1000.0), px(520.0)));
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes(&ui::keystroke("cmd-3"));
+    assert_eq!(shown(&view, cx), (false, Some(640.0)));
+
+    cx.simulate_keystrokes(&ui::keystroke("cmd-b"));
+    assert_eq!(
+        shown(&view, cx),
+        (true, Some(320.0)),
+        "first Cmd+B must show the sidebar by leaving the wide tab"
+    );
+
+    // When all three panes fit, Cmd+B brings back the sidebar without leaving Changes.
+    cx.simulate_resize(size(px(1200.0), px(520.0)));
+    cx.simulate_keystrokes(&ui::keystroke("cmd-b"));
+    cx.simulate_keystrokes(&ui::keystroke("cmd-3"));
+    assert_eq!(shown(&view, cx), (false, Some(640.0)));
+    cx.simulate_keystrokes(&ui::keystroke("cmd-b"));
+    assert_eq!(shown(&view, cx), (true, Some(640.0)));
+}
+
+#[gpui::test]
+fn hidden_detail_panel_and_host_view_keep_sidebar_visible(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    fx.fake_ssh(LOCAL_SSH);
+    let host = fx.host();
+    let prefs = Prefs {
+        detail_panel_visible: false,
+        ..Prefs::default()
+    };
+    let (view, cx) = open_app_with_prefs(cx, Some(fx.open()), prefs);
+    cx.simulate_resize(size(px(820.0), px(520.0)));
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes(&ui::keystroke("cmd-2"));
+    assert_eq!(shown(&view, cx), (true, None));
+    cx.simulate_keystrokes(&ui::keystroke("cmd-3"));
+    assert_eq!(shown(&view, cx), (true, None));
+
+    // Reopen at 1000px on Changes (hiding sidebar), then switch to Host view:
+    // sidebar must come back because Host view has no detail panel.
+    cx.simulate_resize(size(px(1000.0), px(520.0)));
+    cx.simulate_keystrokes(&ui::keystroke("cmd-i"));
+    assert_eq!(shown(&view, cx), (false, Some(640.0)));
+
+    view.update_in(cx, |app, _window, cx| app.select_host(host, cx));
+    cx.run_until_parked();
+    assert_eq!(shown(&view, cx), (true, None));
+}

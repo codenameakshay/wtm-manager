@@ -57,7 +57,7 @@ pub fn panes(window_width: f32, sidebar_wanted: bool, detail: Option<DetailTab>)
                 content_column_width(window_width, sidebar_wanted, Some(detail_panel::WIDE_WIDTH))
                     >= MIN_CONTENT_COLUMN;
             if !all_fit {
-                let room = window_width - MIN_CONTENT_COLUMN;
+                let room = (window_width - MIN_CONTENT_COLUMN).max(0.0);
                 return Panes {
                     sidebar: false,
                     detail: Some(room.min(detail_panel::WIDE_WIDTH)),
@@ -375,6 +375,7 @@ mod tests {
             Some(detail_panel::WIDE_WIDTH)
         );
         assert!(!panes(1920.0, false, Some(DetailTab::Files)).sidebar);
+        assert_eq!(panes(200.0, true, Some(DetailTab::Files)).detail, Some(0.0));
     }
 
     // -----------------------------------------------------------------

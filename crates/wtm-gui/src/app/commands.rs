@@ -723,12 +723,15 @@ impl WtmApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.sidebar_visible && !self.panes(window).sidebar {
-            // Files or Changes took the sidebar's room. Leaving that tab is
-            // what brings it back.
-            self.detail_tab = DetailTab::Details;
+        if self.panes(window).sidebar {
+            self.sidebar_visible = false;
         } else {
-            self.sidebar_visible = !self.sidebar_visible;
+            self.sidebar_visible = true;
+            if !self.panes(window).sidebar {
+                // Files or Changes took the sidebar's room. Leaving that tab is
+                // what brings it back.
+                self.detail_tab = DetailTab::Details;
+            }
         }
         self.prefs.sidebar_visible = self.sidebar_visible;
         self.save_prefs();
