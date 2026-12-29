@@ -922,7 +922,7 @@ judge() {
   if [ "$_in" = 1 ] && git -C "$repo" rev-list --first-parent "$base" 2>/dev/null | grep -qx "$_head"; then _side=0; fi
   _done=0
   case $_own$_gone$_how in
-    11*|??made) _done=1 ;;
+    ??made|11expired|11unknown) _done=1 ;;
     ??after|??expired|1?moved|1?unknown) _done=$_side ;;
   esac
   if [ "$_done" = 0 ] && ! { [ "$_how" = unknown ] && [ "$_in" = 0 ]; }; then _new=1; fi
@@ -1551,13 +1551,21 @@ while [ $# -ge 2 ]; do
     idx=$((idx + 1))
     f=$flag
     if [ "$missing" = 1 ] && [ ! -e "$path" ]; then f=--force; fi
-    now=
-    if [ -n "$branch" ]; then now="refs/heads/$branch"
-    elif [ "$detached" = 1 ]; then now=$(git -C "$path" rev-parse HEAD 2>/dev/null) || now=$head
+    # The scan can be old: the worktree may have left its branch since.
+    loose=
+    if [ "$detached" = 1 ]; then loose=$(git -C "$path" rev-parse HEAD 2>/dev/null) || loose=$head
+    elif [ -e "$path" ] && ! git -C "$path" symbolic-ref -q HEAD >/dev/null 2>&1; then
+      loose=$(git -C "$path" rev-parse HEAD 2>/dev/null)
     fi
-    if [ -z "$flag" ] && [ -n "$now" ]; then
-      now=$(git -C "$repo" rev-parse -q --verify "$now^{commit}" 2>/dev/null)
-      why=$(loss "$repo" "$now" "$branch" "$tmp/del")
+    if [ -z "$flag" ]; then
+      why=
+      if [ -n "$branch" ]; then
+        now=$(git -C "$repo" rev-parse -q --verify "refs/heads/$branch^{commit}" 2>/dev/null)
+        why=$(loss "$repo" "$now" "$branch" "$tmp/del")
+      fi
+      if [ -z "$why" ] && [ -n "$loose" ]; then
+        why=$(loss "$repo" "$loose" '' "$tmp/del")
+      fi
       if [ -n "$why" ]; then
         printf 'ERR\t%s\t%s\n' "$(oneline "kept: $why")" "$path" > "$tmp/r.$idx"
         continue
@@ -2123,17 +2131,19 @@ mod tests {
         git(&base, &["clone", "-q", from, to]);
         git(&server, &["checkout", "-q", "--detach"]);
         let wt = |name: &str| base.join("work").join(name);
-        for name in ["fresh", "squashed", "late", "unpushed", "active", "merged"] {
+        for name in [
+            "fresh", "empty", "squashed", "late", "unpushed", "active", "merged",
+        ] {
             let path = wt(name);
             git(
                 &main,
                 &["worktree", "add", "-b", name, path.to_str().unwrap()],
             );
-            if name != "fresh" {
+            if name != "fresh" && name != "empty" {
                 commit_file(&path, &format!("{name}-1.txt"));
                 commit_file(&path, &format!("{name}-2.txt"));
             }
-            if ["squashed", "late", "unpushed"].contains(&name) {
+            if ["empty", "squashed", "late", "unpushed"].contains(&name) {
                 git(&path, &["push", "-q", "-u", "origin", name]);
             }
         }
@@ -2143,7 +2153,8 @@ mod tests {
         }
         git(&main, &["merge", "--no-ff", "-m", "merge", "merged"]);
         git(&main, &["push", "-q", "origin", "main"]);
-        for name in ["squashed", "late", "unpushed"] {
+        // "empty" was pushed without a commit: new, although its upstream is gone.
+        for name in ["empty", "squashed", "late", "unpushed"] {
             git(&main, &["push", "-q", "origin", "--delete", name]);
         }
         git(&wt("late"), &["rm", "-q", "late-2.txt"]);
@@ -2190,6 +2201,27 @@ mod tests {
             assert_eq!(outcome.removed, !kept, "{outcome:?}");
         }
         assert!(wt("late").is_dir() && wt("loose").is_dir() && wt("unpushed").is_dir());
+    }
+
+    #[test]
+    fn remove_script_keeps_the_commits_of_a_worktree_that_left_its_branch() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = crate::platform::canonicalize(tmp.path()).unwrap();
+        let main = base.join("repo");
+        init_repo(&main);
+        git(&main, &["worktree", "add", "-b", "topic", "../topic"]);
+        let repo = &scan_local(&base)[0];
+        // Selected in the app: the branch is to stay.
+        let stale = candidate(worktree(repo, "topic"), false);
+
+        git(&base.join("topic"), &["checkout", "-q", "--detach"]);
+        commit_file(&base.join("topic"), "later.txt");
+
+        let outcomes = parse_remove(&run_local(&remove_script(&posix(&main), &[&stale], false)));
+        assert!(!outcomes[0].removed, "{:?}", outcomes[0]);
+        let message = outcomes[0].message.as_deref().unwrap();
+        assert!(message.contains("nowhere else"), "{message}");
+        assert!(base.join("topic/later.txt").exists());
     }
 
     #[test]

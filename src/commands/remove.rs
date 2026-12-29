@@ -203,15 +203,28 @@ fn remove_inner(
     }
 
     let branch = target.branch.as_deref().filter(|_| options.with_branch);
-    let detached = target.branch.is_none();
+    // `target` can come from an old listing: the worktree may have left its
+    // branch since, and then its commits are on no branch at all.
+    let detached = target.branch.is_none()
+        || crate::landing::detached_head(&ctx.git_dir, &target.name).is_some();
     let mut branch_tip = None;
     if branch.is_some() || (detached && !options.force) {
         let mut guard = Guard::open(ctx)?;
-        let tip = match branch {
-            Some(branch) => guard.branch_tip(branch)?,
-            None => guard.detached_tip(&target.name)?,
-        };
-        if !options.force {
+        let mut tips = Vec::new();
+        match branch.map(|branch| guard.branch_tip(branch)) {
+            // A branch without a commit yet has nothing to lose, and no ref
+            // to delete.
+            Some(Err(Error::Git2(e))) if e.code() == git2::ErrorCode::NotFound => {}
+            Some(tip) => {
+                branch_tip = Some(tip?);
+                tips.extend(branch_tip.map(|tip| (tip, branch)));
+            }
+            None => {}
+        }
+        if detached && !options.force {
+            tips.push((guard.detached_tip(&target.name)?, None));
+        }
+        for (tip, branch) in tips.into_iter().filter(|_| !options.force) {
             let commits = guard.commits_lost(tip, branch)?;
             if commits > 0 {
                 return Err(Error::OnlyCopy {
@@ -221,7 +234,6 @@ fn remove_inner(
                 });
             }
         }
-        branch_tip = branch.map(|_| tip);
     }
 
     if target.is_missing && !options.quiet {
@@ -281,6 +293,10 @@ pub(crate) fn delete_branches_at(
     let mut failed = Vec::new();
     let mut going = Vec::new();
     for &(branch, tip) in branches {
+        // Two worktrees can be on the same branch.
+        if going.iter().any(|&(name, _)| name == branch) {
+            continue;
+        }
         match unchanged(branch, tip) {
             Ok(()) => going.push((branch, tip)),
             Err(error) => failed.push((branch.to_string(), error)),

@@ -138,6 +138,45 @@ fn prune_merged_keeps_a_new_worktree_and_its_ignored_files() {
 }
 
 #[test]
+fn a_pushed_branch_without_commits_stays_new_when_its_remote_branch_is_deleted() {
+    let r = Remote::new();
+    r.repo.commit_file(".gitignore", ".env\n");
+    r.repo.git(r.repo.root(), &["push"]);
+    let wt = r.add("spike");
+    std::fs::write(wt.join(".env"), "KEY=1\n").unwrap();
+    // A cleanup job on the server deletes branches that add nothing to main.
+    r.push(&wt, "spike");
+    r.delete_on_server("spike");
+    r.fetch();
+
+    let status = r.status("spike");
+    assert_eq!(status["upstream_gone"], true, "{status}");
+    assert_eq!(status["new"], true, "{status}");
+    assert_eq!(status["merged"], false, "{status}");
+    let result = r.prune(&["--merged", "--gone"]);
+    assert_eq!(result["removed"], 0, "{result}");
+    assert!(wt.join(".env").is_file());
+    assert!(r.repo.branch_exists("spike"));
+}
+
+#[test]
+fn merging_the_base_into_a_new_branch_is_not_work() {
+    let r = Remote::new();
+    let wt = r.add("spike");
+    r.on_server(&[&["commit", "--allow-empty", "-m", "later"]]);
+    r.fetch();
+    // What `git pull` does with `merge.ff = false`.
+    r.repo
+        .git(&wt, &["merge", "--no-ff", "-m", "catch up", "origin/main"]);
+
+    let status = r.status("spike");
+    assert_eq!(status["new"], true, "{status}");
+    assert_eq!(status["merged"], false, "{status}");
+    assert_eq!(r.prune(&["--merged"])["removed"], 0);
+    assert!(wt.is_dir());
+}
+
+#[test]
 fn a_new_branch_tracking_the_base_is_new_too() {
     // Older versions of wtm made new branches track origin/main.
     let r = Remote::new();
@@ -382,6 +421,111 @@ fn later_commits_are_kept(land: &str) {
     }
 }
 
+/// Two commits land one by one, then a local commit takes the first one back.
+/// Together the three look like the second commit alone, which is in the base.
+#[test]
+fn a_later_commit_that_undoes_a_landed_commit_is_kept() {
+    let cases = [
+        // The line that is taken back is still in the file, further up.
+        (
+            "repeats a line",
+            "two\none\n",
+            ["origin/feat~1", "origin/feat"],
+        ),
+        // The base took the second commit before the first.
+        (
+            "other order",
+            "two\nextra\n",
+            ["origin/feat", "origin/feat~1"],
+        ),
+    ];
+    for (name, added, picks) in cases {
+        let r = Remote::new();
+        let wt = r.add("feat");
+        edit(&wt, "two\n", added);
+        commit_all(&r.repo, &wt, "first");
+        r.repo.commit_file_in(&wt, "b.txt", "b\n");
+        r.push(&wt, "feat");
+        r.on_server(&[&["commit", "--allow-empty", "-m", "other"]]);
+        for pick in picks {
+            r.on_server(&[&["cherry-pick", pick]]);
+        }
+        r.delete_on_server("feat");
+        r.fetch();
+        assert_eq!(r.status("feat")["merged"], true, "{name}: before");
+
+        edit(&wt, added, "two\n");
+        commit_all(&r.repo, &wt, "ONLY COPY");
+        let tip = r.repo.rev_parse(&wt, "HEAD");
+
+        let status = r.status("feat");
+        assert_eq!(status["merged"], false, "{name}: {status}");
+        let result = r.prune(&["--merged", "--gone"]);
+        assert_eq!(result["removed"], 0, "{name}: {result}");
+        assert_eq!(kept_names(&result), ["feat"], "{name}");
+        assert!(wt.is_dir(), "{name}");
+        assert_eq!(r.repo.rev_parse(r.repo.root(), "feat"), tip, "{name}");
+    }
+}
+
+/// The base once had a change and took it back. A branch that starts later,
+/// from a commit beside the base's own line, brings the change back: that is
+/// new work, although an old commit of the base looks just like it.
+#[test]
+fn a_change_the_base_dropped_before_the_branch_started_has_not_landed() {
+    let r = Remote::new();
+    let root = r.repo.root();
+    edit(root, "five\n", "five\nextra\n");
+    commit_all(&r.repo, root, "add extra");
+    r.repo.git(root, &["revert", "--no-edit", "HEAD"]);
+    r.repo.git(root, &["push"]);
+    let side = r.add("side");
+    r.repo.commit_file_in(&side, "side.txt", "side\n");
+    r.repo
+        .wtm()
+        .args(["add", "again", "--from", "side"])
+        .assert()
+        .success();
+    let wt = canon(&r.repo.default_worktree_path("again"));
+    edit(&wt, "five\n", "five\nextra\n");
+    commit_all(&r.repo, &wt, "ONLY COPY");
+    let tip = r.repo.rev_parse(&wt, "HEAD");
+    r.repo
+        .git(root, &["merge", "--no-ff", "-m", "merge", "side"]);
+    r.repo.git(root, &["push"]);
+
+    let status = r.status("again");
+    assert_eq!(status["merged"], false, "{status}");
+    let result = r.prune(&["--merged"]);
+    assert_eq!(
+        result["candidates"],
+        serde_json::json!(["side"]),
+        "{result}"
+    );
+    assert!(wt.is_dir());
+    assert_eq!(r.repo.rev_parse(root, "again"), tip);
+}
+
+#[test]
+fn a_merged_branch_checked_out_twice_is_deleted_once() {
+    let r = Remote::new();
+    let wt = r.add("twice");
+    r.repo.commit_and_merge(&wt);
+    r.repo.git(r.repo.root(), &["push"]);
+    let second = r.repo.base().join("second");
+    let path = second.to_str().unwrap();
+    r.repo.git(
+        r.repo.root(),
+        &["worktree", "add", "--force", path, "twice"],
+    );
+
+    let result = r.prune(&["--merged"]);
+    assert_eq!(result["removed"], 2, "{result}");
+    assert_eq!(result["failures"], serde_json::json!([]), "{result}");
+    assert_eq!(result["deleted_branches"].as_array().unwrap().len(), 1);
+    assert!(!r.repo.branch_exists("twice"));
+}
+
 #[test]
 fn prune_gone_keeps_unpushed_commits_until_forced_and_prints_the_id() {
     let r = Remote::new();
@@ -505,6 +649,24 @@ fn remove_with_branch_refuses_the_only_copy_before_touching_anything() {
     let result: Value = serde_json::from_str(&stdout_str(&run)).unwrap();
     assert_eq!(result["branch_deleted"], true);
     assert_eq!(result["deleted_commit"], tip.as_str());
+}
+
+#[test]
+fn a_worktree_on_a_branch_without_commits_can_be_removed_with_its_branch() {
+    let r = Remote::new();
+    let wt = r.add("start");
+    r.repo.git(&wt, &["checkout", "--orphan", "unborn"]);
+    r.repo.git(&wt, &["rm", "-rfq", "."]);
+
+    let run = r
+        .repo
+        .wtm()
+        .args(["remove", "unborn", "--with-branch", "--json"])
+        .assert()
+        .success();
+    let result: Value = serde_json::from_str(&stdout_str(&run)).unwrap();
+    assert_eq!(result["branch_deleted"], false, "{result}");
+    assert!(!wt.exists());
 }
 
 #[test]

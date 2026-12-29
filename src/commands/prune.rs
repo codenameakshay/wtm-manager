@@ -268,8 +268,12 @@ fn losses(ctx: &RepoContext, candidates: &[PruneCandidate]) -> Vec<Loss> {
     candidates
         .iter()
         .map(|c| {
-            let branch = c.info.branch.as_deref().filter(|_| c.delete_branch);
-            if branch.is_none() && c.info.branch.is_some() {
+            // The listing can be old: the worktree may have left its branch.
+            let detached = c.info.branch.is_none()
+                || crate::landing::detached_head(&ctx.git_dir, &c.info.name).is_some();
+            let branch = c.info.branch.as_deref();
+            let branch = branch.filter(|_| c.delete_branch && !detached);
+            if branch.is_none() && !detached {
                 return Loss::default(); // The branch stays, and so do its commits.
             }
             let mut check = || -> Result<Loss> {
@@ -733,6 +737,46 @@ mod tests {
             1,
             "only main should remain"
         );
+    }
+
+    /// The listing can be minutes old when someone confirms in the TUI or the
+    /// app. By then the worktree may have left its branch and committed.
+    #[test]
+    fn a_worktree_that_left_its_branch_after_the_listing_keeps_its_commits() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = temp.path().join("main");
+        init_repo(&main);
+        let ctx = RepoContext {
+            main_root: main.clone(),
+            git_dir: main.join(".git"),
+            repo_name: "main".to_string(),
+        };
+        let path = temp.path().join("done");
+        git(
+            &main,
+            &["worktree", "add", "-b", "done", path.to_str().unwrap()],
+        );
+        crate::testgit::commit_and_merge(&main, &path, "done.txt");
+        let options = ListOptions {
+            with_status: true,
+            base: None,
+        };
+        let items = worktree::list(&ctx, &options).unwrap();
+        let cands = candidates(&items, &[], true, false, false, false);
+        assert_eq!(cands.len(), 1);
+
+        git(&path, &["checkout", "--detach"]);
+        crate::testgit::commit_file(&path, "later.txt");
+
+        let report = execute(&ctx, &cands, false, false, &|_| {});
+        assert_eq!(report.removed, 0);
+        assert_eq!(report.kept.len(), 1, "{:?}", report.kept);
+        let removed = crate::commands::remove::remove_worktree(&ctx, &cands[0].info, false, true);
+        assert!(
+            matches!(removed, Err(Error::OnlyCopy { .. })),
+            "{removed:?}"
+        );
+        assert!(path.join("later.txt").is_file());
     }
 
     #[cfg(windows)]

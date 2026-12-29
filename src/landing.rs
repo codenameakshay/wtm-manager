@@ -58,6 +58,14 @@ pub(crate) fn reflog_path(git_dir: &Path, worktree: &str, branch: Option<&str>) 
     }
 }
 
+/// The commit a worktree is on when its HEAD is detached, `None` when it is on
+/// a branch. Read from the registry, so it is what is true now, whatever a
+/// listing said, and it also works when the worktree's folder is gone.
+pub(crate) fn detached_head(git_dir: &Path, worktree: &str) -> Option<Oid> {
+    let head = fs::read_to_string(git_dir.join("worktrees").join(worktree).join("HEAD")).ok()?;
+    Oid::from_str(head.trim()).ok()
+}
+
 /// How a tip came to be where it is, according to its reflog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Origin {
@@ -71,7 +79,9 @@ enum Origin {
     Unknown,
 }
 
-fn origin(log: &Path, tip: Oid) -> Origin {
+/// `moved` tells whether a commit only brought the base in; see
+/// [`History::base_merge_parent`].
+fn origin(log: &Path, tip: Oid, moved: &dyn Fn(&str) -> bool) -> Origin {
     let Ok(content) = fs::read(log) else {
         return Origin::Unknown;
     };
@@ -89,11 +99,12 @@ fn origin(log: &Path, tip: Oid) -> Origin {
     if new != tip.to_string() {
         return Origin::Unknown;
     }
-    if is_commit_message(new, message) {
+    let committed = |new: &str, message: &str| is_commit_message(new, message) && !moved(new);
+    if committed(new, message) {
         return Origin::Committed;
     }
     Origin::Arrived {
-        committed_before: entries.any(|(new, message)| is_commit_message(new, message)),
+        committed_before: entries.any(|(new, message)| committed(new, message)),
     }
 }
 
@@ -304,19 +315,35 @@ impl History {
     }
 
     fn work(&self, tip: &Tip<'_>) -> Work {
-        if tip.own_upstream && tip.upstream_gone {
+        let moved =
+            |id: &str| Oid::from_str(id).is_ok_and(|id| self.base_merge_parent(id).is_some());
+        let origin = origin(&tip.log, tip.oid, &moved);
+        // Pushed, and deleted on the remote: finished. But a reflog that shows
+        // how the tip got here still has the last word: a branch that was
+        // pushed without a commit of its own is new.
+        if tip.own_upstream && tip.upstream_gone && !matches!(origin, Origin::Arrived { .. }) {
             return Work::Done;
         }
+        // Merging the base into a branch adds no work to it.
+        let mut below = tip.oid;
+        while let Some(parent) = self.base_merge_parent(below) {
+            below = parent;
+        }
+        let in_base = if below == tip.oid {
+            tip.in_base
+        } else {
+            self.in_base(below)
+        };
         // The tip is not a commit of the base itself: it came from a branch.
-        let from_a_branch = || !tip.in_base || !self.on_base_line(tip.oid);
-        let done = match origin(&tip.log, tip.oid) {
+        let from_a_branch = || !in_base || !self.on_base_line(below);
+        let done = match origin {
             Origin::Committed => true,
             Origin::Arrived { committed_before } => {
                 (tip.own_upstream || committed_before) && from_a_branch()
             }
             Origin::Expired => from_a_branch(),
             Origin::Unknown if tip.own_upstream => from_a_branch(),
-            Origin::Unknown if !tip.in_base => return Work::Unclear,
+            Origin::Unknown if !in_base => return Work::Unclear,
             Origin::Unknown => false,
         };
         if done {
@@ -324,6 +351,21 @@ impl History {
         } else {
             Work::None
         }
+    }
+
+    /// When `oid` is a merge that only brought the base into a branch (its
+    /// files are exactly the merged base commit's), the commit it was made
+    /// on. Such a merge moves a branch like a fast-forward does.
+    fn base_merge_parent(&self, oid: Oid) -> Option<Oid> {
+        let commit = self.repo.find_commit(oid).ok()?;
+        if commit.parent_count() != 2 {
+            return None;
+        }
+        let merged = commit.parent(1).ok()?;
+        if !self.in_base(merged.id()) || merged.tree_id() != commit.tree_id() {
+            return None;
+        }
+        commit.parent_id(0).ok()
     }
 
     /// Is `oid` on the base's own line of commits (first parents), rather than
@@ -378,16 +420,8 @@ impl History {
     fn compare_with_base(&mut self, base: Oid, mut tip: Oid) -> Result<bool> {
         // Merging the base into a branch that has already landed leaves the
         // base's own files. Judge what was there before that merge.
-        loop {
-            let commit = self.repo.find_commit(tip)?;
-            if commit.parent_count() != 2 {
-                break;
-            }
-            let merged = commit.parent(1)?;
-            if !self.in_base(merged.id()) || merged.tree_id() != commit.tree_id() {
-                break;
-            }
-            tip = commit.parent_id(0)?;
+        while let Some(parent) = self.base_merge_parent(tip) {
+            tip = parent;
             if self.in_base(tip) {
                 return Ok(true);
             }
@@ -419,7 +453,26 @@ impl History {
             if undone(0, last) {
                 return Ok(false);
             }
-            return self.landed_as_one(fork, trees[0], trees[last], &own);
+            let Some(whole) = self.landed_as_one(fork, trees[0], trees[last], &own, None)? else {
+                return Ok(false);
+            };
+            // As in `part_landed_apart`, for the commits that can be told apart.
+            for &id in &own {
+                let (from, to) = {
+                    let commit = self.repo.find_commit(id)?;
+                    if commit.parent_count() != 1 {
+                        continue;
+                    }
+                    (commit.parent(0)?.tree_id(), commit.tree_id())
+                };
+                if self
+                    .landed_as_one(fork, from, to, &[id], Some(whole))?
+                    .is_some()
+                {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
         }
         // `reached[n]`: the first n commits have all landed.
         let mut reached = vec![false; last + 1];
@@ -432,10 +485,15 @@ impl History {
             // An empty commit (often made to restart CI) holds no work.
             reached[start + 1] |= trees[start] == trees[start + 1];
             for end in start + 1..=last {
-                if !reached[end]
-                    && !undone(start, end)
-                    && self.landed_as_one(fork, trees[start], trees[end], &own[start..end])?
-                {
+                if reached[end] || undone(start, end) {
+                    continue;
+                }
+                let (trees, own) = (&trees[start..=end], &own[start..end]);
+                let whole = self.landed_as_one(fork, trees[0], trees[own.len()], own, None)?;
+                let Some(whole) = whole else {
+                    continue;
+                };
+                if !self.part_landed_apart(fork, trees, own, whole)? {
                     reached[end] = true;
                     any_landed = true;
                 }
@@ -444,8 +502,41 @@ impl History {
         Ok(any_landed && reached[last])
     }
 
+    /// Did some of `commits` (`trees` before and after each) land as a commit
+    /// of the base other than `whole`, the one all of them seem to have landed
+    /// as? Then the others changed that part again, and the base never saw
+    /// it: the total only looks like `whole` because the two cancel out.
+    ///
+    /// ponytail: tries every run of commits, so the cost grows with the square
+    /// of their number. `MAX_OWN_COMMITS` bounds it; compare each run once and
+    /// remember the answer if long squashed branches make `wtm list` slow.
+    fn part_landed_apart(
+        &mut self,
+        fork: Oid,
+        trees: &[Oid],
+        commits: &[Oid],
+        whole: Oid,
+    ) -> Result<bool> {
+        let last = commits.len();
+        for start in 0..last {
+            for end in start + 1..=last {
+                if (start, end) == (0, last) {
+                    continue;
+                }
+                let part = &commits[start..end];
+                let landed =
+                    self.landed_as_one(fork, trees[start], trees[end], part, Some(whole))?;
+                if landed.is_some() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// Did the change `from`..`to`, made by `commits`, land as one commit of
-    /// the base? All three must hold for that commit:
+    /// the base other than `except`? Returns that commit. All three must hold
+    /// for it:
     ///
     /// 1. It adds and removes exactly the same lines in the same files.
     /// 2. Applying the change to the commit's parent gives the commit, so the
@@ -453,10 +544,17 @@ impl History {
     /// 3. No line the branch touched along the way is in the base but not in
     ///    `to`, or the other way round. A branch that undoes a part of itself
     ///    shows no trace of that in its total change.
-    fn landed_as_one(&mut self, fork: Oid, from: Oid, to: Oid, commits: &[Oid]) -> Result<bool> {
+    fn landed_as_one(
+        &mut self,
+        fork: Oid,
+        from: Oid,
+        to: Oid,
+        commits: &[Oid],
+        except: Option<Oid>,
+    ) -> Result<Option<Oid>> {
         let own = changes(&self.repo, from, to)?;
         if own.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
         let mut own_edits = None;
         let mut index = 0;
@@ -471,7 +569,7 @@ impl History {
                     // Same path, and the same modes before and after.
                     a.0 == b.0 && a.1 .1 == b.1 .1 && a.1 .3 == b.1 .3
                 });
-            if !same_files {
+            if !same_files || except == Some(step.commit) {
                 continue;
             }
             // The very same versions before and after need no closer look.
@@ -486,10 +584,16 @@ impl History {
                 }
             }
             if self.agrees_on_touched_lines(to, step.after, commits)? {
-                return Ok(true);
+                // The branch started with this commit in it (the base's line
+                // of first parents need not pass through `fork`), and so with
+                // every older one: none of them can be the branch's work.
+                if self.repo.graph_descendant_of(fork, step.commit)? {
+                    break;
+                }
+                return Ok(Some(step.commit));
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// Does applying `from`..`to` to the base just before `step` give `step`?
