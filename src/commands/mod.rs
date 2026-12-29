@@ -112,7 +112,8 @@ pub(crate) fn resolve_target(
     match name {
         Some(n) => worktree::find_light(ctx, n),
         None => {
-            let items = worktree::list(ctx, &ListOptions::default())?;
+            let mut items = worktree::list(ctx, &ListOptions::default())?;
+            worktree::sort_by_recent(&mut items);
             Ok(LightWorktree::from(pick(&items, command)?))
         }
     }

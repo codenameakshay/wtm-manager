@@ -1,5 +1,7 @@
 //! `wtm list` — enumerate worktrees as a table or JSON.
 
+use std::io::IsTerminal;
+
 use crate::cli::{GlobalArgs, ListArgs};
 use crate::error::Result;
 use crate::output;
@@ -18,12 +20,21 @@ pub fn run(args: &ListArgs, global: &GlobalArgs) -> Result<()> {
     } else {
         None
     };
-    let items = worktree::list(&ctx, &ListOptions { with_status, base })?;
+    let mut items = worktree::list(&ctx, &ListOptions { with_status, base })?;
 
     if args.json {
         output::print_json(&items);
+        return Ok(());
+    }
+    let color = output::use_color(global.color);
+    if std::io::stdout().is_terminal() {
+        worktree::sort_by_recent(&mut items);
+        let current = std::env::current_dir()
+            .ok()
+            .and_then(|cwd| worktree::containing_light(&ctx, &cwd).ok().flatten());
+        let current = current.as_ref().map(|worktree| worktree.path.as_path());
+        output::print_terminal_table(&items, current, color, with_status);
     } else {
-        let color = output::use_color(global.color);
         output::print_table(&items, color, with_status);
     }
     Ok(())

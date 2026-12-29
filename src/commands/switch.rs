@@ -27,19 +27,7 @@ pub fn run(args: &SwitchArgs, global: &GlobalArgs) -> Result<()> {
     }
 
     if !wrote && !args.print_path && !global.quiet {
-        #[cfg(windows)]
-        eprintln!(
-            "hint: `wtm switch` cannot change your shell's directory by itself; add \
-             `wtm init powershell | Out-String | Invoke-Expression` to your $PROFILE (or \
-             `eval \"$(command wtm init bash)\"` to ~/.bashrc in Git Bash) to make \
-             `wtm switch` cd for you"
-        );
-        #[cfg(not(windows))]
-        eprintln!(
-            "hint: `wtm switch` cannot change your shell's directory by itself; \
-             add `eval \"$(command wtm init zsh)\"` (or bash) to your shell rc \
-             to make `wtm switch` cd for you"
-        );
+        eprintln!("{}", super::init::NO_WRAPPER_HINT);
     }
     Ok(())
 }

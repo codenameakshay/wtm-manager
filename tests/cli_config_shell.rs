@@ -56,8 +56,8 @@ fn init_emits_cd_file_shell_wrapper_for_zsh_and_bash() {
     let repo = TestRepo::new();
     for shell in ["zsh", "bash"] {
         repo.wtm().args(["init", shell]).assert().success().stdout(
-            predicate::str::contains("WTM_CD_FILE=\"$cdfile\" command wtm")
-                .and(predicate::str::contains("builtin cd -- \"$target\"")),
+            predicate::str::contains("WTM_CD_FILE=\"$_wtm_cd_file\" command wtm")
+                .and(predicate::str::contains("builtin cd -- \"$_wtm_target\"")),
         );
     }
 }
@@ -569,16 +569,6 @@ fn completions_emit_shell_scripts() {
         .assert()
         .success()
         .stdout(predicate::str::contains("complete"));
-}
-
-#[test]
-fn init_fish_has_no_wrapper_yet() {
-    let repo = TestRepo::new();
-    repo.wtm()
-        .args(["init", "fish"])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("completions fish"));
 }
 
 // ---------------------------------------------------------------------------
