@@ -23,6 +23,7 @@ pub mod registry;
 pub mod remote;
 pub mod repo;
 pub mod setup;
+pub mod shell_env;
 pub mod template;
 #[cfg(test)]
 pub(crate) mod testgit;
