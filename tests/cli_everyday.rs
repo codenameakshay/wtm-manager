@@ -33,6 +33,8 @@ fn path_with_wtm() -> std::ffi::OsString {
 fn empty_home(repo: &TestRepo) -> PathBuf {
     let home = repo.base().join("my home");
     fs::create_dir(&home).unwrap();
+    // Ubuntu's /etc/bash.bashrc prints a sudo notice without this file.
+    fs::write(home.join(".hushlogin"), "").unwrap();
     home
 }
 
@@ -45,7 +47,9 @@ fn command_at(repo: &TestRepo, home: &Path, program: &str) -> Command {
         .env_remove("XDG_CACHE_HOME")
         .env_remove("ZDOTDIR")
         .env_remove("SHELL")
-        .env_remove("WTM_CD_FILE");
+        .env_remove("WTM_CD_FILE")
+        // Ubuntu's /etc/zsh/zshrc runs compinit, which can ask a question.
+        .env("skip_global_compinit", "1");
     cmd
 }
 
@@ -513,7 +517,7 @@ fn in_terminal(repo: &TestRepo, dir: &Path, args: &[&str]) -> String {
             &mut child_fd,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            &mut size,
+            &raw mut size,
         );
         assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
         (
