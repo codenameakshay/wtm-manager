@@ -75,9 +75,9 @@ fn without_delete_tips(mut err: clap::Error) -> clap::Error {
 /// What to do after "not inside a git repository".
 fn no_repo_hint(cli: &Cli) -> &'static str {
     if cli.global.repo.is_some() {
-        "hint: `-C` needs a folder inside a git repository, for example `-C ~/code/my-app`"
+        "hint: `-C` needs a folder inside a git repository, like `-C ~/code/my-app`"
     } else {
-        "hint: go to one of your projects first, for example `cd ~/code/my-app`, then run `wtm` again"
+        "hint: go to a project first, like `cd ~/code/my-app`, then run `wtm` again"
     }
 }
 

@@ -13,8 +13,7 @@ use crate::output::abbreviate_path;
 
 /// Shown when a command wanted to change folders and no wrapper was there.
 pub(crate) const NO_WRAPPER_HINT: &str =
-    "hint: your shell is not set up to change folders yet; run `wtm init --install`, \
-     then open a new terminal";
+    "hint: to let wtm change folders in your shell, run `wtm init --install`";
 
 /// The wrapper function. Valid in both zsh and bash.
 ///
