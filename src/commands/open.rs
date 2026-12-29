@@ -67,9 +67,9 @@ pub fn spawn_editor(config: &Config, path: &Path) -> Result<()> {
 pub fn launch_editor(editor: &str, path: &Path) -> Result<Child> {
     crate::platform::ensure_local(path)?;
     #[cfg(windows)]
-    let editor = shell_editor_command(editor);
+    let editor = &shell_editor_command(editor);
 
-    let program = first_shell_word(&editor).ok_or_else(|| {
+    let program = first_shell_word(editor).ok_or_else(|| {
         Error::Config("editor command is empty or has invalid quoting".to_string())
     })?;
     // Literal commands can be checked without running them. Rich shell forms

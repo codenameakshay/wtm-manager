@@ -100,9 +100,9 @@ pub fn render(
     editor_section: AnyElement,
     terminal_input: Entity<TextInput>,
     scroll: &ScrollHandle,
-    theme: &Theme,
     cx: &mut Context<WtmApp>,
 ) -> AnyElement {
+    let theme = &Theme::of(cx);
     // SPACE_20 between sections: `better-layout`'s rule wants the gap
     // *between* groups at least 2x the gap *within* one (every section's
     // own internal gap below tops out at SPACE_12) — SPACE_20 clears that

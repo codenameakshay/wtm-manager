@@ -810,7 +810,6 @@ impl Render for WtmApp {
                 self.render_editor_setting(&theme, cx),
                 self.terminal_input.clone(),
                 &self.settings_scroll,
-                &theme,
                 cx,
             ))
         } else if self.palette.is_some() {

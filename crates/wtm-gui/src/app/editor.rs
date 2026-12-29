@@ -342,7 +342,7 @@ impl WtmApp {
                     .children(self.editors.iter().map(|Editor { name, command }| {
                         let picked = command.clone();
                         editor_row(
-                            *name,
+                            name,
                             (*name).into(),
                             setting == Some(command.as_str()),
                             theme,
@@ -372,11 +372,12 @@ fn editor_row(
     ui::row(id, selected, theme)
         .flex()
         .items_center()
-        .justify_between()
         .gap(px(theme::SPACE_8))
         .text_size(px(ui::TEXT_BASE))
         .text_color(theme.text)
-        .child(div().min_w_0().child(label))
+        // `flex_1` gives the text a width to wrap into. Without it gpui
+        // measures the label at zero and breaks it after every letter.
+        .child(div().flex_1().min_w_0().child(label))
         .when(selected, |this| {
             this.child(ui::icon(icons::CHECK, 12.0, theme.text))
         })
