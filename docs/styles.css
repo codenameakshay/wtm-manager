@@ -56,7 +56,7 @@ header a:hover { text-decoration: underline; }
 .hero h1 { max-width: 9ch; font-size: clamp(46px, min(9.4vw, 17vh), 158px); }
 .hero p { max-width: 56ch; margin-top: 26px; font-size: 1.16em; font-weight: 500; }
 .hero .note { margin-top: 14px; font-size: .94em; font-weight: 400; }
-.hero .note + .note { margin-top: 4px; }
+.hero .note:not([hidden]) + .note { margin-top: 4px; }
 #site-link { font-weight: 600; overflow-wrap: anywhere; }
 .go { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 24px; margin-top: 28px; font-weight: 500; }
 .pile { align-content: end; }
