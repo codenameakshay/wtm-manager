@@ -12,6 +12,7 @@ use clap::Parser;
 use owo_colors::OwoColorize;
 
 use wtm::cli::{Cli, Command, GlobalArgs, ListArgs, PathArgs, SwitchArgs};
+use wtm::error::Error;
 use wtm::output::{self, ColorMode};
 
 enum FastPath {
@@ -33,7 +34,7 @@ fn main() {
     };
 
     if let Err(err) = wtm::commands::dispatch(&cli) {
-        if matches!(err, wtm::error::Error::Cancelled) {
+        if matches!(err, Error::Cancelled) {
             return;
         }
         let message = format!("error: {err}");
@@ -43,8 +44,8 @@ fn main() {
         } else {
             eprintln!("{message}");
         }
-        if matches!(err, wtm::error::Error::RepoNotFound(_)) {
-            eprintln!("{}", no_repo_hint(&cli));
+        if let Some(hint) = hint(&err, &cli) {
+            eprintln!("hint: {hint}");
         }
         std::process::exit(1);
     }
@@ -63,7 +64,13 @@ fn without_delete_tips(mut err: clap::Error) -> clap::Error {
         .into_iter()
         .filter(|name| !DELETES.contains(&name.as_str()))
         .collect();
-    if !names.is_empty() {
+    if names.is_empty() {
+        // Clap prints an empty line for this list even when nothing is in it.
+        if matches!(err.get(ContextKind::Suggested), Some(ContextValue::StyledStrs(tips)) if tips.is_empty())
+        {
+            err.remove(ContextKind::Suggested);
+        }
+    } else {
         err.insert(
             ContextKind::SuggestedSubcommand,
             ContextValue::Strings(names),
@@ -72,12 +79,21 @@ fn without_delete_tips(mut err: clap::Error) -> clap::Error {
     err
 }
 
-/// What to do after "not inside a git repository".
-fn no_repo_hint(cli: &Cli) -> &'static str {
-    if cli.global.repo.is_some() {
-        "hint: `-C` needs a folder inside a git repository, like `-C ~/code/my-app`"
-    } else {
-        "hint: go to a project first, like `cd ~/code/my-app`, then run `wtm` again"
+/// The next step to show under `err`, when there is a useful one.
+fn hint(err: &Error, cli: &Cli) -> Option<String> {
+    match err {
+        Error::RepoNotFound(_) if cli.global.repo.is_some() => {
+            Some("`-C` needs a folder inside a git repository, like `-C ~/code/my-app`".into())
+        }
+        Error::RepoNotFound(_) => {
+            Some("go to a project first, like `cd ~/code/my-app`, then run `wtm` again".into())
+        }
+        Error::BranchWithoutWorktree(branch)
+            if !matches!(cli.command, Some(Command::Remove(_))) =>
+        {
+            Some(format!("create its worktree with `wtm add {branch} --cd`"))
+        }
+        _ => None,
     }
 }
 

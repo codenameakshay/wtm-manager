@@ -419,51 +419,19 @@ fn read_or_empty(file: &Path) -> std::io::Result<Vec<u8>> {
     }
 }
 
-/// The number of the first line whose active (non-comment) shell code contains `needle`.
+/// The number of the first line that contains `needle` outside a comment. A
+/// quoted ` #` also counts as a comment, which at worst repeats the setup.
 fn active_line_with(text: &[u8], needle: &str) -> Option<usize> {
     String::from_utf8_lossy(text)
         .lines()
-        .position(|line| strip_shell_comment(line).contains(needle))
+        .position(|line| {
+            let comment = line.match_indices('#').find(|(at, _)| {
+                line[..*at]
+                    .chars()
+                    .next_back()
+                    .is_none_or(char::is_whitespace)
+            });
+            line[..comment.map_or(line.len(), |(at, _)| at)].contains(needle)
+        })
         .map(|index| index + 1)
-}
-
-/// The portion of a shell line before an unquoted `#` comment.
-fn strip_shell_comment(line: &str) -> &str {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    let mut prev: Option<char> = None;
-    for (idx, ch) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            prev = Some(ch);
-            continue;
-        }
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-        } else if in_double {
-            match ch {
-                '\\' => escaped = true,
-                '"' => in_double = false,
-                _ => {}
-            }
-        } else {
-            match ch {
-                '\\' => escaped = true,
-                '\'' => in_single = true,
-                '"' => in_double = true,
-                '#' if prev.is_none_or(|p| {
-                    p.is_whitespace() || matches!(p, ';' | '&' | '|' | '(' | ')')
-                }) =>
-                {
-                    return &line[..idx];
-                }
-                _ => {}
-            }
-        }
-        prev = Some(ch);
-    }
-    line
 }

@@ -528,18 +528,19 @@ Key behaviors:
 
 ### Shell wrapper (`wtm init <shell>` output)
 
-The zsh and bash version. The fish and Nushell versions do the same. Never name
-a wrapper variable `status`: it is read-only in zsh and special in fish.
+The zsh and bash version. The fish and Nushell versions do the same. Every
+wrapper variable starts with `_wtm_`: a plain name such as `status` is read-only
+in zsh and special in fish.
 
 ```sh
 wtm() {
-  local cdfile; cdfile="$(mktemp -t wtm-cd.XXXXXX)" || return
-  WTM_CD_FILE="$cdfile" command wtm "$@"; local _wtm_rc=$?
-  if [ "$_wtm_rc" -eq 0 ] && [ -s "$cdfile" ]; then
-    local target; target="$(cat "$cdfile")"; target="${target%.}"
-    builtin cd -- "$target" || _wtm_rc=$?
+  local _wtm_cd_file; _wtm_cd_file="$(mktemp -t wtm-cd.XXXXXX)" || return
+  WTM_CD_FILE="$_wtm_cd_file" command wtm "$@"; local _wtm_rc=$?
+  if [ "$_wtm_rc" -eq 0 ] && [ -s "$_wtm_cd_file" ]; then
+    local _wtm_target; _wtm_target="$(cat "$_wtm_cd_file")"; _wtm_target="${_wtm_target%.}"
+    builtin cd -- "$_wtm_target" || _wtm_rc=$?
   fi
-  rm -f "$cdfile"; return "$_wtm_rc"
+  command rm -f "$_wtm_cd_file"; return "$_wtm_rc"
 }
 ```
 The binary only accepts a private, regular, non-symlink file inside the

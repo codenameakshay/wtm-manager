@@ -11,7 +11,7 @@ use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap}
 use ratatui::Frame;
 
 use crate::model::WorktreeInfo;
-use crate::output::{abbreviate_path, cut_end, cut_start, display_width};
+use crate::output::{cut_end, cut_start, display_width, home_dirs, shorten_home};
 use crate::tui::app::{App, CreateField, Overlay};
 
 /// Persistent footer hints in priority order; `?` shows the full legend.
@@ -224,8 +224,7 @@ fn draw_details(f: &mut Frame, app: &App, area: Rect) {
     let mut lines: Vec<Line> = Vec::new();
 
     if let Some(info) = app.selected() {
-        let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
-        let short_path = abbreviate_path(&info.path, home.as_deref());
+        let short_path = shorten_home(&info.path, &home_dirs());
         let label = |s: &str| Span::styled(format!("{s:<10}"), Style::new().fg(Color::DarkGray));
         lines.push(Line::from(vec![
             label("branch"),
@@ -374,7 +373,7 @@ fn draw_help(f: &mut Frame) {
             Span::raw(what),
         ]));
     }
-    let area = centered(f.area(), 52, (bindings.len() + 2) as u16);
+    let area = centered(f.area(), 60, (bindings.len() + 2) as u16);
     f.render_widget(Clear, area);
     f.render_widget(
         Paragraph::new(Text::from(lines)).block(Block::bordered().title(" Help ")),
@@ -853,6 +852,9 @@ mod tests {
         let out = render(&app, 120, 30);
         assert!(out.contains("Help"));
         assert!(out.contains("fuzzy filter"));
+        let small = render(&app, 80, 24);
+        assert!(small.contains("or stale worktrees)"), "{small}");
+        assert!(small.contains("the worktree you are in"), "{small}");
     }
 
     #[test]

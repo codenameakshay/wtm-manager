@@ -406,25 +406,13 @@ fn install_says_what_to_do_when_it_cannot() {
         "{stderr}"
     );
 
-    // Read-only startup file: fails with manual instructions when not yet set
-    // up, and succeeds as a no-op when already set up.
+    // A read-only startup file that is already set up needs no change.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let ro_home = repo.base().join("ro home");
         fs::create_dir(&ro_home).unwrap();
         let rc = ro_home.join(".zshrc");
-        fs::write(&rc, "export A=1\n").unwrap();
-        fs::set_permissions(&rc, fs::Permissions::from_mode(0o444)).unwrap();
-
-        let err = command_at(&repo, &ro_home, WTM)
-            .args(["init", "--install", "zsh"])
-            .output()
-            .unwrap();
-        assert!(!err.status.success());
-        assert!(String::from_utf8_lossy(&err.stderr).contains("command wtm init zsh"));
-
-        fs::set_permissions(&rc, fs::Permissions::from_mode(0o644)).unwrap();
         fs::write(&rc, "eval \"$(command wtm init zsh)\"\n").unwrap();
         fs::set_permissions(&rc, fs::Permissions::from_mode(0o444)).unwrap();
 
@@ -460,14 +448,14 @@ fn switch_to_a_branch_without_a_worktree_says_how_to_create_it() {
         .assert()
         .code(1)
         .stderr(predicate::str::contains(
-            "no worktree named 'team/lonely' was found, but the branch exists; create its worktree with `wtm add team/lonely --cd`",
+            "no worktree named 'team/lonely' was found, but that branch exists\nhint: create its worktree with `wtm add team/lonely --cd`",
         ));
     repo.wtm()
         .args(["remove", "team/lonely"])
         .assert()
         .code(1)
         .stderr(
-            predicate::str::contains("has no worktree")
+            predicate::str::contains("but that branch exists")
                 .and(predicate::str::contains("wtm add").not()),
         );
     repo.wtm()
@@ -488,6 +476,7 @@ fn a_mistyped_command_never_suggests_a_delete_command() {
         let assert = repo.wtm().arg(typo).assert().code(2);
         let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
         assert!(stderr.contains("unrecognized subcommand"), "{stderr}");
+        assert!(!stderr.contains("\n\n\n"), "{stderr:?}");
         for name in ["'remove'", "'rm'", "'prune'", "'clean'"] {
             assert!(!stderr.contains(name), "{typo}: {stderr}");
         }

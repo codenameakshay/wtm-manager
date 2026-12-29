@@ -3,7 +3,7 @@
 
 use std::ffi::OsStr;
 use std::io::{self, BufWriter, IsTerminal, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use comfy_table::{Cell, Color, ContentArrangement, Table};
 
@@ -110,11 +110,11 @@ pub fn render_terminal_table(
     color: bool,
     with_status: bool,
 ) -> String {
-    let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+    let homes = home_dirs();
     let main_label = |info: &WorktreeInfo| if info.is_main { " [main]" } else { "" };
     let paths: Vec<String> = items
         .iter()
-        .map(|info| one_line(&abbreviate_path(&info.path, home.as_deref())))
+        .map(|info| one_line(&shorten_home(&info.path, &homes)))
         .collect();
     let names: Vec<String> = items
         .iter()
@@ -124,16 +124,8 @@ pub fn render_terminal_table(
         .iter()
         .map(|info| Cell::new(info.head.as_deref().unwrap_or("-")))
         .collect();
-    let syncs: Vec<Cell> = if with_status {
-        items.iter().map(ahead_behind_cell).collect()
-    } else {
-        Vec::new()
-    };
-    let statuses: Vec<Cell> = if with_status {
-        items.iter().map(status_cell).collect()
-    } else {
-        Vec::new()
-    };
+    let syncs: Vec<Cell> = items.iter().map(ahead_behind_cell).collect();
+    let statuses: Vec<Cell> = items.iter().map(status_cell).collect();
 
     let widest = |header: &str, widths: &mut dyn Iterator<Item = usize>| {
         widths.fold(display_width(header), usize::max)
@@ -162,7 +154,7 @@ pub fn render_terminal_table(
         width.saturating_sub(taken)
     };
     let mut sync_header = "AHEAD/BEHIND";
-    if with_status && name_width + path_width > room(sync_header) {
+    if name_width + path_width > room(sync_header) {
         sync_header = "↑/↓";
     }
     let room = room(sync_header);
@@ -177,24 +169,21 @@ pub fn render_terminal_table(
     }
     table.set_header(header);
 
-    let mut sync_iter = syncs.into_iter();
-    let mut status_iter = statuses.into_iter();
-    for (((info, raw_name), path), head) in items.iter().zip(&names).zip(&paths).zip(heads) {
+    let columns = names.iter().zip(&paths).zip(heads).zip(syncs).zip(statuses);
+    for (info, ((((name, path), head), sync), status)) in items.iter().zip(columns) {
         let is_current = current == Some(info.path.as_path());
         let label = main_label(info);
         let mut name = Cell::new(format!(
             "{}{}{label}",
             if is_current { "* " } else { "  " },
-            cut_end(raw_name, name_width.saturating_sub(2 + label.len())),
+            cut_end(name, name_width.saturating_sub(2 + label.len())),
         ));
         if is_current {
             name = name.fg(Color::Green);
         }
         let mut row = vec![name, Cell::new(cut_start(path, path_width)), head];
         if with_status {
-            if let (Some(sync), Some(status)) = (sync_iter.next(), status_iter.next()) {
-                row.extend([sync, status]);
-            }
+            row.extend([sync, status]);
         }
         table.add_row(row);
     }
@@ -203,11 +192,7 @@ pub fn render_terminal_table(
 
 /// Keep a single-line terminal cell on one line even if a path contains newlines.
 fn one_line(text: &str) -> String {
-    if text.contains(['\n', '\r']) {
-        text.replace(['\r', '\n'], " ")
-    } else {
-        text.to_string()
-    }
+    text.replace(['\r', '\n'], " ")
 }
 
 /// Terminal column width for stdout. On Unix, queries `STDOUT_FILENO` directly
@@ -361,6 +346,24 @@ pub fn abbreviate_path(path: &Path, home: Option<&Path>) -> String {
     path.display().to_string()
 }
 
+/// The home folder as configured and, when that is a symlink, where it leads.
+/// Worktree paths may use either.
+pub(crate) fn home_dirs() -> Vec<PathBuf> {
+    let Some(dirs) = directories::BaseDirs::new() else {
+        return Vec::new();
+    };
+    let home = dirs.home_dir().to_path_buf();
+    let real = crate::platform::canonicalize(&home).ok();
+    let real = real.filter(|real| *real != home);
+    std::iter::once(home).chain(real).collect()
+}
+
+/// `path` with `~` for whichever of `homes` contains it.
+pub(crate) fn shorten_home(path: &Path, homes: &[PathBuf]) -> String {
+    let home = homes.iter().find(|home| path.starts_with(home));
+    abbreviate_path(path, home.map(PathBuf::as_path))
+}
+
 /// The AHEAD/BEHIND cell: `gone` when the upstream vanished, `↑a ↓b` when an
 /// upstream exists, `-` otherwise (no upstream, or status not computed).
 fn ahead_behind_cell(info: &WorktreeInfo) -> Cell {
@@ -432,7 +435,6 @@ fn status_cell(info: &WorktreeInfo) -> Cell {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
-    use std::path::PathBuf;
 
     use super::*;
     use crate::model::{WorktreeInfo, WorktreeStatus};
@@ -468,6 +470,16 @@ mod tests {
             upstream_gone,
             merged,
         }
+    }
+
+    #[test]
+    fn home_behind_a_symlink_is_shortened_too() {
+        let homes = [PathBuf::from("/home/me"), PathBuf::from("/var/home/me")];
+        let sep = std::path::MAIN_SEPARATOR;
+        for home in &homes {
+            assert_eq!(shorten_home(&home.join("x"), &homes), format!("~{sep}x"));
+        }
+        assert_eq!(shorten_home(Path::new("/opt/x"), &homes), "/opt/x");
     }
 
     #[test]
