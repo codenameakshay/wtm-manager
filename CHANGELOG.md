@@ -66,6 +66,11 @@ The ones you are most likely to notice:
   gate is skipped there, because its budgets were set for the native Unix
   status path.
 
+### Security
+
+- **zbus 5.19.1.** On Linux, one D-Bus message with an unknown header field
+  could cut the app off from the desktop bus (RUSTSEC-2026-0724).
+
 ## [0.12.0] - 2026-12-19
 
 Tagged but never published. These changes ship in 0.13.0.
