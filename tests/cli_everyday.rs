@@ -512,41 +512,35 @@ fn a_mistyped_command_never_suggests_a_delete_command() {
 /// Run `wtm` in a terminal of 80 columns and return what it shows.
 #[cfg(unix)]
 fn in_terminal(repo: &TestRepo, dir: &Path, args: &[&str]) -> String {
-    use std::io::Read;
-    use std::os::fd::{FromRawFd, OwnedFd};
-
-    let (mut main_fd, mut child_fd) = (0, 0);
-    let mut size = libc::winsize {
-        ws_row: 24,
-        ws_col: 80,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    // SAFETY: openpty fills both descriptors, and each gets one owner below.
-    let (mut terminal, child_end) = unsafe {
-        let opened = libc::openpty(
-            &mut main_fd,
-            &mut child_fd,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &raw mut size,
-        );
-        assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
-        (
-            fs::File::from_raw_fd(main_fd),
-            OwnedFd::from_raw_fd(child_fd),
-        )
-    };
-    let mut child = repo
-        .hermetic_command(WTM)
+    let (mut terminal, child_end) = common::open_pty(24, 80);
+    let mut cmd = repo.hermetic_command(WTM);
+    let mut child = cmd
         .args(args)
         .current_dir(dir)
+        .stdin(std::process::Stdio::null())
         .stdout(child_end)
         .spawn()
         .unwrap();
+    // Close our copy of the child's end so Linux ends reads once the child exits.
+    drop(cmd);
+
     let mut shown = Vec::new();
-    // Linux reports an error instead of the end once the child is gone.
-    let _ = terminal.read_to_end(&mut shown);
+    let mut buf = [0u8; 256];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match common::read_pty_chunk(&mut terminal, &mut buf, deadline) {
+            common::PtyRead::Eof => break,
+            common::PtyRead::Data(n) => shown.extend_from_slice(&buf[..n]),
+            common::PtyRead::Timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "timed out waiting for terminal output, got: {}",
+                    String::from_utf8_lossy(&shown)
+                );
+            }
+        }
+    }
     assert!(child.wait().unwrap().success());
     String::from_utf8(shown).unwrap().replace('\r', "")
 }

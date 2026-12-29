@@ -762,33 +762,13 @@ fn deleting_stops_when_the_protected_branches_can_not_be_read() {
 #[cfg(unix)]
 #[test]
 fn confirmed_remove_reads_the_config_again() {
-    use std::io::{Read, Write};
-    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::io::Write;
     use std::os::unix::process::CommandExt;
 
     let run_confirmed = |repo: &TestRepo, new_config: &str, args: &[&str]| -> (bool, String) {
-        let (mut main_fd, mut child_fd) = (0, 0);
-        let mut size = libc::winsize {
-            ws_row: 24,
-            ws_col: 80,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        // SAFETY: openpty fills both descriptors; each gets one owner below.
-        let (mut master, child_in, child_out, child_err) = unsafe {
-            let opened = libc::openpty(
-                &mut main_fd,
-                &mut child_fd,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &raw mut size,
-            );
-            assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
-            let in_fd = OwnedFd::from_raw_fd(child_fd);
-            let out_fd = in_fd.try_clone().unwrap();
-            let err_fd = in_fd.try_clone().unwrap();
-            (std::fs::File::from_raw_fd(main_fd), in_fd, out_fd, err_fd)
-        };
+        let (mut master, child_in) = common::open_pty(24, 80);
+        let child_out = child_in.try_clone().unwrap();
+        let child_err = child_in.try_clone().unwrap();
 
         let mut cmd = repo.hermetic_command(env!("CARGO_BIN_EXE_wtm"));
         for var in [
@@ -833,24 +813,36 @@ fn confirmed_remove_reads_the_config_again() {
 
         let mut shown = Vec::new();
         let mut buf = [0u8; 256];
+        let mut dsr_pos: usize = 0;
         let mut replied = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         loop {
-            let n = master.read(&mut buf).unwrap_or(0);
-            if n == 0 {
-                break;
-            }
-            let chunk = &buf[..n];
-            shown.extend_from_slice(chunk);
-            if chunk.windows(4).any(|w| w == b"\x1b[6n") {
-                let _ = master.write_all(b"\x1b[1;1R");
-                let _ = master.flush();
-            }
-            if !replied && String::from_utf8_lossy(&shown).contains("Remove it?") {
-                // Modify the config while the confirmation prompt is open.
-                repo.write_repo_config(new_config);
-                master.write_all(b"y\r").unwrap();
-                master.flush().unwrap();
-                replied = true;
+            match common::read_pty_chunk(&mut master, &mut buf, deadline) {
+                common::PtyRead::Eof => break,
+                common::PtyRead::Timeout => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!(
+                        "timed out waiting for confirmation prompt (replied={replied}), got: {}",
+                        String::from_utf8_lossy(&shown)
+                    );
+                }
+                common::PtyRead::Data(n) => {
+                    shown.extend_from_slice(&buf[..n]);
+                    let dsr_start = dsr_pos.saturating_sub(3);
+                    for _ in shown[dsr_start..].windows(4).filter(|w| *w == b"\x1b[6n") {
+                        let _ = master.write_all(b"\x1b[1;1R");
+                        let _ = master.flush();
+                    }
+                    dsr_pos = shown.len();
+                    if !replied && String::from_utf8_lossy(&shown).contains("Remove it?") {
+                        // Modify the config while the confirmation prompt is open.
+                        repo.write_repo_config(new_config);
+                        master.write_all(b"y\r").unwrap();
+                        master.flush().unwrap();
+                        replied = true;
+                    }
+                }
             }
         }
         assert!(

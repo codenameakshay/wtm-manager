@@ -346,3 +346,162 @@ pub fn write_fake_ssh(base: &Path) -> PathBuf {
     write_executable_script(&path, "#!/bin/sh\nexec sh -s\n");
     path
 }
+
+/// Open a `(master, slave)` PTY pair with `FD_CLOEXEC` set on both descriptors.
+///
+/// On Linux both ends are opened atomically with `O_CLOEXEC` (rather than via
+/// `openpty`, which leaves both descriptors inheritable) so parallel tests
+/// spawning subprocesses in the same test binary cannot inherit the slave and
+/// keep master reads blocked forever.
+#[cfg(target_os = "linux")]
+pub fn open_pty(rows: u16, cols: u16) -> (fs::File, std::os::fd::OwnedFd) {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let size = libc::winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: posix_openpt and open return fresh O_CLOEXEC descriptors; each
+    // is wrapped in an owning handle immediately so nothing leaks on panic.
+    unsafe {
+        let master_raw = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
+        assert!(
+            master_raw >= 0,
+            "posix_openpt: {}",
+            std::io::Error::last_os_error()
+        );
+        let master = fs::File::from_raw_fd(master_raw);
+        assert_eq!(
+            libc::grantpt(master.as_raw_fd()),
+            0,
+            "grantpt: {}",
+            std::io::Error::last_os_error()
+        );
+        assert_eq!(
+            libc::unlockpt(master.as_raw_fd()),
+            0,
+            "unlockpt: {}",
+            std::io::Error::last_os_error()
+        );
+        let mut name = [0 as libc::c_char; 128];
+        assert_eq!(
+            libc::ptsname_r(master.as_raw_fd(), name.as_mut_ptr(), name.len()),
+            0,
+            "ptsname_r: {}",
+            std::io::Error::last_os_error()
+        );
+        let slave_raw = libc::open(
+            name.as_ptr(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        );
+        assert!(
+            slave_raw >= 0,
+            "open pty slave: {}",
+            std::io::Error::last_os_error()
+        );
+        let slave = OwnedFd::from_raw_fd(slave_raw);
+        assert_eq!(
+            libc::ioctl(slave.as_raw_fd(), libc::TIOCSWINSZ as _, &raw const size),
+            0,
+            "TIOCSWINSZ: {}",
+            std::io::Error::last_os_error()
+        );
+        (master, slave)
+    }
+}
+
+/// Open a `(master, slave)` PTY pair with `FD_CLOEXEC` set on both descriptors.
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn open_pty(rows: u16, cols: u16) -> (fs::File, std::os::fd::OwnedFd) {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let (mut main_fd, mut child_fd) = (0, 0);
+    let mut size = libc::winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: openpty fills both descriptors; each gets one owner immediately
+    // and FD_CLOEXEC prevents leaking either descriptor across exec.
+    unsafe {
+        let opened = libc::openpty(
+            &mut main_fd,
+            &mut child_fd,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &raw mut size,
+        );
+        assert_eq!(opened, 0, "openpty: {}", std::io::Error::last_os_error());
+        let master = fs::File::from_raw_fd(main_fd);
+        let slave = OwnedFd::from_raw_fd(child_fd);
+        for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
+            assert_eq!(
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC),
+                0,
+                "F_SETFD(FD_CLOEXEC): {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        (master, slave)
+    }
+}
+
+/// Result of one bounded read from a PTY master descriptor.
+#[cfg(unix)]
+pub enum PtyRead {
+    Data(usize),
+    Eof,
+    Timeout,
+}
+
+/// Wait up to `deadline` and read one chunk from `master`.
+///
+/// Retries `EINTR` and treats both `Ok(0)` (macOS/BSD) and `EIO` (Linux once
+/// the last slave descriptor closes) as [`PtyRead::Eof`].
+#[cfg(unix)]
+pub fn read_pty_chunk(
+    master: &mut fs::File,
+    buf: &mut [u8],
+    deadline: std::time::Instant,
+) -> PtyRead {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            return PtyRead::Timeout;
+        };
+        if remaining.is_zero() {
+            return PtyRead::Timeout;
+        }
+        let timeout_ms = remaining.as_millis().clamp(1, libc::c_int::MAX as u128) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd: master.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to one valid `pollfd`.
+        let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if ready < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            panic!("poll pty master: {err}");
+        }
+        if ready == 0 {
+            return PtyRead::Timeout;
+        }
+        match master.read(buf) {
+            Ok(0) => return PtyRead::Eof,
+            Ok(n) => return PtyRead::Data(n),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            // Linux reports EIO once every copy of the slave is closed.
+            Err(err) if err.raw_os_error() == Some(libc::EIO) => return PtyRead::Eof,
+            Err(err) => panic!("read pty master: {err}"),
+        }
+    }
+}
