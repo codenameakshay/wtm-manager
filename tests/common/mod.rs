@@ -347,73 +347,9 @@ pub fn write_fake_ssh(base: &Path) -> PathBuf {
     path
 }
 
-/// Open a `(master, slave)` PTY pair with `FD_CLOEXEC` set on both descriptors.
-///
-/// On Linux both ends are opened atomically with `O_CLOEXEC` (rather than via
-/// `openpty`, which leaves both descriptors inheritable) so parallel tests
-/// spawning subprocesses in the same test binary cannot inherit the slave and
-/// keep master reads blocked forever.
-#[cfg(target_os = "linux")]
-pub fn open_pty(rows: u16, cols: u16) -> (fs::File, std::os::fd::OwnedFd) {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-
-    let size = libc::winsize {
-        ws_row: rows,
-        ws_col: cols,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    // SAFETY: posix_openpt and open return fresh O_CLOEXEC descriptors; each
-    // is wrapped in an owning handle immediately so nothing leaks on panic.
-    unsafe {
-        let master_raw = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
-        assert!(
-            master_raw >= 0,
-            "posix_openpt: {}",
-            std::io::Error::last_os_error()
-        );
-        let master = fs::File::from_raw_fd(master_raw);
-        assert_eq!(
-            libc::grantpt(master.as_raw_fd()),
-            0,
-            "grantpt: {}",
-            std::io::Error::last_os_error()
-        );
-        assert_eq!(
-            libc::unlockpt(master.as_raw_fd()),
-            0,
-            "unlockpt: {}",
-            std::io::Error::last_os_error()
-        );
-        let mut name = [0 as libc::c_char; 128];
-        assert_eq!(
-            libc::ptsname_r(master.as_raw_fd(), name.as_mut_ptr(), name.len()),
-            0,
-            "ptsname_r: {}",
-            std::io::Error::last_os_error()
-        );
-        let slave_raw = libc::open(
-            name.as_ptr(),
-            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
-        );
-        assert!(
-            slave_raw >= 0,
-            "open pty slave: {}",
-            std::io::Error::last_os_error()
-        );
-        let slave = OwnedFd::from_raw_fd(slave_raw);
-        assert_eq!(
-            libc::ioctl(slave.as_raw_fd(), libc::TIOCSWINSZ as _, &raw const size),
-            0,
-            "TIOCSWINSZ: {}",
-            std::io::Error::last_os_error()
-        );
-        (master, slave)
-    }
-}
-
-/// Open a `(master, slave)` PTY pair with `FD_CLOEXEC` set on both descriptors.
-#[cfg(all(unix, not(target_os = "linux")))]
+/// Open a `(master, slave)` PTY pair with `FD_CLOEXEC` set on both descriptors,
+/// so commands that other tests start at the same time do not keep them open.
+#[cfg(unix)]
 pub fn open_pty(rows: u16, cols: u16) -> (fs::File, std::os::fd::OwnedFd) {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
