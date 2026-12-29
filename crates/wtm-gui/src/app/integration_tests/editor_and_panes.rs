@@ -277,7 +277,6 @@ fn rapid_enter_presses_do_not_launch_editor_twice(cx: &mut TestAppContext) {
 
     view.update_in(cx, |app, window, cx| {
         app.on_open_selected(&OpenSelected, window, cx);
-        assert!(app.opening_editor);
         app.on_open_selected(&OpenSelected, window, cx);
     });
     cx.run_until_parked();
@@ -287,11 +286,22 @@ fn rapid_enter_presses_do_not_launch_editor_twice(cx: &mut TestAppContext) {
         "second press while an open is in flight must not launch twice"
     );
 
+    // Another worktree is not held up by the first one.
+    let other = fx.add_worktree("feature/other");
+    std::fs::remove_file(&log).unwrap();
+    view.update_in(cx, |app, window, cx| {
+        app.on_open_selected(&OpenSelected, window, cx);
+        app.open_path_in_editor(other, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(std::fs::read_to_string(&log).unwrap_or_default(), "xx");
+    std::fs::write(&log, "x").unwrap();
+
     // Once finished, pressing Enter again opens normally.
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     assert_eq!(std::fs::read_to_string(&log).unwrap_or_default(), "xx");
-    view.read_with(cx, |app, _| assert!(!app.opening_editor));
+    view.read_with(cx, |app, _| assert!(app.opening_in_editor.is_empty()));
 }
 
 #[gpui::test]

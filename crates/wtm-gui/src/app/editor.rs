@@ -26,45 +26,67 @@ impl WtmApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.opening_editor {
-            return;
-        }
+        self.open_with_editor(path, None, window, cx);
+    }
+
+    /// `chosen` is the dialog's answer. It is remembered only once it starts,
+    /// so a typo never becomes the setting.
+    fn open_with_editor(
+        &mut self,
+        path: PathBuf,
+        chosen: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(repo) = self.active.clone() else {
             return;
         };
-        self.opening_editor = true;
+        // Enter repeats while it is held down.
+        if !self.opening_in_editor.insert(path.clone()) {
+            return;
+        }
         let setting = self.prefs.editor.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let target = path.clone();
+            let (target, answer) = (path.clone(), chosen.clone());
             let (choice, installed) = cx
                 .background_spawn(async move {
                     // `$VISUAL` and `$EDITOR` are usually set by the shell.
                     let _ = wtm::shell_env::wait();
-                    let configured = open::configured_editor(&repo.config);
-                    let mut choice = editors::choose(setting.as_deref(), configured);
+                    let mut choice = match answer {
+                        Some(command) => match editors::terminal_only(&command) {
+                            Some(reason) => Choice::Ask(Some(reason)),
+                            None => Choice::Open(command),
+                        },
+                        None => editors::choose(
+                            setting.as_deref(),
+                            open::configured_editor(&repo.config),
+                        ),
+                    };
+                    let installed = editors::installed();
                     if let Choice::Open(command) = &choice {
                         if let Err(e) = wtm::platform::ensure_local(&target) {
-                            return (Err(e.to_string()), None);
+                            return (Err(e.to_string()), installed);
                         }
                         if let Err(e) = editors::launch(command, &target) {
                             choice = Choice::Ask(Some(e));
                         }
                     }
-                    (Ok(choice), Some(editors::installed()))
+                    (Ok(choice), installed)
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
-                this.opening_editor = false;
-                if let Some(installed) = installed {
-                    this.editors = installed;
-                }
+                this.opening_in_editor.remove(&path);
+                this.editors = installed;
                 match choice {
                     Ok(Choice::Open(command)) => {
+                        if chosen.is_some() {
+                            this.set_editor(chosen, window, cx);
+                        }
                         let editor = editors::label(&command, &this.editors).to_string();
-                        this.set_info(format!("opened {} in {editor}", path.display()), cx);
+                        this.set_info(format!("opened in {editor}: {}", path.display()), cx);
                     }
                     Ok(Choice::Ask(problem)) => {
-                        this.ask_for_editor(path, problem, None, window, cx)
+                        this.ask_for_editor(path, problem, chosen, window, cx)
                     }
                     Err(e) => this.set_error(format!("open failed: {e}"), cx),
                 }
@@ -186,7 +208,7 @@ impl WtmApp {
         (!typed.is_empty()).then(|| typed.to_string())
     }
 
-    /// The dialog's answer: launch it first, and remember it only once it starts.
+    /// The dialog's answer.
     pub(super) fn choose_editor(
         &mut self,
         command: String,
@@ -197,52 +219,7 @@ impl WtmApp {
             return;
         };
         window.focus(&self.focus_handle);
-        if let Some(reason) = editors::terminal_only(&command) {
-            self.ask_for_editor(prompt.path, Some(reason), Some(command), window, cx);
-            return;
-        }
-        if self.opening_editor {
-            return;
-        }
-        self.opening_editor = true;
-        cx.spawn_in(window, async move |this, cx| {
-            let target = prompt.path.clone();
-            let launch_cmd = command.clone();
-            enum Outcome {
-                Opened(Vec<Editor>),
-                Failed(String),
-                NonLocal(String),
-            }
-            let outcome = cx
-                .background_spawn(async move {
-                    let _ = wtm::shell_env::wait();
-                    if let Err(e) = wtm::platform::ensure_local(&target) {
-                        return Outcome::NonLocal(e.to_string());
-                    }
-                    if let Err(e) = editors::launch(&launch_cmd, &target) {
-                        return Outcome::Failed(e);
-                    }
-                    Outcome::Opened(editors::installed())
-                })
-                .await;
-            this.update_in(cx, |this, window, cx| {
-                this.opening_editor = false;
-                match outcome {
-                    Outcome::Opened(installed) => {
-                        this.editors = installed;
-                        this.set_editor(Some(command.clone()), window, cx);
-                        let editor = editors::label(&command, &this.editors).to_string();
-                        this.set_info(format!("opened {} in {editor}", prompt.path.display()), cx);
-                    }
-                    Outcome::Failed(problem) => {
-                        this.ask_for_editor(prompt.path, Some(problem), Some(command), window, cx);
-                    }
-                    Outcome::NonLocal(e) => this.set_error(format!("open failed: {e}"), cx),
-                }
-            })
-            .ok();
-        })
-        .detach();
+        self.open_with_editor(prompt.path, Some(command), window, cx);
     }
 
     /// Tell the user once when their shell could not be read, because then a

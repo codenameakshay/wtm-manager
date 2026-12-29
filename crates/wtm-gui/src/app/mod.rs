@@ -378,9 +378,9 @@ pub struct WtmApp {
     /// The "choose an editor" dialog, mutually exclusive with `dialog` and
     /// the other overlays.
     editor_prompt: Option<EditorPrompt>,
-    /// True while an Open in Editor launch is in flight, preventing duplicate
-    /// launches from rapid Enter repeats or triple-clicks.
-    opening_editor: bool,
+    /// Worktrees whose editor is being started right now, so a repeated key
+    /// press does not start it twice.
+    opening_in_editor: HashSet<PathBuf>,
     /// Type-to-filter field shown in the list header (⌘F focuses it,
     /// Escape while it has focus clears it — see its `Changed`/`Cancel`
     /// subscription wired in `new`). Always present rather than
@@ -618,7 +618,7 @@ impl WtmApp {
             editor_input,
             _editor_sub: editor_sub,
             editor_prompt: None,
-            opening_editor: false,
+            opening_in_editor: HashSet::new(),
             filter_input,
             _filter_sub: filter_sub,
             multi_selected: BTreeSet::new(),
