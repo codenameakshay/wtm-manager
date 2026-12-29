@@ -159,7 +159,7 @@ and exits `0`; it never opens a window any more than it opens a full-screen
 UI.
 
 <p align="center">
-  <img src="assets/app.png" alt="wtm's main window: a sidebar listing three repositories (one flagged missing), a worktree list with New Worktree/Fetch/Prune…/Filter controls, four worktree rows showing dirty/merged and gone/merged status pills, and a detail panel open on the Details tab showing path, HEAD, upstream, remote, ahead/behind, and recent commits" width="840">
+  <img src="assets/app.png" alt="wtm's main window: a sidebar listing three repositories, a worktree list with New Worktree/Fetch/Prune…/Filter controls, ten worktree rows showing dirty, ahead, merged and gone status pills, and a detail panel open on the Details tab showing path, HEAD, upstream, remote, ahead/behind, and recent commits" width="840">
 </p>
 
 **Installing it.** macOS, Linux and Windows are supported.
@@ -309,7 +309,7 @@ creating, opening, removing and pruning worktrees. Name the worktree in the
 command, which skips the interactive picker.
 
 <p align="center">
-  <img src="assets/app-palette.png" alt="wtm's ⌘K command palette open over the main window, listing Worktrees (main, and other checked-out branches) and Commands (New Worktree, Remove Worktree, Prune…, Reload, Open in Editor, Open in Terminal) each with their keyboard shortcut" width="840">
+  <img src="assets/app-palette.png" alt="wtm's ⌘K command palette open over the main window, with “fetch” typed: it matches the feature/search worktree and the Fetch command, shown with its keyboard shortcut" width="840">
 </p>
 
 | Shortcut | Action |
