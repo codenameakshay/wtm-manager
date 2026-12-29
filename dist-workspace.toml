@@ -32,6 +32,9 @@ installers = ["shell", "powershell"]
 # The musl builds are static. The shell installer picks them when the system's
 # glibc is older than the one the gnu builds need (2.35).
 targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "x86_64-pc-windows-msvc"]
+# Build only the CLI. By default dist builds the whole workspace, and the
+# desktop app cannot be built with musl.
+precise-builds = true
 # Path that installers should place binaries in
 install-path = "CARGO_HOME"
 # Where to host releases
