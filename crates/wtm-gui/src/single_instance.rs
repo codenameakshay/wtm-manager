@@ -7,6 +7,10 @@
 //! random token to [`INSTANCE_FILE`] in the wtm config directory. A file left
 //! behind by a crash is harmless: nothing answers, so the next launch becomes
 //! the first process and replaces it.
+//!
+//! Two launches at the same moment can both find nobody listening. The one
+//! that wrote the file last is the one later launches reach, so the other one
+//! hands over to it before showing a window (see [`replaced`]).
 
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -91,14 +95,21 @@ pub fn listen(
 /// Stop announcing this process, so the next launch does not try to reach it.
 /// A file that another process has written since then stays.
 pub fn stop(config_dir: &Path, token: &str) {
-    let path = config_dir.join(INSTANCE_FILE);
-    let own = std::fs::read(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_slice::<Instance>(&raw).ok())
-        .is_some_and(|instance| instance.token == token);
-    if own {
-        let _ = std::fs::remove_file(path);
+    if announced_token(config_dir).is_some_and(|announced| announced == token) {
+        let _ = std::fs::remove_file(config_dir.join(INSTANCE_FILE));
     }
+}
+
+/// Whether another process has announced itself since [`listen`] returned
+/// `token`.
+pub fn replaced(config_dir: &Path, token: &str) -> bool {
+    announced_token(config_dir).is_some_and(|announced| announced != token)
+}
+
+fn announced_token(config_dir: &Path) -> Option<String> {
+    let raw = std::fs::read(config_dir.join(INSTANCE_FILE)).ok()?;
+    let instance: Instance = serde_json::from_slice(&raw).ok()?;
+    Some(instance.token)
 }
 
 fn accept(mut stream: TcpStream, token: &str) -> io::Result<Vec<PathBuf>> {
@@ -182,6 +193,25 @@ mod tests {
 
         listen(dir.path(), |_| {}).unwrap();
         assert!(hand_over(dir.path(), &[]));
+    }
+
+    #[test]
+    fn of_two_launches_at_the_same_moment_one_gives_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = mpsc::channel();
+        // Both found nobody listening, so both listen.
+        let first = listen(dir.path(), |_| {}).unwrap();
+        assert!(!replaced(dir.path(), &first));
+        let second = listen(dir.path(), move |folders| tx.send(folders).unwrap()).unwrap();
+
+        assert!(replaced(dir.path(), &first));
+        assert!(!replaced(dir.path(), &second));
+        let folder = PathBuf::from("/projects/first");
+        assert!(hand_over(dir.path(), std::slice::from_ref(&folder)));
+        assert_eq!(rx.recv_timeout(TIMEOUT).unwrap(), vec![folder]);
+
+        stop(dir.path(), &second);
+        assert!(!replaced(dir.path(), &first), "nobody to give way to");
     }
 
     #[test]

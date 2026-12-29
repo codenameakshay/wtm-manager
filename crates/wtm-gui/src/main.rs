@@ -366,6 +366,17 @@ fn main() {
         }
     });
     application.run(move |cx: &mut App| {
+        #[cfg(not(target_os = "macos"))]
+        let mut later_launches = later_launches;
+        #[cfg(not(target_os = "macos"))]
+        if let Some(later_launches) = &mut later_launches {
+            if later_launches.gave_way(folder.as_slice()) {
+                // Nothing is open yet, and gpui ignores a quit requested
+                // before its event loop runs.
+                std::process::exit(0);
+            }
+        }
+
         // Register the bundled Geist/Geist Mono faces before anything
         // paints. Failure is non-fatal (see `assets::register_fonts`) —
         // this is best-effort, not a gate on startup.
@@ -425,6 +436,23 @@ impl LaterLaunches {
                 None
             }
         }
+    }
+
+    /// When another process started at the same moment and announced itself
+    /// after this one, hand it `folders` and those of the launches that came
+    /// here, so only its window opens.
+    fn gave_way(&mut self, folders: &[PathBuf]) -> bool {
+        use futures::{FutureExt, StreamExt};
+
+        if !single_instance::replaced(&self.config_dir, &self.token)
+            || !single_instance::hand_over(&self.config_dir, folders)
+        {
+            return false;
+        }
+        while let Some(Some(folders)) = self.folders.next().now_or_never() {
+            single_instance::hand_over(&self.config_dir, &folders);
+        }
+        true
     }
 
     /// Show the window for each launch, and stop announcing it on quit.
