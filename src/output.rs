@@ -41,7 +41,20 @@ fn decide_color(mode: ColorMode, is_tty: bool, no_color: Option<&OsStr>) -> bool
     }
 }
 
-/// Render the human-readable table for `wtm list`.
+/// A borderless table.
+fn plain_table(color: bool) -> Table {
+    let mut table = Table::new();
+    table.load_preset(comfy_table::presets::NOTHING);
+    if color {
+        table.enforce_styling();
+    } else {
+        table.force_no_tty();
+    }
+    table
+}
+
+/// Render the `wtm list` table for pipes and files. Scripts read this layout,
+/// so it stays as it is; terminals get [`render_terminal_table`].
 ///
 /// Columns: NAME (branch or registry name, the main worktree marked with
 /// `*`), PATH (with `~` abbreviation), HEAD, AHEAD/BEHIND (`↑2 ↓1`, `-`
@@ -50,14 +63,8 @@ fn decide_color(mode: ColorMode, is_tty: bool, no_color: Option<&OsStr>) -> bool
 /// false the status-derived columns are omitted entirely.
 pub fn render_table(items: &[WorktreeInfo], color: bool, with_status: bool) -> String {
     let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
-    let mut table = Table::new();
-    table.load_preset(comfy_table::presets::NOTHING);
+    let mut table = plain_table(color);
     table.set_content_arrangement(ContentArrangement::Dynamic);
-    if color {
-        table.enforce_styling();
-    } else {
-        table.force_no_tty();
-    }
 
     let cols = if with_status { 5 } else { 3 };
     let mut header = Vec::with_capacity(cols);
@@ -86,6 +93,146 @@ pub fn render_table(items: &[WorktreeInfo], color: bool, with_status: bool) -> S
     }
 
     table.to_string()
+}
+
+/// The narrowest a cut name or path may get before the table overflows instead.
+const MIN_CUT_WIDTH: usize = 12;
+
+/// Render the `wtm list` table for a terminal that is `width` columns wide.
+///
+/// `*` marks `current`, the worktree the user is in, and `[main]` labels the
+/// main worktree. Every worktree stays on one line: the path is cut at the
+/// front first, then the name at the end.
+pub fn render_terminal_table(
+    items: &[WorktreeInfo],
+    current: Option<&Path>,
+    width: usize,
+    color: bool,
+    with_status: bool,
+) -> String {
+    let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+    let main_label = |info: &WorktreeInfo| if info.is_main { " [main]" } else { "" };
+    let paths: Vec<String> = items
+        .iter()
+        .map(|info| abbreviate_path(&info.path, home.as_deref()))
+        .collect();
+    let heads: Vec<Cell> = items
+        .iter()
+        .map(|info| Cell::new(info.head.as_deref().unwrap_or("-")))
+        .collect();
+    let syncs: Vec<Cell> = items.iter().map(ahead_behind_cell).collect();
+    let statuses: Vec<Cell> = items.iter().map(status_cell).collect();
+
+    let widest = |header: &str, widths: &mut dyn Iterator<Item = usize>| {
+        widths.fold(display_width(header), usize::max)
+    };
+    let cells = |header: &str, cells: &[Cell]| {
+        widest(
+            header,
+            &mut cells.iter().map(|c| display_width(&c.content())),
+        )
+    };
+    let name_width = widest(
+        "  NAME",
+        &mut items
+            .iter()
+            .map(|i| 2 + display_width(i.display_name()) + main_label(i).len()),
+    );
+    let path_width = widest("PATH", &mut paths.iter().map(|p| display_width(p)));
+
+    // Each column has one space on both sides.
+    let room = |sync_header: &str| {
+        let mut taken = 3 * 2 + cells("HEAD", &heads);
+        if with_status {
+            taken += 2 * 2 + cells(sync_header, &syncs) + cells("STATUS", &statuses);
+        }
+        width.saturating_sub(taken)
+    };
+    let mut sync_header = "AHEAD/BEHIND";
+    if name_width + path_width > room(sync_header) {
+        sync_header = "↑/↓";
+    }
+    let room = room(sync_header);
+    let path_width = path_width.min(room.saturating_sub(name_width).max(MIN_CUT_WIDTH));
+    let name_width = name_width.min(room.saturating_sub(path_width).max(MIN_CUT_WIDTH));
+
+    let mut table = plain_table(color);
+    table.set_content_arrangement(ContentArrangement::Disabled);
+    let mut header = vec!["  NAME", "PATH", "HEAD"];
+    if with_status {
+        header.extend([sync_header, "STATUS"]);
+    }
+    table.set_header(header);
+
+    let columns = paths.iter().zip(heads).zip(syncs).zip(statuses);
+    for (info, (((path, head), sync), status)) in items.iter().zip(columns) {
+        let is_current = current == Some(info.path.as_path());
+        let label = main_label(info);
+        let mut name = Cell::new(format!(
+            "{}{}{label}",
+            if is_current { "* " } else { "  " },
+            cut_end(
+                info.display_name(),
+                name_width.saturating_sub(2 + label.len())
+            ),
+        ));
+        if is_current {
+            name = name.fg(Color::Green);
+        }
+        let mut row = vec![name, Cell::new(cut_start(path, path_width)), head];
+        if with_status {
+            row.extend([sync, status]);
+        }
+        table.add_row(row);
+    }
+    table.to_string()
+}
+
+/// Print [`render_terminal_table`] at the terminal's current width.
+pub fn print_terminal_table(
+    items: &[WorktreeInfo],
+    current: Option<&Path>,
+    color: bool,
+    with_status: bool,
+) {
+    let width = crossterm::terminal::size().map_or(80, |(columns, _)| usize::from(columns));
+    let rendered = render_terminal_table(items, current, width, color, with_status);
+    let _ = writeln!(io::stdout().lock(), "{rendered}");
+}
+
+/// How many terminal columns `text` takes.
+pub(crate) fn display_width(text: &str) -> usize {
+    ratatui::text::Span::raw(text).width()
+}
+
+/// `text` in at most `max` columns, with `…` in place of a cut end.
+pub(crate) fn cut_end(text: &str, max: usize) -> String {
+    if display_width(text) <= max {
+        return text.to_string();
+    }
+    let mut kept = text.to_string();
+    while !kept.is_empty() && display_width(&kept) + 1 > max {
+        kept.pop();
+    }
+    kept + "…"
+}
+
+/// `path` in at most `max` columns, with `…` in place of a cut front. Cuts at
+/// a folder boundary when the last folder fits.
+pub(crate) fn cut_start(path: &str, max: usize) -> String {
+    if display_width(path) <= max {
+        return path.to_string();
+    }
+    let mut kept = path;
+    while !kept.is_empty() && display_width(kept) + 1 > max {
+        kept = &kept[kept.chars().next().map_or(0, char::len_utf8)..];
+    }
+    if let Some(boundary) = kept.find(std::path::MAIN_SEPARATOR) {
+        if boundary + 1 < kept.len() {
+            kept = &kept[boundary..];
+        }
+    }
+    format!("…{kept}")
 }
 
 /// Write the rendered human-readable table to stdout via a locked buffered
@@ -350,6 +497,66 @@ mod tests {
         dirty.status = Some(status(true, None, None, false, false));
         let rendered = render_table(&[dirty], true, true);
         assert!(rendered.contains('\u{1b}'));
+    }
+
+    /// Worktrees with the long names and paths that used to wrap.
+    fn long_list() -> Vec<WorktreeInfo> {
+        let mut main = info("main", Some("main"), true);
+        main.status = Some(status(false, Some(0), Some(0), false, false));
+        let mut long = info(
+            "billing",
+            Some("feature/customer-billing-portal-with-invoices"),
+            false,
+        );
+        long.path = PathBuf::from("/work/company/my-project-worktrees/feature/billing");
+        long.status = Some(status(true, Some(12), Some(3), false, true));
+        let mut short = info("w2", Some("w2"), false);
+        short.path = PathBuf::from("/work/company/my-project-worktrees/w2");
+        short.status = Some(status(false, None, None, false, true));
+        vec![main, long, short]
+    }
+
+    #[test]
+    fn terminal_table_keeps_each_worktree_on_one_line() {
+        let items = long_list();
+        for width in [80, 100, 200] {
+            for with_status in [true, false] {
+                let table = render_terminal_table(&items, None, width, false, with_status);
+                assert_eq!(table.lines().count(), 4, "{width}:\n{table}");
+                for line in table.lines() {
+                    assert!(display_width(line) <= width, "{width}:\n{table}");
+                }
+                assert!(table.contains("w2"), "{width}:\n{table}");
+            }
+        }
+        for width in [0, 1, 20, 40] {
+            render_terminal_table(&items, None, width, false, true);
+        }
+    }
+
+    #[test]
+    fn terminal_table_marks_the_current_worktree_and_labels_main() {
+        let items = long_list();
+        let table = render_terminal_table(&items, Some(&items[2].path), 200, false, true);
+        let marked: Vec<&str> = table.lines().filter(|l| l.contains('*')).collect();
+        assert_eq!(marked.len(), 1, "{table}");
+        assert!(marked[0].trim_start().starts_with("* w2 "), "{table}");
+        assert!(table.contains("  main [main] "), "{table}");
+        assert!(table.contains(&*items[1].path.to_string_lossy()), "{table}");
+        assert!(table.contains("AHEAD/BEHIND"), "{table}");
+    }
+
+    #[test]
+    fn cuts_fit_and_keep_the_useful_end() {
+        let sep = std::path::MAIN_SEPARATOR;
+        let path = ["~", "code", "my-project-worktrees", "w2"].join(&sep.to_string());
+        assert_eq!(cut_start(&path, 100), path);
+        assert_eq!(cut_start(&path, 10), format!("…{sep}w2"));
+        assert_eq!(cut_start("a-very-long-folder", 7), "…folder");
+        assert_eq!(cut_end("feature/login", 100), "feature/login");
+        assert_eq!(cut_end("feature/login", 8), "feature…");
+        assert_eq!(cut_end("日本語ブランチ", 7), "日本語…");
+        assert_eq!(cut_start("日本語ブランチ", 7), "…ランチ");
     }
 
     #[test]

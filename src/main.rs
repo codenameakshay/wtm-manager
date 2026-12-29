@@ -7,6 +7,7 @@ use std::ffi::OsString;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 
+use clap::error::{ContextKind, ContextValue};
 use clap::Parser;
 use owo_colors::OwoColorize;
 
@@ -28,7 +29,7 @@ fn main() {
             return;
         }
         Some(FastPath::Cli(cli)) => cli,
-        None => Cli::parse_from(args),
+        None => Cli::try_parse_from(args).unwrap_or_else(|err| without_delete_tips(err).exit()),
     };
 
     if let Err(err) = wtm::commands::dispatch(&cli) {
@@ -42,7 +43,41 @@ fn main() {
         } else {
             eprintln!("{message}");
         }
+        if matches!(err, wtm::error::Error::RepoNotFound(_)) {
+            eprintln!("{}", no_repo_hint(&cli));
+        }
         std::process::exit(1);
+    }
+}
+
+/// Drop the commands that delete worktrees from clap's "similar subcommand"
+/// tips. Clap compares spelling only, so `wtm upgrade` would suggest `prune`.
+fn without_delete_tips(mut err: clap::Error) -> clap::Error {
+    const DELETES: [&str; 4] = ["remove", "rm", "prune", "clean"];
+    let names = match err.remove(ContextKind::SuggestedSubcommand) {
+        Some(ContextValue::String(name)) => vec![name],
+        Some(ContextValue::Strings(names)) => names,
+        _ => return err,
+    };
+    let names: Vec<String> = names
+        .into_iter()
+        .filter(|name| !DELETES.contains(&name.as_str()))
+        .collect();
+    if !names.is_empty() {
+        err.insert(
+            ContextKind::SuggestedSubcommand,
+            ContextValue::Strings(names),
+        );
+    }
+    err
+}
+
+/// What to do after "not inside a git repository".
+fn no_repo_hint(cli: &Cli) -> &'static str {
+    if cli.global.repo.is_some() {
+        "hint: `-C` needs a folder inside a git repository, for example `-C ~/code/my-app`"
+    } else {
+        "hint: go to one of your projects first, for example `cd ~/code/my-app`, then run `wtm` again"
     }
 }
 

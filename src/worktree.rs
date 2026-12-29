@@ -40,6 +40,18 @@ use crate::gitfast::{from_git2_oid, to_git2_oid, Oid20};
 use crate::model::{WorktreeInfo, WorktreeStatus};
 use crate::repo::RepoContext;
 
+/// Put the main worktree first, then the most recently committed ones. Entries
+/// without a known commit time go last.
+pub fn sort_by_recent(items: &mut [WorktreeInfo]) {
+    items.sort_by_cached_key(|info| {
+        (
+            !info.is_main,
+            std::cmp::Reverse(info.head_time),
+            info.display_name().to_lowercase(),
+        )
+    });
+}
+
 /// Options for listing.
 #[derive(Debug, Clone, Default)]
 pub struct ListOptions {
@@ -530,8 +542,9 @@ impl From<WorktreeInfo> for LightWorktree {
 /// 3. unique substring of `display_name()` (branch name, or registry name
 ///    when detached — deliberately ignoring hidden registry ids).
 ///
-/// Unknown names return [`Error::WorktreeNotFound`]. Ambiguous substring
-/// matches return [`Error::WorktreeAmbiguous`].
+/// Unknown names return [`Error::WorktreeNotFound`], or
+/// [`Error::BranchWithoutWorktree`] when a local branch has that name.
+/// Ambiguous substring matches return [`Error::WorktreeAmbiguous`].
 pub fn find_light(ctx: &RepoContext, name: &str) -> Result<LightWorktree> {
     // Tier 1 (O(1)): exact registry name `"main"`.
     if name == "main" {
@@ -651,6 +664,7 @@ pub fn find_light(ctx: &RepoContext, name: &str) -> Result<LightWorktree> {
                 ))
             }
         }
+        [] if has_local_branch(ctx, name) => Err(Error::BranchWithoutWorktree(name.to_string())),
         [] => Err(Error::WorktreeNotFound(name.to_string())),
         many => {
             let candidates = many
@@ -664,6 +678,11 @@ pub fn find_light(ctx: &RepoContext, name: &str) -> Result<LightWorktree> {
             })
         }
     }
+}
+
+fn has_local_branch(ctx: &RepoContext, name: &str) -> bool {
+    ctx.open_main()
+        .is_ok_and(|repo| repo.find_branch(name, git2::BranchType::Local).is_ok())
 }
 
 /// Resolve `<name>` to a worktree: exact match on registry name, then branch

@@ -16,6 +16,9 @@ pub enum Error {
     #[error("no worktree or branch named '{0}' was found")]
     WorktreeNotFound(String),
 
+    #[error("branch '{0}' has no worktree yet; create one with `wtm add {0} --cd`")]
+    BranchWithoutWorktree(String),
+
     #[error("no worktree or branch named '{name}' was found (ambiguous: matches {candidates})")]
     WorktreeAmbiguous { name: String, candidates: String },
 
