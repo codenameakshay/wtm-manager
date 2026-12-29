@@ -138,6 +138,17 @@ impl WtmApp {
         self.settings_config_paths = settings::ConfigPathsStatus::probe(self.active.as_ref());
         self.settings_open = true;
         cx.notify();
+        cx.spawn(async move |this, cx| {
+            let newer = cx
+                .background_spawn(async { wtm::update::refresh_blocking() })
+                .await;
+            this.update(cx, |this, cx| {
+                this.newer_version = newer;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     // -------------------------------------------------------------

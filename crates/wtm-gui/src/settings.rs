@@ -42,6 +42,7 @@ use std::path::PathBuf;
 
 use gpui::prelude::*;
 use gpui::{div, px, AnyElement, Context, Entity, ScrollHandle, SharedString};
+use wtm::update::{self, Version};
 
 use crate::app::WtmApp;
 use crate::data::OpenRepo;
@@ -94,6 +95,7 @@ pub fn render(
     prefs: &Prefs,
     repo: Option<&OpenRepo>,
     config_paths: &ConfigPathsStatus,
+    newer_version: Option<Version>,
     terminal_input: Entity<TextInput>,
     scroll: &ScrollHandle,
     theme: &Theme,
@@ -123,6 +125,8 @@ pub fn render(
                 .max_h(px(480.0))
                 .overflow_y_scroll()
                 .track_scroll(scroll)
+                .child(render_version_section(newer_version, theme))
+                .child(ui::divider(theme))
                 .child(render_appearance_section(prefs.appearance, theme, cx))
                 .child(ui::divider(theme))
                 .child(render_terminal_section(terminal_input, theme))
@@ -147,6 +151,44 @@ pub fn render(
         .child(body);
 
     crate::app::present_modal("settings-dialog", card, cx)
+}
+
+// ---------------------------------------------------------------------
+// Version
+// ---------------------------------------------------------------------
+
+fn render_version_section(newer: Option<Version>, theme: &Theme) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(SPACE_8))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(SPACE_2))
+                .child(
+                    div()
+                        .text_size(px(TEXT_SM))
+                        .text_color(theme.text)
+                        .child(format!("wtm {}", update::current())),
+                )
+                .when_some(newer, |this, newer| {
+                    this.child(
+                        div()
+                            .text_size(px(TEXT_XS))
+                            .text_color(theme.text_muted)
+                            .child(format!("New version available: {newer}")),
+                    )
+                }),
+        )
+        .when(newer.is_some(), |this| {
+            this.child(
+                ui::button("get-new-version", "Get It", ButtonVariant::Secondary, theme)
+                    .on_click(|_, _, cx| cx.open_url(update::RELEASES_URL)),
+            )
+        })
 }
 
 // ---------------------------------------------------------------------
@@ -244,6 +286,12 @@ fn render_config_section(
             theme,
         )),
         Some(repo) => section
+            .children(
+                repo.config
+                    .problems
+                    .iter()
+                    .map(|problem| ui::inline_error(problem.to_string(), theme)),
+            )
             .child(config_row(
                 "Path template",
                 repo.config.path_template.clone(),

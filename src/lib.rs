@@ -27,4 +27,5 @@ pub mod template;
 #[cfg(test)]
 pub(crate) mod testgit;
 pub mod tui;
+pub mod update;
 pub mod worktree;

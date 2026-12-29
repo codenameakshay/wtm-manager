@@ -455,6 +455,7 @@ pub enum CommandId {
     ShowChangesTab,
     RunCommand,
     OpenRemote,
+    CopyTeammateSetup,
 }
 
 #[derive(Clone, Copy)]
@@ -602,6 +603,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         // fixed, always-on global shortcut.
         shortcut: "",
         icon: icons::OPEN_EXTERNAL,
+    },
+    CommandSpec {
+        id: CommandId::CopyTeammateSetup,
+        label: "Copy Setup for a Teammate",
+        shortcut: "",
+        icon: icons::COPY,
     },
 ];
 

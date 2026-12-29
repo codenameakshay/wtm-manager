@@ -47,6 +47,8 @@ impl EnvGuard {
         let previous = std::env::var_os("WTM_CONFIG_DIR");
         let previous_ssh = std::env::var_os("WTM_SSH");
         std::env::set_var("WTM_CONFIG_DIR", dir);
+        // Opening Settings must not reach the network from a test.
+        std::env::set_var("WTM_NO_UPDATE_CHECK", "1");
         EnvGuard {
             previous,
             previous_ssh,
@@ -144,7 +146,7 @@ fn git_with_date(dir: &Path, args: &[&str], epoch_secs: i64) -> String {
 /// [`Fixture::add_worktree`] grows additional linked worktrees (each
 /// trivially merged into `main`, since they start from its current tip)
 /// for tests that need more than this baseline.
-struct Fixture {
+pub(super) struct Fixture {
     _tmp: TempDir,
     _env: EnvGuard,
     base: PathBuf,
@@ -152,7 +154,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let tmp = TempDir::new().expect("create tempdir");
         // Canonicalize up front so every derived path compares equal on
         // macOS (/tmp vs /private/tmp) — same reasoning as the root crate's
@@ -189,7 +191,7 @@ impl Fixture {
         fx
     }
 
-    fn root(&self) -> &Path {
+    pub(super) fn root(&self) -> &Path {
         &self.root
     }
 
@@ -204,7 +206,7 @@ impl Fixture {
     /// Add a linked worktree on a brand new branch, from `main`'s current
     /// tip — trivially merged into it (identical commit), and clean until
     /// the caller writes something into it.
-    fn add_worktree(&self, branch: &str) -> PathBuf {
+    pub(super) fn add_worktree(&self, branch: &str) -> PathBuf {
         let path = self.worktree_path(branch);
         git(
             &self.root,
@@ -258,7 +260,7 @@ impl Fixture {
         path
     }
 
-    fn branch_exists(&self, name: &str) -> bool {
+    pub(super) fn branch_exists(&self, name: &str) -> bool {
         !git(&self.root, &["branch", "--list", name]).is_empty()
     }
 
@@ -279,7 +281,7 @@ impl Fixture {
 
     /// Open this fixture's repository the same way `main.rs`/the sidebar
     /// does.
-    fn open(&self) -> OpenRepo {
+    pub(super) fn open(&self) -> OpenRepo {
         data::open_repo(&self.root).expect("open fixture repo")
     }
 
@@ -309,7 +311,7 @@ impl Fixture {
     /// remote script on stdin, so [`LOCAL_SSH`] makes this fixture's scratch
     /// space the "host". `_env` restores the variable; its lock is already
     /// held and not reentrant.
-    fn fake_ssh(&self, body: &str) -> PathBuf {
+    pub(super) fn fake_ssh(&self, body: &str) -> PathBuf {
         use std::sync::atomic::{AtomicUsize, Ordering};
         // A fresh file per call, never one a finished scan just executed.
         static SCRIPTS: AtomicUsize = AtomicUsize::new(0);
@@ -348,7 +350,7 @@ impl Fixture {
 
     /// A saved-host value whose only root is this fixture's scratch space,
     /// never the real home directory.
-    fn host(&self) -> Host {
+    pub(super) fn host(&self) -> Host {
         Host::new(
             "box",
             "box-alias",
@@ -361,7 +363,7 @@ impl Fixture {
 /// [`open_app_with_prefs`] with `Prefs::default()` — every test that
 /// doesn't care what preferences the app starts with (nearly all of them)
 /// uses this instead.
-fn open_app(
+pub(super) fn open_app(
     cx: &mut TestAppContext,
     initial: Option<OpenRepo>,
 ) -> (Entity<WtmApp>, &mut VisualTestContext) {
@@ -2818,10 +2820,11 @@ fn remove_missing_repos_via_palette_names_and_removes_the_entry(cx: &mut TestApp
 
 /// Stands in for `ssh <host> sh -s`: runs the piped script locally, with the
 /// same hermetic git config as `git` above.
-const LOCAL_SSH: &str = "export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+pub(super) const LOCAL_SSH: &str =
+    "export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
                          GIT_CONFIG_NOSYSTEM=1\nexec sh -s";
 
-fn shown_host(app: &WtmApp) -> &HostView {
+pub(super) fn shown_host(app: &WtmApp) -> &HostView {
     app.host.as_ref().expect("a host must be shown")
 }
 
@@ -3199,9 +3202,8 @@ fn host_view_keys_inert_and_ssh_failure_shown(cx: &mut TestAppContext) {
         assert!(!shown.scanning);
         let error = shown.error.as_deref().expect("the ssh failure is shown");
         assert!(
-            error.starts_with(
-                "box: Permission denied (publickey). (wtm connects with BatchMode=yes"
-            ),
+            error.starts_with("box: Permission denied (publickey).\nNext step: ")
+                && error.contains("ssh-copy-id box-alias"),
             "{error}"
         );
         assert_eq!(

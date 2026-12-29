@@ -28,7 +28,7 @@ fn main() {
             return;
         }
         Some(FastPath::Cli(cli)) => cli,
-        None => Cli::parse_from(args),
+        None => Cli::parse_from(&args),
     };
 
     if let Err(err) = wtm::commands::dispatch(&cli) {
@@ -43,6 +43,13 @@ fn main() {
             eprintln!("{message}");
         }
         std::process::exit(1);
+    }
+
+    if !matches!(
+        cli.command,
+        Some(Command::Upgrade | Command::Init(_) | Command::Completions(_))
+    ) {
+        wtm::update::after_command(&args, cli.global.quiet);
     }
 }
 

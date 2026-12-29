@@ -86,7 +86,10 @@ pub fn run(global: &GlobalArgs) -> Result<()> {
     }
 
     let ctx = repo::discover(global.repo.as_deref())?;
-    let config = config::load(&ctx.main_root)?;
+    let config = config::load(&ctx);
+    for problem in &config.problems {
+        eprintln!("warning: {problem}");
+    }
 
     // Fast first paint: list without status before the terminal is even
     // entered, then kick off the full-status load in the background.
@@ -101,6 +104,14 @@ pub fn run(global: &GlobalArgs) -> Result<()> {
         config.default_base.clone(),
         config.prune.protected_branches.clone(),
     );
+    app.delete_blocked = config
+        .require_protected_branches()
+        .err()
+        .map(|e| e.to_string());
+    app.message = config.problems.first().map(|problem| app::Message {
+        text: problem.to_string(),
+        error: true,
+    });
     let mut pending = app.update(Msg::RowsLoaded {
         generation: 0,
         rows,

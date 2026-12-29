@@ -13,7 +13,9 @@ pub mod open;
 pub mod path;
 pub mod prune;
 pub mod remove;
+pub mod share;
 pub mod switch;
+pub mod upgrade;
 
 use std::io::{IsTerminal, Write};
 
@@ -42,6 +44,8 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
         Command::Tui => crate::tui::run(&cli.global),
         Command::Init(args) => init::run(args, &cli.global),
         Command::Completions(args) => completions::run(args, &cli.global),
+        Command::Upgrade => upgrade::run(&cli.global),
+        Command::Share => share::run(&cli.global),
         Command::Config(args) => config_cmd::run(args, &cli.global),
         Command::Host(args) => host::run(args, &cli.global),
     }
@@ -93,10 +97,26 @@ fn launch_app(global: &GlobalArgs) -> Result<()> {
 }
 
 /// Resolve the repository context (honoring `-C/--repo`) and load the layered
-/// configuration for it. Shared by every command that needs both.
+/// configuration for it, warning about entries that were skipped. Shared by
+/// every command that needs both.
 pub(crate) fn prepare(global: &GlobalArgs) -> Result<(RepoContext, Config)> {
+    prepare_checked(global, |_| Ok(()))
+}
+
+/// [`prepare`] for a command that must stop when `check` says a setting it
+/// depends on was skipped.
+pub(crate) fn prepare_checked(
+    global: &GlobalArgs,
+    check: impl Fn(&Config) -> Result<()>,
+) -> Result<(RepoContext, Config)> {
     let ctx = repo::discover(global.repo.as_deref())?;
-    let config = config::load(&ctx.main_root)?;
+    let config = config::load(&ctx);
+    check(&config)?;
+    if !global.quiet {
+        for problem in &config.problems {
+            eprintln!("warning: {problem}");
+        }
+    }
     Ok((ctx, config))
 }
 

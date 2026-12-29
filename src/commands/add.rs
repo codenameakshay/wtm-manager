@@ -236,7 +236,7 @@ fn remote_upstream_shorthand(reference: Option<&git2::Reference<'_>>) -> Option<
 
 /// Create a worktree for `args.branch`, creating the branch when needed.
 pub fn run(args: &AddArgs, global: &GlobalArgs) -> Result<()> {
-    let (ctx, config) = super::prepare(global)?;
+    let (ctx, config) = super::prepare_checked(global, Config::require_creation_settings)?;
 
     let branch = args.branch.as_deref().unwrap_or("");
     let json = args.json;
@@ -320,6 +320,7 @@ pub fn create_streaming(
 /// add` fallback), and the success announcement. Returns [`CreateOutcome`]
 /// (the destination exists after success even if subsequent setup fails).
 fn create_core(ctx: &RepoContext, config: &Config, req: &CreateRequest) -> Result<CreateOutcome> {
+    config.require_creation_settings()?;
     if req.unique && req.detach {
         return Err(Error::Other(
             "--unique and --detach cannot be combined".into(),

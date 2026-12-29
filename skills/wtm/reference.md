@@ -220,7 +220,14 @@ wtm completions fish > ~/.config/fish/completions/wtm.fish
 the repo-level config paths, each annotated with whether it exists.
 
 `wtm config init` scaffolds a fully commented `.worktree.toml` at the repo
-root (errors if one already exists).
+root (errors if one already exists) and lists `.worktree.local.toml` in
+`.git/info/exclude`.
+
+### `wtm upgrade` / `wtm share`
+
+`wtm upgrade` (alias `update`) prints how to update for the way wtm was
+installed; it changes nothing. `wtm share` prints a short setup text for a
+teammate, and copies it when stdout is a terminal.
 
 ### `wtm host`
 
@@ -354,8 +361,8 @@ same rules as `wtm list`, with one difference: `default_base` is not read
 from the host, so merged is checked against `origin/HEAD`, `origin/main`,
 `origin/master`, then `HEAD`. `protected_branches` come from the local
 global config merged with each repository's `.worktree.toml` and
-`.worktree.local.toml` on the host. A scan fails if one of those files
-does not parse. Removal always goes through `git worktree remove` (git
+`.worktree.local.toml` on the host. If a mistake in one of those files may
+hide them, `scan` warns and `prune` and `rm --with-branch` fail. Removal always goes through `git worktree remove` (git
 refuses a dirty worktree without `--force` and never deletes a directory
 it doesn't manage), followed by `git worktree prune`. A worktree the scan
 saw as missing is force-removed only if its directory is still gone. A
@@ -376,8 +383,17 @@ replaced wholesale by whichever layer last sets them, not merged):
 2. `~/.config/wtm/config.toml` (global; honors `$WTM_CONFIG_DIR` and
    `$XDG_CONFIG_HOME/wtm`; on Windows `%USERPROFILE%\.config\wtm\config.toml`)
 3. `<repo>/.worktree.toml` (checked in, shared with the team)
-4. `<repo>/.worktree.local.toml` (git-ignored, machine-local)
+4. `<repo>/.worktree.local.toml` (machine-local; wtm lists it in
+   `.git/info/exclude`)
 5. Command-line flags
+
+An entry wtm can't use is skipped with a `warning:` on stderr naming the file
+and line; stdout stays clean. `remove`, `prune`, `host prune` and
+`host rm --with-branch` exit 1 when that entry may have held
+`protected_branches` (an unknown name counts), and `add` exits 1 when
+`path_template`, `default_base` or `[setup]` has an unreadable value.
+`editor` and `setup.commands` are always ignored in `.worktree.toml`, and in a
+`.worktree.local.toml` that is committed to git.
 
 Keys (all optional):
 
@@ -396,6 +412,10 @@ default_base = "origin/main"
 
 # Editor for `wtm open`. Resolution at use time: config > $VISUAL > $EDITOR.
 editor = "code"
+
+# Look for a new wtm version once a day (terminal use only). Global config
+# only; `WTM_NO_UPDATE_CHECK=1` also turns it off.
+update_check = true
 
 [setup]
 # Shell commands run via `sh -c`, in cwd = new worktree, right after

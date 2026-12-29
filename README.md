@@ -599,7 +599,19 @@ repo, the repo-level config paths, each annotated with whether it currently
 exists.
 
 `wtm config init` scaffolds a fully commented `.worktree.toml` at the repo
-root (errors if one already exists) — see [Configuration](#configuration).
+root (errors if one already exists) and adds `.worktree.local.toml` to
+`.git/info/exclude` — see [Configuration](#configuration).
+
+### `wtm upgrade` (alias: `update`)
+
+Print how to update wtm for the way it was installed. It changes nothing
+itself. See [New versions](#new-versions).
+
+### `wtm share`
+
+Print, and on a terminal also copy, a short text for a teammate: the site
+link, the install line for each system, and the shell setup line. The app
+has the same thing in its command palette, **Copy Setup for a Teammate**.
 
 ### `wtm host`
 
@@ -610,7 +622,8 @@ key- or agent-based ssh login (run `ssh <destination>` once yourself first
 so the host is in `known_hosts`).
 
 - `wtm host add <name> <destination>` — save a host (`--root <path>`,
-  repeatable; default: the remote home directory).
+  repeatable; default: the remote home directory), then test the connection.
+  If that fails, the host stays saved and wtm says what to do next.
 - `wtm host list` (alias `ls`) — list saved hosts.
 - `wtm host forget <name>` — forget a saved host.
 - `wtm host scan <name>` — list its repositories and worktrees, with disk
@@ -643,7 +656,8 @@ Layering order (later wins):
 2. `~/.config/wtm/config.toml` (global; honors `$WTM_CONFIG_DIR` and
    `$XDG_CONFIG_HOME/wtm` — see `wtm config path`)
 3. `<repo>/.worktree.toml` (checked in, shared with your team)
-4. `<repo>/.worktree.local.toml` (git-ignored, machine-local overrides)
+4. `<repo>/.worktree.local.toml` (machine-local overrides; wtm lists it in
+   `.git/info/exclude`, so git ignores it without a commit)
 5. Command-line flags
 
 Run `wtm config init` to scaffold a starter `.worktree.toml`, or write one by
@@ -692,10 +706,12 @@ mode = "symlink"
 protected_branches = ["main", "master", "develop"]
 ```
 
-Executable values (`editor` and setup commands) are deliberately rejected in
-the checked-in `.worktree.toml`: cloning or checking out a repository must not
-grant it code execution on your machine. Put trusted, machine-local values in
-`.worktree.local.toml` (and git-ignore it) or the global config instead:
+Executable values (`editor` and setup commands) in the checked-in
+`.worktree.toml` are ignored with a warning: cloning or checking out a
+repository must not grant it code execution on your machine. The same goes
+for a `.worktree.local.toml` that is committed to git. Put trusted,
+machine-local values in an uncommitted `.worktree.local.toml` or the global
+config instead:
 
 ```toml
 # .worktree.local.toml
@@ -703,6 +719,35 @@ editor = "code --wait"
 
 [setup]
 commands = ["npm install"]
+```
+
+### Mistakes in a config file
+
+An entry wtm can't use is skipped with a warning that names the file and
+line, so a typo in a shared file doesn't stop the team. Two kinds of command
+stop instead of guessing:
+
+- `wtm remove`, `wtm prune`, `wtm host prune` and `wtm host rm --with-branch`
+  stop when the skipped entry may have held `protected_branches`. A misspelled
+  or unknown name counts.
+- `wtm add` stops when `path_template`, `default_base` or `[setup]` has a
+  value it can't read.
+
+### New versions
+
+Once a day, a command you run in a terminal starts a background request for
+the public
+[latest release](https://github.com/codenameakshay/wtm-manager/releases/latest).
+It uses `curl`, sends nothing about you, and never holds up the command.
+When there is a newer version, wtm prints one line, at most once a week. The
+app shows it at the top of Settings. Nothing is checked or printed in a pipe,
+in CI, with `--json` or with `--quiet`.
+
+To turn it off, set `WTM_NO_UPDATE_CHECK=1`, or put this in the global
+config (a repository's own config can't change it):
+
+```toml
+update_check = false
 ```
 
 ## Windows

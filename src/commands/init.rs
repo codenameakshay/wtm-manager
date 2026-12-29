@@ -29,7 +29,7 @@ const WRAPPER: &str = r#"wtm() {
     esac
   done
   case "$_wtm_cmd" in
-    list|ls|path|remove|rm|prune|clean|fetch|host|config|open|app|gui|init|completions|help|-h|--help|-V|--version)
+    list|ls|path|remove|rm|prune|clean|fetch|host|config|open|app|gui|init|completions|upgrade|update|share|help|-h|--help|-V|--version)
       command wtm "$@"
       return $?
       ;;
@@ -92,7 +92,7 @@ const POWERSHELL_WRAPPER: &str = r#"function wtm {
     if ($wtmArg -cin '-h', '--help', '-V', '--version' -or -not $wtmArg.StartsWith('-')) { $wtmCmd = $wtmArg }
     break
   }
-  if ($wtmCmd -cin 'list', 'ls', 'path', 'remove', 'rm', 'prune', 'clean', 'fetch', 'host', 'config', 'open', 'app', 'gui', 'init', 'completions', 'help', '-h', '--help', '-V', '--version') {
+  if ($wtmCmd -cin 'list', 'ls', 'path', 'remove', 'rm', 'prune', 'clean', 'fetch', 'host', 'config', 'open', 'app', 'gui', 'init', 'completions', 'upgrade', 'update', 'share', 'help', '-h', '--help', '-V', '--version') {
     & $wtmExe @args
     return
   }

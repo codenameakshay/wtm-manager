@@ -665,7 +665,7 @@ fn no_setup_skips_copy_and_commands() {
 }
 
 #[test]
-fn shared_repo_setup_commands_are_rejected_with_actionable_error() {
+fn shared_repo_setup_commands_never_run_and_do_not_stop_the_team() {
     let repo = TestRepo::new();
     repo.write_repo_config(
         r#"
@@ -674,15 +674,130 @@ commands = ["touch should-not-run"]
 "#,
     );
 
+    repo.wtm().args(["add", "feat"]).assert().success().stderr(
+        predicate::str::contains(".worktree.toml line 3")
+            .and(predicate::str::contains("setup.commands"))
+            .and(predicate::str::contains(".worktree.local.toml")),
+    );
+    let wt = repo.default_worktree_path("feat");
+    assert!(wt.is_dir());
+    assert!(!wt.join("should-not-run").exists());
+}
+
+#[test]
+fn a_committed_local_config_never_runs_its_commands() {
+    let repo = TestRepo::new();
+    repo.commit_file(
+        ".worktree.local.toml",
+        "editor = \"touch editor-ran\"\n[setup]\ncommands = [\"touch setup-ran\"]\n",
+    );
     repo.wtm()
-        .args(["add", "blocked"])
+        .args(["add", "feat"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("git rm --cached"));
+    assert!(!repo
+        .default_worktree_path("feat")
+        .join("setup-ran")
+        .exists());
+    repo.wtm().args(["open", "feat"]).assert().failure();
+}
+
+#[test]
+fn a_config_typo_warns_when_reading_and_keeps_stdout_clean() {
+    let repo = TestRepo::new();
+    for contents in [
+        "path_templat = \"x\"\n",
+        "editor = \"vim\"\n",
+        "not toml [[[\n",
+    ] {
+        repo.write_repo_config(contents);
+        let assert = repo
+            .wtm()
+            .args(["list", "--json"])
+            .assert()
+            .success()
+            .stderr(predicate::str::contains(".worktree.toml line 1"));
+        let rows: serde_json::Value =
+            serde_json::from_str(&common::stdout_str(&assert)).expect("only JSON on stdout");
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+
+        repo.wtm()
+            .args(["list", "--quiet"])
+            .assert()
+            .success()
+            .stderr(predicate::str::is_empty());
+        repo.wtm().arg("path").assert().success();
+        repo.wtm().args(["switch", "main"]).assert().success();
+    }
+}
+
+#[test]
+fn deleting_stops_when_the_protected_branches_can_not_be_read() {
+    let repo = TestRepo::new();
+    repo.wtm().args(["add", "release"]).assert().success();
+    let wt = repo.default_worktree_path("release");
+    let release_exists = || {
+        repo.git(repo.root(), &["branch", "--list", "release"])
+            .contains("release")
+    };
+
+    for contents in [
+        "[prune]\nprotected_branches = \"release\"\n",
+        "[prune]\nprotected_branch = [\"release\"]\n",
+        "[prune\nprotected_branches = [\"release\"]\n",
+    ] {
+        repo.write_repo_config(contents);
+        for args in [
+            &["prune", "--merged"][..],
+            &["prune", "--merged", "--force", "--json"],
+            &["prune", "--merged", "--dry-run"],
+            &["prune"],
+            &["remove", "release", "--with-branch"],
+            &["remove", "release"],
+        ] {
+            repo.wtm().args(args).assert().failure().stderr(
+                predicate::str::contains("nothing was deleted")
+                    .and(predicate::str::contains(".worktree.toml line")),
+            );
+            assert!(wt.is_dir() && release_exists(), "{contents} {args:?}");
+        }
+    }
+
+    repo.write_repo_config("editor = \"vim\"\n");
+    repo.wtm().args(["remove", "release"]).assert().success();
+    assert!(!wt.exists());
+}
+
+#[test]
+fn creating_stops_when_the_place_for_it_can_not_be_read() {
+    let repo = TestRepo::new();
+    repo.write_repo_config("path_template = 3\n");
+    repo.wtm()
+        .args(["add", "feat"])
         .assert()
         .failure()
-        .stderr(
-            predicate::str::contains(".worktree.toml")
-                .and(predicate::str::contains("setup.commands"))
-                .and(predicate::str::contains(".worktree.local.toml")),
-        );
+        .stderr(predicate::str::contains("nothing was created"));
+    assert!(!repo.default_worktree_path("feat").exists());
+}
+
+#[test]
+fn a_local_config_never_shows_up_in_git_status() {
+    let repo = TestRepo::new();
+    repo.wtm().args(["add", "feat"]).assert().success();
+    let wt = repo.default_worktree_path("feat");
+    std::fs::write(
+        repo.root().join(".worktree.local.toml"),
+        "editor = \"vim\"\n",
+    )
+    .unwrap();
+
+    repo.wtm_in(&wt)
+        .args(["list", "--json"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"dirty\": true").not());
+    assert_eq!(repo.git(repo.root(), &["status", "--porcelain"]), "");
 }
 
 // ---------------------------------------------------------------------------
@@ -694,6 +809,12 @@ fn config_init_scaffolds_and_refuses_rerun() {
     let repo = TestRepo::new();
 
     repo.wtm().args(["config", "init"]).assert().success();
+    std::fs::write(repo.root().join(".worktree.local.toml"), "").unwrap();
+    assert_eq!(
+        repo.git(repo.root(), &["status", "--porcelain"]).trim(),
+        "?? .worktree.toml",
+        "config init must also ignore the local file"
+    );
     assert!(
         repo.root().join(".worktree.toml").is_file(),
         "config init must scaffold .worktree.toml at the repo root"

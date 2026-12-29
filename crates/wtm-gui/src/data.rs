@@ -125,6 +125,18 @@ impl OpenRepo {
         &self.ctx.main_root
     }
 
+    /// Every removal asks this first: `Err` when a config entry that wtm had
+    /// to skip may have held the protected branches.
+    pub fn require_protected_branches(&self) -> Result<(), String> {
+        match self.config.hides_protected_branches() {
+            None => Ok(()),
+            Some(problem) => Err(format!(
+                "nothing deleted: can't tell which branches are protected. Fix {} (details in Settings)",
+                problem.place()
+            )),
+        }
+    }
+
     /// Pure in-memory browsable remote URL for `branch`.
     pub fn remote_branch_url(&self, branch: &str) -> Option<String> {
         self.remote_urls.branch_url(branch)
@@ -138,7 +150,7 @@ impl OpenRepo {
 /// the registry keys on.
 pub fn open_repo(path: &Path) -> Result<OpenRepo, String> {
     let ctx = repo::discover(Some(path)).map_err(|e| e.to_string())?;
-    let config = config::load(&ctx.main_root).map_err(|e| e.to_string())?;
+    let config = config::load(&ctx);
     Ok(OpenRepo::from_ctx_and_config(ctx, config))
 }
 
@@ -401,10 +413,12 @@ pub fn create_worktree_streaming(
 /// dirty checks still apply). The GUI does not apply the CLI/TUI cwd
 /// guard: this process's working directory is not the user's shell.
 pub fn remove_worktree(repo: &OpenRepo, info: &WorktreeInfo, force: bool) -> Result<(), String> {
+    repo.require_protected_branches()?;
     remove::remove_worktree(&repo.ctx, info, force, true).map_err(|e| e.to_string())
 }
 
 /// Which worktrees `prune` would sweep, given the repo's protected branches.
+/// None while those can't be read.
 pub fn prune_candidates(
     repo: &OpenRepo,
     rows: &[WorktreeInfo],
@@ -412,6 +426,9 @@ pub fn prune_candidates(
     gone: bool,
     detached: bool,
 ) -> Vec<prune::PruneCandidate> {
+    if repo.require_protected_branches().is_err() {
+        return Vec::new();
+    }
     prune::candidates(
         rows,
         &repo.config.prune.protected_branches,
@@ -422,11 +439,15 @@ pub fn prune_candidates(
     )
 }
 
-/// Prune candidates the user has explicitly selected in the table.
+/// Prune candidates the user has explicitly selected in the table. None while
+/// the protected branches can't be read.
 pub fn selection_candidates(
     repo: &OpenRepo,
     rows: Vec<WorktreeInfo>,
 ) -> Vec<prune::PruneCandidate> {
+    if repo.require_protected_branches().is_err() {
+        return Vec::new();
+    }
     prune::selection_candidates(rows, &repo.config.prune.protected_branches)
 }
 
@@ -1040,6 +1061,7 @@ pub fn list_branches(repo: &OpenRepo) -> Result<Vec<BranchInfo>, String> {
 /// Delete a local branch, refusing the repo's protected branches (mirrors
 /// `wtm prune`'s and `wtm rm --with-branch`'s safety rule).
 pub fn delete_branch(repo: &OpenRepo, branch: &str) -> Result<(), String> {
+    repo.require_protected_branches()?;
     if repo
         .config
         .prune

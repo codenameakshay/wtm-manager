@@ -8,6 +8,7 @@
 use std::collections::HashSet;
 
 use crate::cli::{GlobalArgs, PruneArgs};
+use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::gitfast::remove::{self as fast_remove, RemoveTarget};
 use crate::model::WorktreeInfo;
@@ -39,7 +40,7 @@ pub struct PruneReport {
 
 /// Prune stale worktrees and finish with `git worktree prune`.
 pub fn run(args: &PruneArgs, global: &GlobalArgs) -> Result<()> {
-    let (ctx, config) = super::prepare(global)?;
+    let (ctx, config) = super::prepare_checked(global, Config::require_protected_branches)?;
 
     // Status (merged/gone) is only needed when a status-derived selection
     // filter is requested. `execute()` always re-checks dirty state right
