@@ -7,8 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-29
+
+0.12.0 was tagged but never published, so this is the first release with the
+0.12.0 changes too. The full list is in the
+[changelog](https://github.com/codenameakshay/wtm-manager/blob/main/CHANGELOG.md#0120---2026-12-19).
+The ones you are most likely to notice:
+
+- `wtm init zsh` works. In 0.11.1 every command printed `read-only variable:
+  status`, and `wtm switch` did not change the folder.
+- `wtm prune --json` prints only JSON.
+- Listing, creating and removing worktrees is faster.
+
 ### Added
 
+- **Intel Macs can run the app.** `WTM-macOS.zip` holds one app for Apple
+  silicon and Intel.
+- **The terminal tool installs on older Linux systems.** Releases include
+  static `musl` builds for x86_64 and ARM64. The installer picks them when
+  glibc is older than 2.35, as on Ubuntu 20.04, Debian 11 and RHEL 9.
+- **Every app download has a checksum.** The Mac zip, the `.deb` files and the
+  tarballs now have a `.sha256` file, like the terminal archives.
 - **Windows support.** The CLI, the TUI and the desktop app build and run on
   Windows. Git for Windows is required: wtm runs `editor`, `setup.commands`
   and `wtm open --with` through its `sh`. Shell integration is `wtm init
@@ -28,6 +47,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The Linux app runs on more systems.** It needs glibc 2.35 (Ubuntu 22.04,
+  Debian 12) instead of 2.39 (Ubuntu 24.04).
+- **How to open the Mac app the first time.** Right-click, then **Open** no
+  longer works on macOS 15 and later. The README and the release notes now give
+  the steps through **System Settings**, **Privacy & Security**, **Open
+  Anyway**.
+- **Releases are all or nothing.** The terminal tool and the app are built
+  together, and nothing is published when a build fails or when a download that
+  the README or the website offers is missing. The Mac app is signed and
+  notarized when the Apple secrets are set.
 - **Worktrees from another system are kept.** In a repository shared between
   Windows and WSL, `wtm prune` on one side used to treat the other side's
   worktrees as missing and remove their entries. They now show as locked, and
@@ -37,7 +66,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gate is skipped there, because its budgets were set for the native Unix
   status path.
 
+### Security
+
+- **zbus 5.19.1.** On Linux, one D-Bus message with an unknown header field
+  could cut the app off from the desktop bus (RUSTSEC-2026-0724).
+
 ## [0.12.0] - 2026-12-19
+
+Tagged but never published. These changes ship in 0.13.0.
 
 ### Performance (NTR — Neon Time Reduction)
 

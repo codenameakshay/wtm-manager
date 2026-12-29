@@ -1,38 +1,19 @@
 [workspace]
 members = ["cargo:."]
 
-# crates/wtm-gui (the GPUI desktop app) is deliberately NOT a member here.
-# It's `publish = false`, so it isn't a "dist-able" Rust package in dist's
-# sense regardless of platform. Its release artifacts — a zipped WTM.app on
-# macOS, and a tarball + .deb per architecture on Linux — are built and
-# attached to the same GitHub Release by .github/workflows/release-app.yml
-# (formerly release-gui.yml, renamed once Linux packaging joined macOS in
-# it), a small hand-written workflow that triggers via `workflow_run` once
-# this dist-generated pipeline finishes.
+# crates/wtm-gui (the GPUI desktop app) is not a member: it is
+# `publish = false`, and dist cannot build a WTM.app, a .deb or the Windows
+# app zip. .github/workflows/release-app.yml builds those as a custom job of
+# this pipeline (`local-artifacts-jobs` below), so the GitHub Release is only
+# created once the CLI and the app files all exist.
 #
-# `[dist.extra-artifacts]` was considered and rejected for this: dist treats
-# extra-artifacts as a *global* artifact (see `add_extra_artifacts` in
-# cargo-dist's tasks.rs), so its `build` command always runs in the single
-# `build-global-artifacts` job — which this repo's generated release.yml
-# pins to `ubuntu-22.04` regardless of `targets` below. There's no
-# extra-artifacts-scoped way to fan that one command out across macOS *and*
-# multiple Linux architectures; the only lever is
-# `[dist.github-custom-runners]`, which controls dist's *own* per-target
-# build runners (for the `wtm` CLI targets below), not an extra-artifacts
-# command. Moving the whole global job to a different runner just to
-# accommodate optional wtm-gui assets would be a bigger blast radius than
-# this needs, hence the separate hand-written workflow instead.
-#
-# Note: the Linux targets in `targets` below (x86_64/aarch64-unknown-linux-
-# gnu) already give dist everything it needs to build the `wtm` *CLI*
-# binary for Linux — that part needs no change here. They do not cover
-# wtm-gui, which release-app.yml packages separately via
-# scripts/package-linux.sh on native ubuntu-latest/ubuntu-24.04-arm runners.
-#
+# After any change here, run `dist generate` and commit the new release.yml.
+# How to cut a release: scripts/README.md, "Releasing".
+
 # Config for 'dist'
 [dist]
 # The preferred dist version to use in CI (Cargo.toml SemVer syntax)
-cargo-dist-version = "0.32.0"
+cargo-dist-version = "0.34.0"
 # CI backends to support
 ci = "github"
 # The installers to generate for each app. "powershell" is the Windows
@@ -47,11 +28,38 @@ ci = "github"
 #   3. Name the formula `wtm-manager` (crates.io `wtm` is a different crate)
 #   4. Run `dist generate` and review the CI rewrite before merging
 installers = ["shell", "powershell"]
-# Target platforms to build apps for (Rust target-triple syntax)
-targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
+# Target platforms to build apps for (Rust target-triple syntax).
+# The musl builds are static. The shell installer picks them when the system's
+# glibc is older than the one the gnu builds need (2.35).
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "x86_64-pc-windows-msvc"]
+# Build only the CLI. By default dist builds the whole workspace, and the
+# desktop app cannot be built with musl.
+precise-builds = true
 # Path that installers should place binaries in
 install-path = "CARGO_HOME"
 # Where to host releases
 hosting = "github"
 # Whether to install an updater program
 install-updater = false
+# Releases start from the Actions tab (or `gh workflow run release.yml`), not
+# from a pushed tag. The default input, "dry-run", builds and checks every file
+# without publishing. A real run creates the tag together with the release, so
+# a failed build leaves no tag behind.
+dispatch-releases = true
+# Builds the desktop app for every platform.
+local-artifacts-jobs = ["./release-app"]
+# Stops the release when a promised download or checksum is missing.
+global-artifacts-jobs = ["./release-check"]
+# Adds the app's first-launch steps to the release text.
+post-announce-jobs = ["./release-notes"]
+
+# GitHub retires numbered runner images, and a job that asks for a retired one
+# is cancelled. That is how the 0.12.0 release was lost (macos-14). The
+# "-latest" labels are never retired. The Linux builds stay on dist's default,
+# ubuntu-22.04, on purpose: an older image means an older glibc. GitHub removes
+# that image on 17 April 2027.
+[dist.github-custom-runners]
+global = "ubuntu-latest"
+aarch64-apple-darwin = "macos-latest"
+x86_64-apple-darwin = "macos-latest"
+x86_64-pc-windows-msvc = "windows-latest"

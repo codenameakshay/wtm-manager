@@ -1,0 +1,46 @@
+# Stops a release when a file that the README, the website or the agent skill
+# offers is missing, or when a checksum is missing or wrong.
+#
+# dist runs this inside release.yml (`global-artifacts-jobs` in
+# dist-workspace.toml), after every build and before the GitHub Release exists.
+name: Check downloads
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        description: The dist plan. Unused, but dist always passes it.
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  downloads:
+    name: Every promised download exists
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Fetch the built files
+        uses: actions/download-artifact@v8
+        with:
+          pattern: artifacts-*
+          path: built
+          merge-multiple: true
+
+      - name: Verify checksums
+        working-directory: built
+        # awk drops the blank line that dist writes at the end of its files.
+        run: awk NF ./*.sha256 | sha256sum --check --strict
+
+      # dist builds the installers in a job that runs beside this one, so their
+      # names come from the plan. The release also needs that job to pass.
+      - name: Check that nothing is missing
+        run: |
+          {
+            ls built
+            jq -r '.artifacts[] | select(.kind == "installer") | .name' built/plan-dist-manifest.json
+          } | bash scripts/check-downloads.sh

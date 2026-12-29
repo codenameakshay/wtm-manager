@@ -19,6 +19,9 @@ Options:
   --release       Build the release profile (default).
   --debug         Build the debug profile instead. Much faster; use this
                    while iterating on the bundle itself.
+  --universal     Build for Apple silicon and Intel, and join both into one
+                   binary. Needs both Rust targets: rustup target add
+                   aarch64-apple-darwin x86_64-apple-darwin
   --output <dir>  Directory the bundle is written into, as <dir>/WTM.app.
                    Relative paths are resolved against the repo root.
                    Default: target/bundle
@@ -47,6 +50,7 @@ profile=release
 output_dir=target/bundle
 sign_identity=""
 skip_build=false
+universal=false
 do_open=false
 
 while [ $# -gt 0 ]; do
@@ -57,6 +61,10 @@ while [ $# -gt 0 ]; do
 		;;
 	--debug)
 		profile=debug
+		shift
+		;;
+	--universal)
+		universal=true
 		shift
 		;;
 	--output)
@@ -142,7 +150,13 @@ else
 	target_dir="$repo_root/target"
 fi
 
-binary="$target_dir/$profile/wtm-gui"
+if [ "$universal" = true ]; then
+	triples=(aarch64-apple-darwin x86_64-apple-darwin)
+	binaries=("${triples[@]/%//$profile/wtm-gui}")
+	binaries=("${binaries[@]/#/$target_dir/}")
+else
+	binaries=("$target_dir/$profile/wtm-gui")
+fi
 
 if [ "$skip_build" = false ]; then
 	build_args=(build -p wtm-gui)
@@ -155,15 +169,22 @@ if [ "$skip_build" = false ]; then
 			echo "==> Metal toolchain not found (install via 'xcodebuild -downloadComponent MetalToolchain'); falling back to runtime shaders"
 		fi
 	fi
+	if [ "$universal" = true ]; then
+		for triple in "${triples[@]}"; do
+			build_args+=(--target "$triple")
+		done
+	fi
 	echo "==> cargo ${build_args[*]}"
 	(cd "$repo_root" && cargo "${build_args[@]}")
 fi
 
-if [ ! -x "$binary" ]; then
-	echo "error: $binary does not exist or is not executable" >&2
-	echo "       (run without --skip-build, or build it manually first)" >&2
-	exit 1
-fi
+for binary in "${binaries[@]}"; do
+	if [ ! -x "$binary" ]; then
+		echo "error: $binary does not exist or is not executable" >&2
+		echo "       (run without --skip-build, or build it manually first)" >&2
+		exit 1
+	fi
+done
 
 # ---------------------------------------------------------------------------
 # Version — read from Cargo.toml rather than hardcoding it, so the bundle
@@ -197,7 +218,11 @@ echo "==> assembling $bundle"
 rm -rf "$bundle"
 mkdir -p "$contents/MacOS" "$contents/Resources"
 
-cp "$binary" "$contents/MacOS/wtm-gui"
+if [ "$universal" = true ]; then
+	lipo -create "${binaries[@]}" -output "$contents/MacOS/wtm-gui"
+else
+	cp "${binaries[0]}" "$contents/MacOS/wtm-gui"
+fi
 chmod +x "$contents/MacOS/wtm-gui"
 
 sed \
@@ -316,7 +341,8 @@ fi
 
 if [ -n "$sign_identity" ]; then
 	echo "==> codesigning with $sign_identity"
-	codesign --force --deep --sign "$sign_identity" "$bundle"
+	# Apple only notarizes code with the hardened runtime and a timestamp.
+	codesign --force --deep --options runtime --timestamp --sign "$sign_identity" "$bundle"
 else
 	# Ad-hoc signing ("-" as the identity) satisfies the *local* Gatekeeper
 	# check that refuses to run an unsigned Mach-O at all — without it,
@@ -325,8 +351,8 @@ else
 	# notarization: an ad-hoc signature has no certificate chain, so any
 	# *other* machine (or this one, once the bundle has been through
 	# AirDrop/a browser download and picked up a quarantine xattr) will
-	# still have Gatekeeper block it. Use --sign with a real identity, then
-	# notarize, before distributing the bundle to anyone else.
+	# still have Gatekeeper block it. scripts/notarize-mac.sh signs and
+	# notarizes a bundle for other people's Macs.
 	echo "==> ad-hoc codesigning (no --sign identity given)"
 	codesign --force --deep --sign - "$bundle"
 fi
