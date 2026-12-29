@@ -22,6 +22,9 @@
 //!   read-back can never disagree with what was just toggled) and is fully
 //!   persisted — `main.rs` applies `prefs.reduce_motion` at startup the same
 //!   place it applies `prefs.appearance`.
+//! - **Open in Editor uses** lists the editors found on this machine and
+//!   writes `Prefs::editor`. It is rendered by `crate::app::editor`, next to
+//!   the dialog that asks the same question.
 //! - **Terminal app** is a text field writing `Prefs::terminal`. Empty
 //!   means `$WTM_TERMINAL`, then the platform default.
 //! - **Effective repository configuration** is read-only by design: it is
@@ -97,15 +100,16 @@ pub fn render(
     repo: Option<&OpenRepo>,
     config_paths: &ConfigPathsStatus,
     newer_version: Option<Version>,
+    editor_section: AnyElement,
     terminal_input: Entity<TextInput>,
     scroll: &ScrollHandle,
-    theme: &Theme,
     cx: &mut Context<WtmApp>,
 ) -> AnyElement {
+    let theme = &Theme::of(cx);
     // SPACE_20 between sections: `better-layout`'s rule wants the gap
     // *between* groups at least 2x the gap *within* one (every section's
     // own internal gap below tops out at SPACE_12) — SPACE_20 clears that
-    // floor. None of the four sections carry their own eyebrow label, so a
+    // floor. None of these sections carry their own eyebrow label, so a
     // hairline `ui::divider` sits in that SPACE_20 gap between each pair to
     // make the boundary itself visible, not just wide.
     //
@@ -130,9 +134,11 @@ pub fn render(
                 .child(ui::divider(theme))
                 .child(render_appearance_section(prefs.appearance, theme, cx))
                 .child(ui::divider(theme))
+                .child(editor_section)
+                .child(ui::divider(theme))
                 .child(render_terminal_section(terminal_input, theme))
                 .child(ui::divider(theme))
-                .child(render_config_section(repo, config_paths, theme, cx))
+                .child(render_config_section(prefs, repo, config_paths, theme, cx))
                 .child(ui::divider(theme))
                 .child(render_shortcuts_section(theme)),
         )
@@ -266,6 +272,7 @@ fn render_terminal_section(terminal_input: Entity<TextInput>, theme: &Theme) -> 
 // ---------------------------------------------------------------------
 
 fn render_config_section(
+    prefs: &Prefs,
     repo: Option<&OpenRepo>,
     config_paths: &ConfigPathsStatus,
     theme: &Theme,
@@ -305,10 +312,11 @@ fn render_config_section(
             ))
             .child(config_row(
                 "Editor",
-                repo.config
-                    .editor
-                    .clone()
-                    .unwrap_or_else(|| "$VISUAL / $EDITOR".to_string()),
+                match (&repo.config.editor, &prefs.editor) {
+                    (Some(editor), None) => editor.clone(),
+                    (Some(editor), Some(_)) => format!("{editor} (not used, see above)"),
+                    (None, _) => "not set".to_string(),
+                },
                 theme,
             ))
             .child(config_row(
@@ -429,26 +437,14 @@ fn config_path_row(
                         .child(label),
                 )
                 .child(
-                    // Paths take the bundled mono face. When the file
-                    // doesn't exist there's no path to show — the caption
-                    // below already says so in words — so this renders a
-                    // plain em dash rather than a real (but nonexistent)
-                    // path. `.truncate()` is deliberately dropped for that
-                    // case: gpui 0.2.2's ellipsis truncation is unreliable,
-                    // and a single glyph has nothing to truncate anyway —
-                    // keeping `.truncate()` on it risks an "…"-only
-                    // rendering for a missing file.
+                    // Shown for a missing file too, because this is where
+                    // to create it.
                     div()
                         .min_w_0()
-                        .when(exists, |this| this.truncate())
                         .font_family(ui::FONT_MONO)
                         .text_size(px(TEXT_SM))
-                        .text_color(theme.text)
-                        .child(if exists {
-                            crate::ui::display_path(&path)
-                        } else {
-                            "—".to_string()
-                        }),
+                        .text_color(if exists { theme.text } else { theme.text_muted })
+                        .child(crate::ui::display_path(&path)),
                 )
                 .when(!exists, |this| this.child(dim_note(missing_note, theme))),
         )

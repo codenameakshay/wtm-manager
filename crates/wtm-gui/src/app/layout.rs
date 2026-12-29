@@ -8,7 +8,7 @@
 //! without a live `Window` — `chrome.rs`/`commands.rs`/`mod.rs` call these
 //! and paint the result; they never re-derive the arithmetic themselves.
 
-use crate::detail_panel;
+use crate::detail_panel::{self, DetailTab};
 use crate::theme;
 
 /// The content-column width the codebase already treats as "usable" for
@@ -17,7 +17,7 @@ use crate::theme;
 /// at the app's default window size (`crate::DEFAULT_WINDOW_SIZE.0`, 1180),
 /// with the *wide* Files/Changes panel showing, "a usable width" — that is
 /// exactly `1180 - SIDEBAR_WIDTH - WIDE_WIDTH` = 292px. Defining it this
-/// way means both breakpoints below are anchored to a number this codebase
+/// way means every decision below is anchored to a number this codebase
 /// has already implicitly relied on, not a fresh guess.
 const MIN_CONTENT_COLUMN: f32 =
     crate::DEFAULT_WINDOW_SIZE.0 - theme::SIDEBAR_WIDTH - detail_panel::WIDE_WIDTH;
@@ -33,19 +33,44 @@ const MIN_CONTENT_COLUMN: f32 =
 pub const DETAIL_PANEL_BREAKPOINT: f32 =
     theme::SIDEBAR_WIDTH + detail_panel::WIDTH + MIN_CONTENT_COLUMN;
 
-/// Window width below which even the *wide* Files/Changes panel
-/// (`detail_panel::WIDE_WIDTH`) can't be shown without the same squeeze.
+/// The panes beside the worktree list for one frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Panes {
+    pub sidebar: bool,
+    /// The detail panel's width, when it is shown.
+    pub detail: Option<f32>,
+}
+
+/// Fit the panes the user wants into `window_width`.
 ///
-/// Arithmetic: `SIDEBAR_WIDTH` (248) + `detail_panel::WIDE_WIDTH` (640) +
-/// `MIN_CONTENT_COLUMN` (292) = **1180px** — which is exactly
-/// `crate::DEFAULT_WINDOW_SIZE.0` by construction, since
-/// [`MIN_CONTENT_COLUMN`] was itself defined as the slack left over at that
-/// width. In other words: the Files/Changes tabs are only guaranteed a
-/// usable list at the app's own default window size or wider; narrower
-/// than that, they are unreachable (see [`wide_tabs_fit`]) rather than
-/// rendered with a crushed or negative-width list.
-pub const WIDE_TABS_BREAKPOINT: f32 =
-    theme::SIDEBAR_WIDTH + detail_panel::WIDE_WIDTH + MIN_CONTENT_COLUMN;
+/// Details is narrow and fits beside the sidebar. Files and Changes need
+/// `detail_panel::WIDE_WIDTH`, so in a window too narrow for all three
+/// columns the sidebar gives up its place while one of them is open. That
+/// leaves room from 932px. Below that the panel shrinks, down to 528px at the
+/// 820px minimum window, and the list keeps [`MIN_CONTENT_COLUMN`].
+pub fn panes(window_width: f32, sidebar_wanted: bool, detail: Option<DetailTab>) -> Panes {
+    let wide = match detail {
+        None => None,
+        Some(DetailTab::Details) => Some(detail_panel::WIDTH),
+        Some(DetailTab::Files | DetailTab::Changes) => {
+            let all_fit =
+                content_column_width(window_width, sidebar_wanted, Some(detail_panel::WIDE_WIDTH))
+                    >= MIN_CONTENT_COLUMN;
+            if !all_fit {
+                let room = (window_width - MIN_CONTENT_COLUMN).max(0.0);
+                return Panes {
+                    sidebar: false,
+                    detail: Some(room.min(detail_panel::WIDE_WIDTH)),
+                };
+            }
+            Some(detail_panel::WIDE_WIDTH)
+        }
+    };
+    Panes {
+        sidebar: sidebar_wanted,
+        detail: wide,
+    }
+}
 
 /// The worktree list's own content column for one frame: the window's
 /// viewport width, minus the sidebar when it's shown, minus the detail
@@ -92,29 +117,23 @@ pub fn content_column_width(
 /// on its own — the "or there's room" branch — which is what makes a
 /// width-collapsed (as opposed to user-closed) pane restore when the
 /// window widens back out.
+///
+/// Files and Changes always have room, because the sidebar makes way for them
+/// (see [`panes`]).
 pub fn detail_panel_should_show(
     window_width: f32,
+    tab: DetailTab,
     user_wants_open: bool,
     narrow_override: bool,
 ) -> bool {
-    user_wants_open && (window_width >= DETAIL_PANEL_BREAKPOINT || narrow_override)
+    user_wants_open
+        && (tab != DetailTab::Details || window_width >= DETAIL_PANEL_BREAKPOINT || narrow_override)
 }
 
 /// Drops [`detail_panel_should_show`]'s `narrow_override` bit once the
 /// window is wide enough that it isn't doing anything.
 pub fn narrow_override_after_resize(window_width: f32, override_was_set: bool) -> bool {
     override_was_set && window_width < DETAIL_PANEL_BREAKPOINT
-}
-
-/// Whether the Files/Changes tabs' wide panel (`detail_panel::WIDE_WIDTH`)
-/// fits at this window width — see [`WIDE_TABS_BREAKPOINT`]'s doc for why
-/// there is no user override for this one the way there is for
-/// [`detail_panel_should_show`]'s `narrow_override`: below this width the
-/// list column the wide panel would leave behind is not just tight, it can
-/// go negative (at the 820px minimum: `820 - 248 - 640 = -68`), which is a
-/// structural impossibility, not a tradeoff a click can opt back into.
-pub fn wide_tabs_fit(window_width: f32) -> bool {
-    window_width >= WIDE_TABS_BREAKPOINT
 }
 
 /// The footer's hint row (`chrome::render_footer_hints`), by priority. The
@@ -181,11 +200,6 @@ mod tests {
     }
 
     #[test]
-    fn wide_tabs_breakpoint_equals_the_default_window_width() {
-        assert_eq!(WIDE_TABS_BREAKPOINT, crate::DEFAULT_WINDOW_SIZE.0);
-    }
-
-    #[test]
     fn true_minimum_window_is_below_the_detail_panel_breakpoint() {
         // The whole point of this module: 820 (the enforced minimum) must
         // never satisfy `detail_panel_should_show`'s "there's room" branch.
@@ -216,29 +230,43 @@ mod tests {
         );
     }
 
-    #[test]
-    fn content_column_can_go_negative_for_the_wide_panel_at_the_minimum_width() {
-        // Documents the exact "-68" the module doc cites for why
-        // `wide_tabs_fit` has no user override.
-        assert_eq!(content_column_width(820.0, true, Some(640.0)), -68.0);
-    }
-
     // -----------------------------------------------------------------
     // detail_panel_should_show / narrow_override_after_resize
     // -----------------------------------------------------------------
 
     #[test]
     fn user_closed_panel_never_shows_regardless_of_width_or_override() {
-        assert!(!detail_panel_should_show(1920.0, false, false));
-        assert!(!detail_panel_should_show(1920.0, false, true));
-        assert!(!detail_panel_should_show(600.0, false, true));
+        assert!(!detail_panel_should_show(
+            1920.0,
+            DetailTab::Details,
+            false,
+            false
+        ));
+        assert!(!detail_panel_should_show(
+            1920.0,
+            DetailTab::Details,
+            false,
+            true
+        ));
+        assert!(!detail_panel_should_show(
+            600.0,
+            DetailTab::Details,
+            false,
+            true
+        ));
     }
 
     #[test]
     fn wide_window_shows_a_wanted_open_panel_without_needing_an_override() {
-        assert!(detail_panel_should_show(1180.0, true, false));
+        assert!(detail_panel_should_show(
+            1180.0,
+            DetailTab::Details,
+            true,
+            false
+        ));
         assert!(detail_panel_should_show(
             DETAIL_PANEL_BREAKPOINT,
+            DetailTab::Details,
             true,
             false
         ));
@@ -246,9 +274,15 @@ mod tests {
 
     #[test]
     fn narrow_window_auto_collapses_a_wanted_open_panel_with_no_override() {
-        assert!(!detail_panel_should_show(820.0, true, false));
+        assert!(!detail_panel_should_show(
+            820.0,
+            DetailTab::Details,
+            true,
+            false
+        ));
         assert!(!detail_panel_should_show(
             DETAIL_PANEL_BREAKPOINT - 1.0,
+            DetailTab::Details,
             true,
             false
         ));
@@ -256,7 +290,12 @@ mod tests {
 
     #[test]
     fn explicit_narrow_reopen_is_respected_via_the_override() {
-        assert!(detail_panel_should_show(820.0, true, true));
+        assert!(detail_panel_should_show(
+            820.0,
+            DetailTab::Details,
+            true,
+            true
+        ));
     }
 
     #[test]
@@ -282,6 +321,7 @@ mod tests {
         // Starts wide: shown.
         assert!(detail_panel_should_show(
             1920.0,
+            DetailTab::Details,
             user_wants_open,
             narrow_override
         ));
@@ -289,6 +329,7 @@ mod tests {
         narrow_override = narrow_override_after_resize(700.0, narrow_override);
         assert!(!detail_panel_should_show(
             700.0,
+            DetailTab::Details,
             user_wants_open,
             narrow_override
         ));
@@ -296,20 +337,45 @@ mod tests {
         narrow_override = narrow_override_after_resize(1920.0, narrow_override);
         assert!(detail_panel_should_show(
             1920.0,
+            DetailTab::Details,
             user_wants_open,
             narrow_override
         ));
     }
 
     // -----------------------------------------------------------------
-    // wide_tabs_fit
+    // panes
     // -----------------------------------------------------------------
 
     #[test]
-    fn wide_tabs_fit_only_at_the_default_width_or_wider() {
-        assert!(!wide_tabs_fit(WIDE_TABS_BREAKPOINT - 1.0));
-        assert!(wide_tabs_fit(WIDE_TABS_BREAKPOINT));
-        assert!(wide_tabs_fit(1920.0));
+    fn files_and_changes_leave_a_usable_list_at_every_window_width() {
+        for tab in [DetailTab::Files, DetailTab::Changes] {
+            for sidebar_wanted in [true, false] {
+                for width in 820..=1400 {
+                    let width = width as f32;
+                    let panes = panes(width, sidebar_wanted, Some(tab));
+                    let list = content_column_width(width, panes.sidebar, panes.detail);
+                    assert!(list >= MIN_CONTENT_COLUMN, "{width}: list {list}");
+                    assert!(panes.detail.unwrap() >= 528.0, "{width}: {panes:?}");
+                    assert!(detail_panel_should_show(width, tab, true, false));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_sidebar_makes_way_only_for_a_wide_tab_that_does_not_fit() {
+        let sidebar = |width, tab| panes(width, true, tab).sidebar;
+        assert!(sidebar(1180.0, Some(DetailTab::Files)));
+        assert!(!sidebar(1179.0, Some(DetailTab::Files)));
+        assert!(sidebar(820.0, Some(DetailTab::Details)));
+        assert!(sidebar(820.0, None));
+        assert_eq!(
+            panes(1000.0, true, Some(DetailTab::Changes)).detail,
+            Some(detail_panel::WIDE_WIDTH)
+        );
+        assert!(!panes(1920.0, false, Some(DetailTab::Files)).sidebar);
+        assert_eq!(panes(200.0, true, Some(DetailTab::Files)).detail, Some(0.0));
     }
 
     // -----------------------------------------------------------------

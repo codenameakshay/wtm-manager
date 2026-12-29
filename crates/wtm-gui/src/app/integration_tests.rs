@@ -28,6 +28,7 @@ use tempfile::TempDir;
 use super::*;
 
 mod create_form;
+mod editor_and_panes;
 
 // ---------------------------------------------------------------------
 // Fixture plumbing

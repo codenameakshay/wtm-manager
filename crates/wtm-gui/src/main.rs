@@ -29,6 +29,7 @@ mod data;
 mod detail_panel;
 mod dialogs;
 mod diff_view;
+mod editors;
 mod file_browser;
 mod menus;
 mod motion;
@@ -336,6 +337,11 @@ pub(crate) fn with_window(
 }
 
 fn main() {
+    // This process may be the one the login shell runs to report its
+    // environment, not the app.
+    if wtm::shell_env::print_if_requested() {
+        return;
+    }
     let folder = launch_folder();
 
     #[cfg(not(target_os = "macos"))]
@@ -344,6 +350,8 @@ fn main() {
         Some(dir) => LaterLaunches::listen(dir),
         None => None,
     };
+
+    wtm::shell_env::load_in_background();
 
     let requests = Rc::new(RefCell::new(OpenRequests::default()));
     let application = Application::new().with_assets(Assets);
@@ -533,6 +541,7 @@ fn open_window(folders: Vec<PathBuf>, cx: &mut App) {
 
     cx.open_window(options, |window, cx| {
         let view = cx.new(|cx| WtmApp::new(initial, prefs, window, cx));
+        view.update(cx, |app, cx| app.report_shell_env(cx));
 
         // Ask the compositor to let the app draw its own frame
         // (a title bar with no OS buttons, and — when granted —

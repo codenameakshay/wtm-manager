@@ -281,9 +281,10 @@ impl WtmApp {
             // no OS-drawn buttons needs no clearance for any; the buttons
             // this strip draws itself under CSD are sized and placed by
             // `render_window_controls`, not by reserving space up front).
-            .when(cfg!(target_os = "macos") && !self.sidebar_visible, |this| {
-                this.pl(px(ui::TRAFFIC_LIGHT_CLEARANCE))
-            })
+            .when(
+                cfg!(target_os = "macos") && !self.panes(window).sidebar,
+                |this| this.pl(px(ui::TRAFFIC_LIGHT_CLEARANCE)),
+            )
             .child(
                 ui::icon_button_with_tooltip(
                     "toggle-sidebar",
@@ -434,13 +435,11 @@ impl WtmApp {
     /// their own subtractions from, so neither can drift out of sync with
     /// the detail-panel auto-collapse.
     fn content_column(&self, window: &Window) -> f32 {
-        let panel_width = self
-            .show_detail_panel(window)
-            .then(|| self.detail_panel_width());
+        let panes = self.panes(window);
         layout::content_column_width(
             f32::from(window.viewport_size().width),
-            self.sidebar_visible,
-            panel_width,
+            panes.sidebar,
+            panes.detail,
         )
     }
 
@@ -816,7 +815,7 @@ impl WtmApp {
                                                 .flex_1()
                                                 .min_w_0()
                                                 .on_click(cx.listener(
-                                                    move |this, event: &ClickEvent, _, cx| {
+                                                    move |this, event: &ClickEvent, window, cx| {
                                                         let modifiers = event.modifiers();
                                                         if modifiers.shift {
                                                             this.extend_selection_range(ix, cx);
@@ -830,8 +829,8 @@ impl WtmApp {
                                                             // a plain click — shift/⌘
                                                             // build a selection, they
                                                             // never open anything.
-                                                            if event.click_count() >= 2 {
-                                                                this.open_row_in_editor(ix, cx);
+                                                            if event.click_count() == 2 {
+                                                                this.open_row_in_editor(ix, window, cx);
                                                             }
                                                         }
                                                     },
@@ -1137,9 +1136,20 @@ impl WtmApp {
         self.selected.is_some()
             && layout::detail_panel_should_show(
                 f32::from(window.viewport_size().width),
+                self.detail_tab,
                 self.detail_panel_visible,
                 self.detail_panel_narrow_override,
             )
+    }
+
+    /// Which panes are on screen this frame, and how wide. Everything that
+    /// draws or measures a pane asks here, so none of them can disagree.
+    pub(super) fn panes(&self, window: &Window) -> layout::Panes {
+        layout::panes(
+            f32::from(window.viewport_size().width),
+            self.sidebar_visible,
+            self.show_detail_panel(window).then_some(self.detail_tab),
+        )
     }
 
     /// The Details/Files/Changes tab switch, invoked both by the tab bar's
@@ -1149,30 +1159,19 @@ impl WtmApp {
     pub(super) fn on_show_details_tab(
         &mut self,
         _: &ShowDetailsTab,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.set_detail_tab(DetailTab::Details, cx);
+        self.set_detail_tab(DetailTab::Details, window, cx);
     }
 
-    /// Unlike `on_show_details_tab`, gated on `layout::wide_tabs_fit`: the
-    /// wide Files/Changes panel has no narrow-width override (see that
-    /// function's doc — the list column it would leave behind can go
-    /// negative, not just tight), so the keyboard shortcut simply does
-    /// nothing at a width where the panel wouldn't fit, the same as it
-    /// would if the tab bar's own click were disabled (see
-    /// `render_detail_tab`). `Render::render`'s own per-frame width sync
-    /// covers the other direction — the window narrowing out from under an
-    /// already-active tab.
     pub(super) fn on_show_files_tab(
         &mut self,
         _: &ShowFilesTab,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if layout::wide_tabs_fit(f32::from(window.viewport_size().width)) {
-            self.set_detail_tab(DetailTab::Files, cx);
-        }
+        self.set_detail_tab(DetailTab::Files, window, cx);
     }
 
     pub(super) fn on_show_changes_tab(
@@ -1181,51 +1180,34 @@ impl WtmApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if layout::wide_tabs_fit(f32::from(window.viewport_size().width)) {
-            self.set_detail_tab(DetailTab::Changes, cx);
-        }
+        self.set_detail_tab(DetailTab::Changes, window, cx);
     }
 
-    fn set_detail_tab(&mut self, tab: DetailTab, cx: &mut Context<Self>) {
+    fn set_detail_tab(&mut self, tab: DetailTab, window: &Window, cx: &mut Context<Self>) {
         self.detail_tab = tab;
+        // Going back to Details must not hide the panel under the click.
+        self.detail_panel_narrow_override = tab == DetailTab::Details
+            && self.detail_panel_visible
+            && f32::from(window.viewport_size().width) < layout::DETAIL_PANEL_BREAKPOINT;
         self.ensure_visible_panel_loaded(cx);
         cx.notify();
     }
 
-    /// The detail panel's own current width — `detail_panel::WIDTH` for the
-    /// Details tab, `detail_panel::WIDE_WIDTH` for Files/Changes, since a
-    /// diff needs real room (see that constant's doc). Its own function
-    /// (rather than inlined at [`render_detail_panel`]'s own call site) so
-    /// [`worktree_row_card_width`](Self::worktree_row_card_width) can ask
-    /// the same question the panel's own frame does, instead of a second
-    /// copy of this match that could silently drift from it.
-    fn detail_panel_width(&self) -> f32 {
-        match self.detail_tab {
-            DetailTab::Details => detail_panel::WIDTH,
-            DetailTab::Files | DetailTab::Changes => detail_panel::WIDE_WIDTH,
-        }
-    }
-
     /// The detail panel: a persistent header (branch/main badge/lock),
     /// then the tab bar, then whichever tab's content is active. The outer
-    /// frame's width tracks the active tab (see
-    /// [`detail_panel_width`](Self::detail_panel_width)). Takes `window`
-    /// only to thread it down to [`render_detail_tab_bar`], which needs the
-    /// live width to know whether the Files/Changes tabs currently fit —
-    /// see [`render_detail_tab`].
+    /// frame's width comes from [`panes`](Self::panes).
     pub(super) fn render_detail_panel(
         &self,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if !self.show_detail_panel(window) {
+        let Some(width) = self.panes(window).detail else {
             return div().into_any_element();
-        }
+        };
         let Some(info) = self.selected_row() else {
             return div().into_any_element();
         };
         let theme = self.chrome_theme(cx);
-        let width = self.detail_panel_width();
         let worktree_path = info.path.clone();
 
         let content: AnyElement = match self.detail_tab {
@@ -1268,7 +1250,7 @@ impl WtmApp {
 
         // Same treatment as `render_sidebar`'s `sidebar` binding:
         // `w(px(width))` stays instant (every layout budget that reads
-        // `detail_panel_width` is correct from frame one), only opacity and
+        // `panes` is correct from frame one), only opacity and
         // a slide animate.
         let panel = div()
             .w(px(width))
@@ -1301,7 +1283,7 @@ impl WtmApp {
             .border_l_1()
             .border_color(theme.border)
             .child(detail_panel::render_header(info, &theme))
-            .child(self.render_detail_tab_bar(&theme, window, cx))
+            .child(self.render_detail_tab_bar(&theme, cx))
             .child(content);
 
         // Enters from further off the window's right edge than its resting
@@ -1311,16 +1293,8 @@ impl WtmApp {
     }
 
     /// The Details/Files/Changes switch, as a segmented control rather than
-    /// three plain text buttons. The Files/Changes segments are disabled
-    /// below `layout::WIDE_TABS_BREAKPOINT` — see
-    /// [`render_detail_tab`]'s doc for why there's no override for this one.
-    fn render_detail_tab_bar(
-        &self,
-        theme: &Theme,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let wide_tabs_fit = layout::wide_tabs_fit(f32::from(window.viewport_size().width));
+    /// three plain text buttons.
+    fn render_detail_tab_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         // TUI parity (`tui::view`'s `"changes ({})"`): the Changes tab wears
         // the same exact-count convention once `self.details` has loaded —
         // zero extra cost, `dirty_total` is already computed for the
@@ -1347,26 +1321,11 @@ impl WtmApp {
                 DetailTab::Details,
                 "Details",
                 "Details".into(),
-                true,
                 theme,
                 cx,
             ))
-            .child(self.render_detail_tab(
-                DetailTab::Files,
-                "Files",
-                "Files".into(),
-                wide_tabs_fit,
-                theme,
-                cx,
-            ))
-            .child(self.render_detail_tab(
-                DetailTab::Changes,
-                "Changes",
-                changes_label,
-                wide_tabs_fit,
-                theme,
-                cx,
-            ))
+            .child(self.render_detail_tab(DetailTab::Files, "Files", "Files".into(), theme, cx))
+            .child(self.render_detail_tab(DetailTab::Changes, "Changes", changes_label, theme, cx))
     }
 
     /// One tab segment: the selected tab carries the wash plus a 2px accent
@@ -1375,23 +1334,11 @@ impl WtmApp {
     /// what tells a tab apart from a sort option at a glance, while
     /// keeping the accent off the fill (identity/focus only, never
     /// structural).
-    ///
-    /// `enabled` is `false` only for Files/Changes below
-    /// `layout::WIDE_TABS_BREAKPOINT` (Details is always enabled — the
-    /// panel itself is already hidden below its own, narrower breakpoint,
-    /// so if this is rendering at all, Details fits). A disabled segment
-    /// keeps its label (so the tab set doesn't visibly shrink — a control
-    /// that's merely unreachable at this width reads very differently from
-    /// one that doesn't exist) but drops its hover/click and explains why
-    /// in a tooltip, rather than accepting a click into a state
-    /// `Render::render`'s own width sync would just snap back out of on
-    /// the very next frame.
     fn render_detail_tab(
         &self,
         tab: DetailTab,
         id_label: &'static str,
         display_label: SharedString,
-        enabled: bool,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1411,11 +1358,10 @@ impl WtmApp {
             .when(active, |d| {
                 d.bg(theme.element_active).text_color(theme.text)
             })
-            .when(!active && enabled, |d| {
+            .when(!active, |d| {
                 d.text_color(theme.text_muted)
                     .hover(|s| s.bg(theme.element_hover))
             })
-            .when(!enabled, |d| d.text_color(theme.text_faint))
             .child(display_label)
             .when(active, |d| {
                 d.child(
@@ -1428,17 +1374,11 @@ impl WtmApp {
                         .bg(theme.accent),
                 )
             });
-        if enabled {
-            styled
-                .on_click(cx.listener(move |this, _, _window, cx| {
-                    this.set_detail_tab(tab, cx);
-                }))
-                .into_any_element()
-        } else {
-            styled
-                .tooltip(ui::tooltip("Widen the window to use this tab"))
-                .into_any_element()
-        }
+        styled
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.set_detail_tab(tab, window, cx);
+            }))
+            .into_any_element()
     }
 
     /// The Files tab: a fixed-width, independently scrolling virtualized tree

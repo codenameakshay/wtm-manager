@@ -70,6 +70,9 @@ pub struct Prefs {
     pub appearance: Appearance,
     /// Terminal app to open worktrees in (macOS app name), `None` = Terminal.
     pub terminal: Option<String>,
+    /// Command that opens a worktree in the editor chosen in this app. Wins
+    /// over the shared setting; `None` uses that one. See [`crate::editors`].
+    pub editor: Option<String>,
     pub sidebar_visible: bool,
     pub detail_panel_visible: bool,
     /// Last window frame, so the app reopens where it was left.
@@ -91,6 +94,7 @@ impl Default for Prefs {
         Prefs {
             appearance: Appearance::System,
             terminal: None,
+            editor: None,
             sidebar_visible: true,
             detail_panel_visible: true,
             window: None,
@@ -202,6 +206,7 @@ mod tests {
         let prefs = Prefs {
             appearance: Appearance::Dark,
             terminal: Some("iTerm".to_string()),
+            editor: Some("open -b dev.zed.Zed".to_string()),
             sidebar_visible: false,
             detail_panel_visible: false,
             window: Some(WindowFrame {
@@ -289,6 +294,7 @@ mod tests {
         let prefs = Prefs {
             appearance: Appearance::Light,
             terminal: Some("Alacritty".to_string()),
+            editor: Some("code --wait".to_string()),
             sidebar_visible: false,
             detail_panel_visible: true,
             window: Some(WindowFrame {

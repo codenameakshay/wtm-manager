@@ -21,7 +21,15 @@ impl WtmApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.detail_panel_visible = !self.detail_panel_visible;
+        // Judged by what is on screen: a panel the width hid must open on the
+        // first press, not count as open already.
+        let width = f32::from(window.viewport_size().width);
+        self.detail_panel_visible = !layout::detail_panel_should_show(
+            width,
+            self.detail_tab,
+            self.detail_panel_visible,
+            self.detail_panel_narrow_override,
+        );
         self.prefs.detail_panel_visible = self.detail_panel_visible;
         // An explicit reopen while the window is too narrow for the panel
         // to fit on its own (`layout::DETAIL_PANEL_BREAKPOINT`) is the one
@@ -32,8 +40,8 @@ impl WtmApp {
         // override once the panel is hidden by an explicit user choice, and
         // leaving it set would let a *later* reopen at a wide width (which
         // needs no override at all) carry a stale one for no reason.
-        self.detail_panel_narrow_override = self.detail_panel_visible
-            && f32::from(window.viewport_size().width) < layout::DETAIL_PANEL_BREAKPOINT;
+        self.detail_panel_narrow_override =
+            self.detail_panel_visible && width < layout::DETAIL_PANEL_BREAKPOINT;
         self.save_prefs();
         if self.detail_panel_visible {
             self.ensure_visible_panel_loaded(cx);
@@ -127,7 +135,7 @@ impl WtmApp {
     pub(crate) fn on_open_settings(
         &mut self,
         _: &OpenSettings,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.overlay_open() {
@@ -135,6 +143,7 @@ impl WtmApp {
         }
         self.settings_config_paths = settings::ConfigPathsStatus::probe(self.active.as_ref());
         self.settings_open = true;
+        self.refresh_editors(window, cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let newer = cx
@@ -457,7 +466,7 @@ impl WtmApp {
     ) {
         let info = self.rows.iter().find(|row| row.path == path).cloned();
         match id {
-            "open-editor" => self.open_path_in_editor(path.to_path_buf(), cx),
+            "open-editor" => self.open_path_in_editor(path.to_path_buf(), window, cx),
             "run-command" => {
                 if let Some(info) = info {
                     self.open_run_command_dialog(info, window, cx);
@@ -707,36 +716,16 @@ impl WtmApp {
         .detach();
     }
 
-    pub(super) fn open_row_in_editor(&mut self, row_ix: usize, cx: &mut Context<Self>) {
+    pub(super) fn open_row_in_editor(
+        &mut self,
+        row_ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(path) = self.rows.get(row_ix).map(|info| info.path.clone()) else {
             return;
         };
-        self.open_path_in_editor(path, cx);
-    }
-
-    /// Open `path` in the configured editor. Shared by "open selected row"
-    /// and the create dialog's "Open in Editor" button — the latter can't
-    /// go through `open_row_in_editor` because the new worktree isn't in
-    /// `self.rows` yet the moment creation finishes; `reload` hasn't landed.
-    pub(super) fn open_path_in_editor(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let Some(repo) = self.active.clone() else {
-            return;
-        };
-
-        cx.spawn(async move |this, cx| {
-            let outcome = cx
-                .background_spawn({
-                    let path = path.clone();
-                    async move { data::open_in_editor(&repo, &path) }
-                })
-                .await;
-            this.update(cx, |this, cx| match outcome {
-                Ok(()) => this.set_info(format!("opened {}", path.display()), cx),
-                Err(e) => this.set_error(format!("open failed: {e}"), cx),
-            })
-            .ok();
-        })
-        .detach();
+        self.open_path_in_editor(path, window, cx);
     }
 
     pub(super) fn on_reload(&mut self, _: &Reload, _window: &mut Window, cx: &mut Context<Self>) {
@@ -750,7 +739,7 @@ impl WtmApp {
     pub(super) fn on_open_selected(
         &mut self,
         _: &OpenSelected,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // A dialog's own Enter binding (submit the form, or nothing for
@@ -760,17 +749,26 @@ impl WtmApp {
             return;
         }
         if let Some(row_ix) = self.selected {
-            self.open_row_in_editor(row_ix, cx);
+            self.open_row_in_editor(row_ix, window, cx);
         }
     }
 
     pub(super) fn on_toggle_sidebar(
         &mut self,
         _: &ToggleSidebar,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.sidebar_visible = !self.sidebar_visible;
+        if self.panes(window).sidebar {
+            self.sidebar_visible = false;
+        } else {
+            self.sidebar_visible = true;
+            if !self.panes(window).sidebar {
+                // Files or Changes took the sidebar's room. Leaving that tab is
+                // what brings it back.
+                self.detail_tab = DetailTab::Details;
+            }
+        }
         self.prefs.sidebar_visible = self.sidebar_visible;
         self.save_prefs();
         if self.detail_panel_visible {

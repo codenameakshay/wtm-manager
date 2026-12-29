@@ -277,8 +277,7 @@ manual reload, create/remove/prune dialogs, a Fetch button/`⌘⇧F` that runs
 `git fetch --prune` and refreshes ahead/behind counts and "upstream gone"
 detection, a detail panel with Details/Files/Changes tabs (upstream, path,
 HEAD, dirty files, recent commits; a gitignore-aware file tree; an inline
-diff of uncommitted changes) that auto-collapses on narrow windows and
-restores itself once there's room again, a searchable base-ref picker for
+diff of uncommitted changes) that adapts to narrow windows, a searchable base-ref picker for
 new worktrees (local and remote-tracking refs, tagged `current`/`default`/
 `worktree`/`remote`), running an arbitrary command in a worktree with live
 streamed output and per-repository recent-command suggestions (`⌘E`),
@@ -290,8 +289,24 @@ keyboard navigation (Tab with a visible focus ring; dialogs trap Tab
 instead of leaking focus to the app behind them), empty states that offer
 their next action directly (e.g. "Choose Folder…") instead of just
 describing what's missing, and a settings sheet (appearance, a **Reduce
-motion** toggle, the terminal in use, effective config, and the keyboard
-shortcut table). See [`docs/app.md`](docs/app.md) for the full guide.
+motion** toggle, the editor and terminal in use, effective config, and the
+keyboard shortcut table). See [`docs/app.md`](docs/app.md) for the full guide.
+
+**Editor.** The first time you open a worktree in an editor, the app asks
+which one and remembers it. A choice made in the app wins over `editor` in
+the wtm config, `$VISUAL` and `$EDITOR`, for the app only. Change it under
+Settings → Open in Editor uses.
+
+**Your shell's environment.** Setup commands, Run Command and the editor get
+the environment of your login shell, so a tool that works in your terminal
+also works when you start the app from the Dock or a menu. See
+[`docs/app.md`](docs/app.md#your-shells-environment).
+
+**Screen readers.** The app does not work with VoiceOver, Orca or Narrator:
+its UI framework gives them nothing to read. Use the
+[commands](#commands) instead: they print plain text and cover listing,
+creating, opening, removing and pruning worktrees. Name the worktree in the
+command, which skips the interactive picker.
 
 <p align="center">
   <img src="assets/app-palette.png" alt="wtm's ⌘K command palette open over the main window, listing Worktrees (main, and other checked-out branches) and Commands (New Worktree, Remove Worktree, Prune…, Reload, Open in Editor, Open in Terminal) each with their keyboard shortcut" width="840">
@@ -331,8 +346,8 @@ bound.
 `~/.config/wtm/config.toml` (honoring the same `$WTM_CONFIG_DIR`/
 `$XDG_CONFIG_HOME` overrides): `~/.config/wtm/repos.json` (the sidebar's
 repository list) and `~/.config/wtm/gui.json` (appearance, panel visibility,
-window frame, last-opened repo, terminal app, sort mode, and recent Run
-Command suggestions). Neither is read by the CLI. Saved hosts live in
+window frame, last-opened repo, editor, terminal app, sort mode, and recent
+Run Command suggestions). Neither is read by the CLI. Saved hosts live in
 `~/.config/wtm/hosts.json`, which the app and `wtm host` share. On Windows
 `~` is your user profile, so these are under `%USERPROFILE%\.config\wtm`. The app never
 writes to `.worktree.toml` or `config.toml` — those stay exactly what the

@@ -493,7 +493,7 @@ impl WtmApp {
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
                                 this.close_dialog(window, cx);
-                                this.open_path_in_editor(path.clone(), cx);
+                                this.open_path_in_editor(path.clone(), window, cx);
                             },
                         )),
                     )

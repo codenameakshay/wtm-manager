@@ -14,7 +14,7 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 
 use wtm::commands::add::{self, Created, DefaultBase};
-use wtm::commands::{open, prune, remove};
+use wtm::commands::{prune, remove};
 use wtm::config::{self, Config};
 use wtm::model::{WorktreeInfo, WorktreeStatus};
 use wtm::repo::{self, RepoContext};
@@ -463,12 +463,6 @@ pub fn run_prune(
     }
 }
 
-/// Open a worktree in the configured editor (config `editor` > `$VISUAL` >
-/// `$EDITOR`). This is what activating a row in the app does.
-pub fn open_in_editor(repo: &OpenRepo, path: &Path) -> Result<(), String> {
-    open::spawn_editor(&repo.config, path).map_err(|e| e.to_string())
-}
-
 /// Reveal a path in the platform's file manager: Finder on macOS via
 /// `open -R`, or the freedesktop D-Bus "FileManager1" interface on Linux
 /// (falling back to `xdg-open` on its containing directory). The Settings
@@ -635,6 +629,12 @@ const LINUX_TERMINAL_CANDIDATES: &[&str] = &[
     "xterm",
 ];
 
+/// `$WTM_TERMINAL`, also when only the user's shell startup files set it.
+fn env_terminal() -> Option<String> {
+    let value = wtm::shell_env::var("WTM_TERMINAL")?.into_string().ok()?;
+    Some(value).filter(|t| !t.is_empty())
+}
+
 /// `app` (`Prefs::terminal`) resolved against `$WTM_TERMINAL` and the
 /// platform default, same precedence [`open_in_terminal`] launches with:
 /// `app` if non-empty, else `$WTM_TERMINAL` if non-empty, else the platform
@@ -645,7 +645,7 @@ pub fn effective_terminal(app: Option<&str>) -> String {
     let explicit = app
         .filter(|t| !t.is_empty())
         .map(str::to_string)
-        .or_else(|| std::env::var("WTM_TERMINAL").ok().filter(|t| !t.is_empty()));
+        .or_else(env_terminal);
     if let Some(explicit) = explicit {
         return explicit;
     }
@@ -677,7 +677,7 @@ pub fn effective_terminal(app: Option<&str>) -> String {
 /// itself doesn't need this since it just tries each candidate in turn.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn on_path(name: &str) -> bool {
-    std::env::var_os("PATH")
+    wtm::shell_env::var("PATH")
         .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(name).is_file()))
 }
 
@@ -698,6 +698,7 @@ fn on_path(name: &str) -> bool {
 /// here would block for as long as the user keeps the terminal open.
 pub fn open_in_terminal(path: &Path, app: Option<&str>) -> Result<(), String> {
     wtm::platform::ensure_local(path).map_err(|e| e.to_string())?;
+    let _ = wtm::shell_env::wait();
     #[cfg(target_os = "macos")]
     {
         let terminal = effective_terminal(app);
@@ -720,7 +721,7 @@ pub fn open_in_terminal(path: &Path, app: Option<&str>) -> Result<(), String> {
         let explicit = app
             .filter(|t| !t.is_empty())
             .map(str::to_string)
-            .or_else(|| std::env::var("WTM_TERMINAL").ok().filter(|t| !t.is_empty()));
+            .or_else(env_terminal);
         if let Some(explicit) = explicit {
             return spawn_terminal(&explicit, path);
         }
@@ -739,7 +740,7 @@ pub fn open_in_terminal(path: &Path, app: Option<&str>) -> Result<(), String> {
         let explicit = app
             .filter(|t| !t.is_empty())
             .map(str::to_string)
-            .or_else(|| std::env::var("WTM_TERMINAL").ok().filter(|t| !t.is_empty()));
+            .or_else(env_terminal);
         if let Some(explicit) = explicit {
             return spawn_terminal(&explicit, path);
         }

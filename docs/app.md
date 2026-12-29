@@ -11,9 +11,23 @@ does and why it's built the way it is.
 The app shares all of its git and worktree logic with the CLI and the
 TUI — `commands::add::create`/`create_streaming`, `commands::prune::{candidates,
 selection_candidates, execute}`, `commands::remove::remove_worktree`, and
-`commands::open::spawn_editor` are the same functions every frontend calls.
+`commands::open::launch_editor` are the same functions every frontend calls.
 The app never talks to git directly and never rewrites `.worktree.toml` or
 `config.toml`; it only reads the same layered configuration the CLI does.
+
+## Screen readers
+
+The app is not usable with a screen reader. GPUI 0.2.2 draws its own controls
+and tells the operating system nothing about them, so VoiceOver, Orca and
+Narrator find an empty window. Keyboard navigation works, but it does not
+help without speech. GPUI 0.3.0 adds the needed support. The app does not use
+it yet: every control also has to be given a role and a name.
+
+Use the `wtm` commands instead. They print plain text: `wtm list`,
+`wtm add <branch>`, `wtm open <name>`, `wtm remove <name>` and
+`wtm prune --merged --gone --dry-run`. With a name given, none of them opens
+the interactive picker. `list`, `add`, `remove` and `prune` also take `--json`.
+The [README](../README.md#commands) lists every command.
 
 ## Sidebar and repositories
 
@@ -206,9 +220,14 @@ its own once the window widens past that breakpoint again. This never
 touches the user's own open/closed preference (⌘I, persisted in `Prefs`) —
 a pane the width hid is still a pane the user asked for — and explicitly
 reopening it while still narrow is honored rather than immediately
-re-collapsed on the next frame. The Files/Changes tabs' wider 640px panel
-has its own, higher breakpoint (1180px, the app's own default window width)
-for the same reason.
+re-collapsed on the next frame.
+
+**Files and Changes in a narrow window.** Both tabs work down to the 820px
+minimum window. Below 1180px, the default width, the sidebar, the list and the
+640px panel do not fit together, so the sidebar hides while one of these tabs
+is open and returns when you leave it. Below 932px the panel also shrinks, to
+528px at the minimum. ⌘B brings the sidebar back by switching to Details. The
+rule is `app::layout::panes`.
 
 **Details** shows upstream, path, HEAD, dirty files, and recent commits —
 the same facts the TUI's right-hand pane shows. Loaded in the background per
@@ -256,6 +275,59 @@ Recent-command suggestions are keyed by repository, stored in `gui.json`,
 and restored on the next launch. At most 20 commands are kept per
 repository. They can include secrets you typed; clear them by editing
 `gui.json` if you need to.
+
+## Open in Editor
+
+⏎, a double-click, the title bar button and the row menu all open the
+worktree in your editor. When no editor is set, the app asks: it lists the
+editors it finds on the computer and takes any other command. It then opens
+the worktree and remembers the answer.
+
+The first of these that is set wins:
+
+1. The choice made in the app, in that dialog or in Settings. It is stored in
+   `gui.json` and applies to the app only.
+2. `editor` in the wtm config (`.worktree.local.toml`, then the global
+   `config.toml`).
+3. `$VISUAL`, then `$EDITOR`.
+
+The app's own choice comes first so that changing it in Settings always has an
+effect. The CLI and the TUI never read it. The app also asks when the editor
+that is set cannot start, or needs a terminal window (`vim`, `nano`), which
+the app does not have.
+
+How the app finds editors (`src/editors.rs`):
+
+- **macOS:** by bundle identifier through Launch Services, so an editor counts
+  wherever it is installed and without its `code`-style command.
+- **Linux:** by program name on your shell's `PATH`, then JetBrains Toolbox
+  scripts, Snap and Flatpak.
+- **Windows:** in the usual install folders, then on `PATH`, then JetBrains
+  Toolbox scripts.
+
+## Your shell's environment
+
+The Dock, Spotlight and most Linux app menus start programs with a short
+`PATH`, without Homebrew, nvm or anything else your shell startup files add.
+So at launch the app starts your login shell (`$SHELL`) once, in the
+background, and reads its environment (`src/shell_env.rs`). Setup commands,
+Run Command, the editor, the terminal, and git with its hooks and credential
+helpers all get it.
+
+- It reads what an interactive login shell reads (`-l -i`), such as
+  `.zprofile` and `.zshrc`, or fish's `config.fish`. Text printed by those
+  files is ignored.
+- A command that you start before the shell is done waits for it. After 10
+  seconds the app stops the shell, says so in the footer, and uses the
+  environment it was started with.
+- The values stay in memory. They are never logged or written to disk.
+- Changed a startup file? Restart the app.
+- To skip slow or interactive parts of a startup file, test for
+  `$WTM_RESOLVING_ENVIRONMENT`, which is set only during this step.
+
+The app does not do this on Windows, where apps already get your full
+environment, or on macOS when you start it with `wtm app` from a terminal,
+which passes that terminal's environment on.
 
 ## Open on Remote
 
@@ -444,7 +516,7 @@ registry entry, the same guarantee as the sidebar's own row menu above.
 
 ## Settings
 
-⌘, opens a settings sheet with six sections:
+⌘, opens a settings sheet:
 
 - **Version** — the installed version, and a "New version available" line
   with a **Get It** button that opens the releases page. Opening Settings
@@ -459,6 +531,10 @@ registry entry, the same guarantee as the sidebar's own row menu above.
   immediately and again at the next launch), that turns off the app's
   animation catalog for anyone who finds motion distracting or has a system
   preference for it.
+- **Open in Editor uses** — the editors found on this computer, plus a field
+  for any other command. The first row uses the wtm config or `$EDITOR`, and
+  shows what that is. See [Open in Editor](#open-in-editor) for which setting
+  wins.
 - **Terminal app** — a text field stored in `gui.json`. Empty means
   `$WTM_TERMINAL`, then the platform default (`Terminal` on macOS; the
   fallback list under [Platform support](#platform-support) on Linux and
@@ -470,8 +546,8 @@ registry entry, the same guarantee as the sidebar's own row menu above.
   layered TOML config as it applies to the open repository (path template,
   default base, editor, protected branches, setup commands/copy entries).
   Both the global config and the repo config are optional and typically
-  don't exist on a fresh install, so each is shown home-relative with a
-  "Not created" note when its file is absent, next to a **Reveal** button —
+  don't exist on a fresh install, so each path is shown home-relative, with a
+  "Not created" note when the file is absent, next to a **Reveal** button —
   labeled "Reveal Folder" instead of "Reveal" when the file itself isn't
   there, since Reveal in Finder's own missing-path fallback would land on
   the containing folder, not a file that doesn't exist. This is
@@ -492,7 +568,7 @@ Three files, next to the CLI's own `~/.config/wtm/config.toml` (same
 - `~/.config/wtm/repos.json` — the sidebar registry (`src/registry.rs`):
   each entry's path, display name, and last-opened timestamp.
 - `~/.config/wtm/gui.json` — GUI-local preferences (`src/prefs.rs`):
-  appearance, `terminal`, reduce-motion, sort mode, recent commands,
+  appearance, `editor`, `terminal`, reduce-motion, sort mode, recent commands,
   sidebar/detail-panel visibility, window frame, and last-opened
   repository path.
 - `~/.config/wtm/hosts.json` — saved remote hosts (`src/remote.rs`): each

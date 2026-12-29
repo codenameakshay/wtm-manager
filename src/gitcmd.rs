@@ -19,7 +19,7 @@ use crate::platform;
 /// Run `git <args>` with cwd = `cwd`, capturing output. Non-zero exit ⇒
 /// `Error::GitCommand` with the captured stderr.
 pub fn run(cwd: &Path, args: &[&str]) -> Result<()> {
-    let output = platform::command("git")
+    let output = platform::user_command("git")
         .args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -40,7 +40,7 @@ pub fn run(cwd: &Path, args: &[&str]) -> Result<()> {
 /// Run `git <args>` with cwd = `cwd`, returning the captured output
 /// regardless of exit status. Errors only if the process cannot be spawned.
 pub fn run_capture(cwd: &Path, args: &[&str]) -> Result<std::process::Output> {
-    Ok(platform::command("git")
+    Ok(platform::user_command("git")
         .args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -120,7 +120,7 @@ pub fn branch_delete(main_root: &Path, names: &[&str]) -> Result<()> {
 /// sees git's own output live. Non-zero exit ⇒ `Error::GitCommand`; the
 /// stderr field only notes that the real output was already streamed.
 fn run_streaming(cwd: &Path, args: &[&str]) -> Result<()> {
-    let status = platform::command("git")
+    let status = platform::user_command("git")
         .args(args)
         .current_dir(cwd)
         .stdin(Stdio::inherit())
