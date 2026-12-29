@@ -16,7 +16,8 @@ use std::path::{Path, PathBuf};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::commands::add::{self, DefaultBase};
-use crate::commands::prune::{self, PruneCandidate};
+use crate::commands::prune::{self, PruneCandidate, PruneReport};
+use crate::commands::remove::DeletedBranch;
 use crate::model::WorktreeInfo;
 use crate::worktree::WorktreeDetails;
 
@@ -43,6 +44,7 @@ pub(crate) enum Msg {
     },
     /// A side-effectful action finished; show its outcome and optionally
     /// trigger a refresh.
+    Pruned(PruneReport),
     ActionOutcome {
         text: String,
         error: bool,
@@ -116,7 +118,6 @@ pub(crate) enum Overlay {
     ConfirmPrune {
         candidates: Vec<PruneCandidate>,
         force: bool,
-        unsafe_count: usize,
     },
     Create {
         branch: String,
@@ -155,6 +156,8 @@ pub(crate) struct App {
     requested: BTreeSet<PathBuf>,
     detail_generations: HashMap<PathBuf, u64>,
     pub message: Option<Message>,
+    /// Branches deleted so far. How to restore them is printed on exit.
+    pub deleted_branches: Vec<DeletedBranch>,
     /// True until a with-status listing has arrived (drives the "loading
     /// status…" indicator).
     pub status_loading: bool,
@@ -180,6 +183,7 @@ impl App {
             requested: BTreeSet::new(),
             detail_generations: HashMap::new(),
             message: None,
+            deleted_branches: Vec::new(),
             status_loading: true,
             next_generation: 0,
             rows_generation: 0,
@@ -235,6 +239,27 @@ impl App {
                 Vec::new()
             }
             Msg::Details { .. } => Vec::new(),
+            Msg::Pruned(report) => {
+                let mut parts = vec![format!("pruned {} worktree(s)", report.removed)];
+                if !report.failures.is_empty() {
+                    parts.push(format!("failed: {}", report.failures.join("; ")));
+                }
+                if !report.deleted_branches.is_empty() {
+                    parts.push("quit to see how to restore the deleted branches".to_string());
+                }
+                if !report.skipped.is_empty() {
+                    parts.push(format!("skipped (dirty): {}", report.skipped.join(", ")));
+                }
+                for kept in &report.kept {
+                    parts.push(format!("kept {}: {}", kept.name, kept.reason));
+                }
+                self.deleted_branches.extend(report.deleted_branches);
+                self.message = Some(Message {
+                    text: parts.join("; "),
+                    error: !report.failures.is_empty(),
+                });
+                vec![self.request_rows(true)]
+            }
             Msg::ActionOutcome {
                 text,
                 error,
@@ -374,11 +399,7 @@ impl App {
                 }
                 _ => Vec::new(),
             },
-            Overlay::ConfirmPrune {
-                candidates,
-                force,
-                unsafe_count,
-            } => match key.code {
+            Overlay::ConfirmPrune { candidates, force } => match key.code {
                 KeyCode::Esc | KeyCode::Char('n') => {
                     self.overlay = Overlay::None;
                     Vec::new()
@@ -388,11 +409,11 @@ impl App {
                     Vec::new()
                 }
                 KeyCode::Enter | KeyCode::Char('y') => {
-                    if *unsafe_count > 0 && !*force {
+                    if !*force && candidates.iter().all(|c| c.kept_because().is_some()) {
                         self.message = Some(Message {
-                            text: format!(
-                                "{unsafe_count} selected worktree(s) may be dirty — press f to toggle force"
-                            ),
+                            text:
+                                "every worktree here has work that would be lost — press f to force"
+                                    .to_string(),
                             error: true,
                         });
                         return Vec::new();
@@ -612,21 +633,9 @@ impl App {
                         error: false,
                     });
                 } else {
-                    let unsafe_count = candidates
-                        .iter()
-                        .filter(|candidate| {
-                            !candidate.info.is_missing
-                                && candidate
-                                    .info
-                                    .status
-                                    .as_ref()
-                                    .is_none_or(|status| status.dirty)
-                        })
-                        .count();
                     self.overlay = Overlay::ConfirmPrune {
                         candidates,
                         force: false,
-                        unsafe_count,
                     };
                 }
                 Vec::new()
@@ -782,6 +791,8 @@ mod tests {
             behind: Some(0),
             upstream_gone: false,
             merged,
+            new: false,
+            unique_commits: None,
         });
         i
     }
@@ -1054,6 +1065,25 @@ mod tests {
     }
 
     #[test]
+    fn deleted_branches_are_remembered_until_exit() {
+        let mut app = app_with(vec![info("main", true)]);
+        let branch = |name: &str| DeletedBranch {
+            branch: name.to_string(),
+            commit: "0123456789abcdef".to_string(),
+        };
+        for name in ["a", "b"] {
+            let fx = app.update(Msg::Pruned(PruneReport {
+                removed: 1,
+                deleted_branches: vec![branch(name)],
+                ..Default::default()
+            }));
+            assert!(matches!(&fx[..], [Effect::LoadRows { .. }]));
+        }
+        assert_eq!(app.deleted_branches, [branch("a"), branch("b")]);
+        assert!(app.message.unwrap().text.contains("quit to see"));
+    }
+
+    #[test]
     fn prune_with_nothing_to_do_shows_message() {
         let mut app = app_with(vec![info("main", true), info("feat", false)]);
         app.update(key(KeyCode::Char('p')));
@@ -1237,15 +1267,10 @@ mod tests {
 
         app.status_loading = false;
         app.update(key(KeyCode::Char('p')));
-        let Overlay::ConfirmPrune {
-            unsafe_count,
-            force,
-            ..
-        } = &app.overlay
-        else {
+        let Overlay::ConfirmPrune { candidates, force } = &app.overlay else {
             panic!("expected prune confirmation");
         };
-        assert_eq!(*unsafe_count, 1);
+        assert!(candidates[0].kept_because().is_some());
         assert!(!force);
         assert!(app.update(key(KeyCode::Enter)).is_empty());
         app.update(key(KeyCode::Char('f')));

@@ -172,7 +172,8 @@ pub struct RemoveArgs {
     #[arg(value_name = "NAME")]
     pub name: Option<String>,
 
-    /// Remove even if the worktree has uncommitted changes.
+    /// Remove even if that loses uncommitted changes or commits that exist
+    /// nowhere else.
     #[arg(long)]
     pub force: bool,
 
@@ -180,6 +181,11 @@ pub struct RemoveArgs {
     /// are never deleted).
     #[arg(long)]
     pub with_branch: bool,
+
+    /// Don't ask when NAME is not the worktree's full name. Without a
+    /// terminal wtm never asks.
+    #[arg(short, long)]
+    pub yes: bool,
 
     /// Print one JSON object on stdout.
     #[arg(long)]
@@ -203,7 +209,9 @@ pub struct SwitchArgs {
 /// Arguments for `wtm prune`.
 #[derive(Debug, Clone, Args)]
 pub struct PruneArgs {
-    /// Also prune worktrees whose branch is merged into the base ref.
+    /// Also prune worktrees whose branch is merged into the base ref,
+    /// including squash and rebase merges. A branch without commits of its
+    /// own is new, not merged, and is kept.
     #[arg(long)]
     pub merged: bool,
 
@@ -216,9 +224,14 @@ pub struct PruneArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Prune even worktrees with uncommitted changes.
+    /// Prune even if that loses uncommitted changes or commits that exist
+    /// nowhere else.
     #[arg(long)]
     pub force: bool,
+
+    /// Don't ask before removing. Without a terminal wtm never asks.
+    #[arg(short, long)]
+    pub yes: bool,
 
     /// Also prune linked worktrees whose HEAD is detached.
     #[arg(long)]

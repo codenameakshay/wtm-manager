@@ -46,7 +46,7 @@ fn decide_color(mode: ColorMode, is_tty: bool, no_color: Option<&OsStr>) -> bool
 /// Columns: NAME (branch or registry name, the main worktree marked with
 /// `*`), PATH (with `~` abbreviation), HEAD, AHEAD/BEHIND (`↑2 ↓1`, `-`
 /// when there is no upstream, `gone` when the upstream vanished), STATUS
-/// (badges: dirty/merged/missing/locked/prunable). When `with_status` is
+/// (badges: dirty/new/merged/missing/locked/prunable). When `with_status` is
 /// false the status-derived columns are omitted entirely.
 pub fn render_table(items: &[WorktreeInfo], color: bool, with_status: bool) -> String {
     let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
@@ -168,7 +168,7 @@ fn ahead_behind_cell(info: &WorktreeInfo) -> Cell {
 }
 
 /// The STATUS cell: space-separated badges. The whole cell is tinted by the
-/// most significant badge (missing > dirty > prunable > locked > merged);
+/// most significant badge (missing > dirty > prunable > locked > merged/new);
 /// comfy-table styles per cell, not per word.
 fn status_cell(info: &WorktreeInfo) -> Cell {
     if info.status.is_none() && !info.is_missing && !crate::platform::is_foreign_path(&info.path) {
@@ -183,6 +183,9 @@ fn status_cell(info: &WorktreeInfo) -> Cell {
         }
         if s.merged {
             badges[len] = "merged";
+            len += 1;
+        } else if s.new {
+            badges[len] = "new";
             len += 1;
         }
     }
@@ -210,7 +213,7 @@ fn status_cell(info: &WorktreeInfo) -> Cell {
     } else if info.is_locked {
         Color::Blue
     } else {
-        // Only "merged" remains possible here.
+        // Only "merged" or "new" remains possible here.
         Color::Green
     };
     if len == 1 {
@@ -258,6 +261,8 @@ mod tests {
             behind,
             upstream_gone,
             merged,
+            new: false,
+            unique_commits: None,
         }
     }
 

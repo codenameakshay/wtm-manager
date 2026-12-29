@@ -819,6 +819,121 @@ nl='
 oneline() { printf '%s' "$1" | tr '\t\n' '  '; }
 "#;
 
+/// The rules of [`crate::landing`] for a host, where only `git` and `awk` are
+/// there to apply them. A squash merge is only recognized when one commit of the
+/// base took every file the branch touched from the fork's version to the
+/// branch's version; anything else is kept.
+const JUDGE_HELPERS: &str = r#"
+# unreachable REPO TIP BRANCH LIST: commits that would be lost without BRANCH
+# and the branches in LIST (index<TAB>branch<TAB>path lines).
+unreachable() {
+  {
+    printf '%s\n' "$2"
+    git -C "$1" for-each-ref --format='%(refname)%09^%(objectname)' refs/heads refs/remotes refs/tags |
+      awk -F'\t' -v own="refs/heads/$3" -v list="$4" '
+        BEGIN {
+          skip[own] = 1
+          while (list != "" && (getline line < list) > 0) { split(line, f, "\t"); skip["refs/heads/" f[2]] = 1 }
+        }
+        !($1 in skip) { print $2 }'
+  } | git -C "$1" rev-list --count --stdin 2>/dev/null
+}
+# landed REPO BASE TIP: did TIP land in BASE as one commit?
+landed() {
+  _fork=$(git -C "$1" merge-base "$2" "$3" 2>/dev/null) || return 1
+  # A file that was changed and changed back leaves no trace in the total.
+  _files=$(git -C "$1" diff-tree -r --name-only "$_fork" "$3" 2>/dev/null)
+  _touched=$(git -C "$1" log --no-renames --name-only --format= "$_fork..$3" --not "$2" 2>/dev/null | sed '/^$/d' | sort -u)
+  [ "$_touched" = "$(printf '%s\n' "$_files" | sort -u)" ] || return 1
+  _want=$(git -C "$1" diff-tree -r "$_fork" "$3" 2>/dev/null)
+  [ -n "$_want" ] || return 1
+  {
+    printf '%s\n=\n' "$_want"
+    git -C "$1" -c log.showSignature=false log --first-parent -m --raw --no-abbrev --no-renames \
+      --format=tformat:@ -n 2000 "$_fork..$2" 2>/dev/null
+  } | awk '
+    !base { if ($0 == "=") base = 1; else want = want $0 "\n"; next }
+    $0 == "@" { if (got == want) hit = 1; got = ""; next }
+    $0 != "" { got = got $0 "\n" }
+    END { if (got == want) hit = 1; exit !hit }'
+}
+find_base() {
+  for _b in refs/remotes/origin/HEAD refs/remotes/origin/main refs/remotes/origin/master HEAD; do
+    git -C "$1" rev-parse -q --verify "$_b^{commit}" 2>/dev/null && return 0
+  done
+  return 1
+}
+# loss REPO TIP BRANCH LIST: prints why TIP must stay, or nothing.
+loss() {
+  _n=$(unreachable "$1" "$2" "$3" "$4")
+  [ "$_n" = 0 ] && return 0
+  _base=$(find_base "$1") && landed "$1" "$_base" "$2" && return 0
+  printf '%s commit(s) exist nowhere else (latest: %s); push them, or use --force to delete them' \
+    "${_n:-its}" "$(git -C "$1" log -1 --format='%h %s' "$2" 2>/dev/null)"
+}
+# tidy REPO: `git worktree prune`, unless that drops the only pointer to commits.
+tidy() {
+  for _d in "$1"/.git/worktrees/*/; do
+    [ -f "$_d/HEAD" ] && [ -f "$_d/gitdir" ] || continue
+    [ -e "$(cat "$_d/gitdir")" ] && continue
+    _h=$(cat "$_d/HEAD")
+    case $_h in ref:*) continue ;; esac
+    [ -z "$(loss "$1" "$_h" '' '')" ] || return 0
+  done
+  git -C "$1" worktree prune >/dev/null 2>&1
+}
+# judge: for the worktree of scan_wt_job, sets _new and _uniq, and _merged
+# after a squash merge.
+judge() {
+  _new=0; _uniq=
+  [ "$_main" = 0 ] && [ -n "$_head" ] && [ -n "$base" ] || return 0
+  _in=0; git -C "$repo" merge-base --is-ancestor "$_head" "$base" 2>/dev/null && _in=1
+  _own=0; _gone=0
+  if [ -n "$_branch" ]; then
+    _log=$repo/.git/logs/refs/heads/$_branch
+    if [ "$(git -C "$repo" config --get "branch.$_branch.merge")" = "refs/heads/$_branch" ] &&
+      [ "$(git -C "$repo" config --get "branch.$_branch.remote")" != . ]; then _own=1; fi
+    if [ "$(git -C "$repo" for-each-ref --format='%(upstream:track,nobracket)' "refs/heads/$_branch")" = gone ]; then _gone=1; fi
+  else
+    _log=$(git -C "$_wt" rev-parse --git-dir 2>/dev/null)/logs/HEAD
+  fi
+  _how=unknown
+  if [ -f "$_log" ]; then
+    _how=$(awk -F'\t' -v tip="$_head" '
+      function made(msg, id,   verb, detail) {
+        verb = msg; sub(/[ :].*/, "", verb)
+        if (verb == "commit") return 1
+        if (verb !~ /^(cherry-pick|revert|am|merge|pull|rebase)$/) return 0
+        if (msg ~ / onto [0-9a-f]+$/) { sub(/.* onto /, "", msg); return msg != id }
+        detail = msg; sub(/^[^:]*: */, "", detail)
+        return tolower(detail) !~ /^(fast-forward|checkout |returning to )/
+      }
+      { split($1, ids, " ") }
+      ids[1] != ids[2] { before = before || last; last = made($2, ids[2]); id = ids[2]; moved = 1 }
+      END {
+        if (!moved) print "expired"
+        else if (id != tip) print "unknown"
+        else if (last) print "made"
+        else if (before) print "after"
+        else print "moved"
+      }' "$_log" 2>/dev/null)
+  fi
+  _side=1
+  if [ "$_in" = 1 ] && git -C "$repo" rev-list --first-parent "$base" 2>/dev/null | grep -qx "$_head"; then _side=0; fi
+  _done=0
+  case $_own$_gone$_how in
+    ??made|11expired) _done=1 ;;
+    ??after|??expired|1?moved|1?unknown) _done=$_side ;;
+  esac
+  if [ "$_done" = 0 ] && ! { [ "$_how" = unknown ] && [ "$_in" = 0 ]; }; then _new=1; fi
+  _here=$_in
+  if [ "$_in" = 0 ] && landed "$repo" "$base" "$_head"; then _here=1; _merged=$_done; fi
+  if [ -z "$_branch" ] || [ "$_gone" = 1 ]; then
+    if [ "$_here" = 1 ]; then _uniq=0; else _uniq=$(unreachable "$repo" "$_head" "$_branch" ''); fi
+  fi
+}
+"#;
+
 /// Shared POSIX `sh` helpers for full-host and single-repo scans:
 /// - `R<TAB>path` starts a repository.
 /// - `F<TAB>name` / `T<TAB>line` capture `.worktree.toml` and `.worktree.local.toml`.
@@ -826,6 +941,7 @@ oneline() { printf '%s' "$1" | tr '\t\n' '  '; }
 ///   `git for-each-ref` per repo (eliminating per-worktree `log`/`for-each-ref`/`rev-list`).
 /// - `K<TAB>base_name` records the resolved base ref name for merged exclusion.
 /// - `M<TAB>refname` comes from ONE `git for-each-ref --merged=$base` per repo.
+/// - `V<TAB>new<TAB>unique_commits<TAB>merged` follows the `W` it belongs to.
 /// - `W<TAB>…` is one worktree in [`parse_worktree`] order, computed via a
 ///   bounded parallel job pool (up to 8 concurrent jobs writing per-job files
 ///   so lines never interleave and git's worktree order is preserved).
@@ -850,6 +966,7 @@ scan_wt_job() {
   if [ -z "$_branch" ] && [ "$_main" = 0 ] && [ -n "$base" ] && [ -n "$_head" ]; then
     git -C "$repo" merge-base --is-ancestor "$_head" "$base" 2>/dev/null && _merged=1
   fi
+  judge
   if [ "$sizes" = 1 ]; then
     if _sz=$(du -sk "$_wt" 2>/dev/null); then
       _sz=${_sz%%"$tab"*}
@@ -861,6 +978,7 @@ scan_wt_job() {
   printf 'W\t%s\t0\t%s\t%s\t%s\t%s\t%s\t%s\t\t\t0\t%s\t%s\t%s\t%s\n' \
     "$_main" "$_locked" "$_prunable" "$_branch" "$_short" "$_ctime" \
     "$_dirty" "$_merged" "$_size" "$_lockr" "$_wt" > "$_out"
+  printf 'V\t%s\t%s\t%s\n' "$_new" "$_uniq" "$_merged" >> "$_out"
 }
 emit_wt() {
   [ -n "$wt" ] || return 0
@@ -1070,7 +1188,7 @@ fn scan_script(roots: &[String], with_sizes: bool) -> String {
         roots.iter().map(|r| sh_root(r)).collect()
     };
     format!(
-        "{SCRIPT_PRELUDE}sizes={}\nset -- {}\n{SCAN_HELPERS}{SCAN_ROOTS_LOOP}",
+        "{SCRIPT_PRELUDE}{JUDGE_HELPERS}sizes={}\nset -- {}\n{SCAN_HELPERS}{SCAN_ROOTS_LOOP}",
         u8::from(with_sizes),
         args.join(" ")
     )
@@ -1078,7 +1196,7 @@ fn scan_script(roots: &[String], with_sizes: bool) -> String {
 
 fn scan_repo_script(repo_path: &Path, with_sizes: bool) -> String {
     format!(
-        "{SCRIPT_PRELUDE}sizes={}\n{SCAN_HELPERS}scan_one_repo {}\n",
+        "{SCRIPT_PRELUDE}{JUDGE_HELPERS}sizes={}\n{SCAN_HELPERS}scan_one_repo {}\n",
         u8::from(with_sizes),
         sh_quote(&repo_path.to_string_lossy())
     )
@@ -1194,7 +1312,12 @@ fn apply_repo_scan_meta(repo: &mut RemoteRepo, meta: &RepoScanMeta) {
         }
         if !wt.info.is_main {
             if let Some(status) = wt.info.status.as_mut() {
-                if meta.merged.contains(branch) && meta.base_name.as_deref() != Some(branch) {
+                let base = meta.base_name.as_deref();
+                if base == Some(branch)
+                    || base.and_then(|b| b.strip_prefix("origin/")) == Some(branch)
+                {
+                    (status.merged, status.new) = (false, false);
+                } else if meta.merged.contains(branch) && !status.new {
                     status.merged = true;
                 }
             }
@@ -1277,6 +1400,17 @@ fn parse_scan(output: &str) -> Vec<(RemoteRepo, RepoConfigText)> {
             {
                 repo.worktrees.push(worktree);
             }
+        } else if let Some(record) = line.strip_prefix("V\t") {
+            let status = repos
+                .last_mut()
+                .and_then(|(repo, _, _)| repo.worktrees.last_mut())
+                .and_then(|w| w.info.status.as_mut());
+            let f: Vec<&str> = record.splitn(3, '\t').collect();
+            if let (Some(status), [new, unique, merged]) = (status, &f[..]) {
+                status.new = *new == "1";
+                status.unique_commits = unique.parse().ok();
+                status.merged = *merged == "1" && !status.new;
+            }
         }
     }
     repos
@@ -1320,6 +1454,8 @@ fn parse_worktree(record: &str) -> Option<RemoteWorktree> {
             behind: behind.parse().ok(),
             upstream_gone: flag(gone),
             merged: flag(merged),
+            new: false,
+            unique_commits: None,
         });
     Some(RemoteWorktree {
         info: WorktreeInfo {
@@ -1359,7 +1495,10 @@ fn subtract_nested_sizes(repo: &mut RemoteRepo) {
 }
 
 /// Batched multi-repo removal script. Arguments:
-/// `<force_flag> (<repo> <count> (<path> <branch> <missing> <head>)*count)*`
+/// `<force_flag> (<repo> <count> (<path> <branch> <missing> <head> <detached>)*count)*`
+///
+/// Without the force flag, a branch to delete or a detached HEAD that holds the
+/// only copy of some commits is refused before anything is removed.
 ///
 /// Output per target (in exact input order): `OK<TAB>note<TAB>path` or
 /// `ERR<TAB>message<TAB>path`. A worktree the scan saw as missing is only
@@ -1406,12 +1545,32 @@ while [ $# -ge 2 ]; do
   idx=100000
   : > "$tmp/del"
   i=0
-  while [ "$i" -lt "$count" ] && [ $# -ge 4 ]; do
-    path=$1; branch=$2; missing=$3; head=$4; shift 4
+  while [ "$i" -lt "$count" ] && [ $# -ge 5 ]; do
+    path=$1; branch=$2; missing=$3; head=$4; detached=$5; shift 5
     i=$((i + 1))
     idx=$((idx + 1))
     f=$flag
     if [ "$missing" = 1 ] && [ ! -e "$path" ]; then f=--force; fi
+    # The scan can be old: the worktree may have left its branch since.
+    loose=
+    if [ "$detached" = 1 ]; then loose=$(git -C "$path" rev-parse HEAD 2>/dev/null) || loose=$head
+    elif [ -e "$path" ] && ! git -C "$path" symbolic-ref -q HEAD >/dev/null 2>&1; then
+      loose=$(git -C "$path" rev-parse HEAD 2>/dev/null)
+    fi
+    if [ -z "$flag" ]; then
+      why=
+      if [ -n "$branch" ]; then
+        now=$(git -C "$repo" rev-parse -q --verify "refs/heads/$branch^{commit}" 2>/dev/null)
+        why=$(loss "$repo" "$now" "$branch" "$tmp/del")
+      fi
+      if [ -z "$why" ] && [ -n "$loose" ]; then
+        why=$(loss "$repo" "$loose" '' "$tmp/del")
+      fi
+      if [ -n "$why" ]; then
+        printf 'ERR\t%s\t%s\n' "$(oneline "kept: $why")" "$path" > "$tmp/r.$idx"
+        continue
+      fi
+    fi
     if out=$(git -C "$repo" worktree remove $f -- "$path" 2>&1); then
       if [ -n "$branch" ]; then
         tip=$(git -C "$repo" rev-parse -q --verify "refs/heads/$branch" 2>/dev/null)
@@ -1441,7 +1600,7 @@ while [ $# -ge 2 ]; do
     cat "$tmp"/r.* 2>/dev/null
     rm -f "$tmp"/r.*
   fi
-  git -C "$repo" worktree prune >/dev/null 2>&1
+  tidy "$repo"
 done
 exit 0
 "#;
@@ -1461,10 +1620,11 @@ fn remove_batch_script(batches: &[(&Path, &[&PruneCandidate])], force: bool) -> 
             args.push(sh_quote(branch));
             args.push(sh_quote(if t.info.is_missing { "1" } else { "0" }));
             args.push(sh_quote(t.info.head.as_deref().unwrap_or("")));
+            args.push(sh_quote(if t.info.branch.is_none() { "1" } else { "0" }));
         }
     }
     format!(
-        "{SCRIPT_PRELUDE}set -- {}\n{REMOVE_BATCH_BODY}",
+        "{SCRIPT_PRELUDE}{JUDGE_HELPERS}set -- {}\n{REMOVE_BATCH_BODY}",
         args.join(" ")
     )
 }
@@ -1565,6 +1725,13 @@ if [ "$with_branch" = 1 ] && [ -n "$f_branch" ]; then
   done
 fi
 cd / || exit 1
+if [ -z "$flag" ] && { [ "$with_branch" = 1 ] || [ -z "$f_branch" ]; }; then
+  why=$(loss "$repo" "$f_head" "$f_branch" '')
+  if [ -n "$why" ]; then
+    printf 'ERR\t%s\t%s\t%s\n' "$(oneline "nothing was removed: $why")" "$f_branch" "$f_wt"
+    exit 0
+  fi
+fi
 if out=$(git -C "$repo" worktree remove $flag -- "$f_wt" 2>&1); then
   note=
   if [ "$with_branch" = 1 ] && [ -n "$f_branch" ]; then
@@ -1581,7 +1748,7 @@ if out=$(git -C "$repo" worktree remove $flag -- "$f_wt" 2>&1); then
       note="worktree removed, but branch $f_branch was kept: $out"
     fi
   fi
-  git -C "$repo" worktree prune >/dev/null 2>&1
+  tidy "$repo"
   printf 'OK\t%s\t%s\t%s\n' "$(oneline "$note")" "$f_branch" "$f_wt"
 else
   printf 'ERR\t%s\t%s\t%s\n' "$(oneline "$out")" "$f_branch" "$f_wt"
@@ -1604,7 +1771,7 @@ fn targeted_rm_script(
         args.push(sh_quote(p));
     }
     format!(
-        "{SCRIPT_PRELUDE}set -- {}\n{TARGETED_RM_BODY}",
+        "{SCRIPT_PRELUDE}{JUDGE_HELPERS}set -- {}\n{TARGETED_RM_BODY}",
         args.join(" ")
     )
 }
@@ -1695,7 +1862,7 @@ fn parse_remove(output: &str) -> Vec<RemoveOutcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testgit::{commit_file, git, init_repo};
+    use crate::testgit::{commit_and_merge, commit_file, git, init_repo};
     use std::fs;
 
     /// `path` in the form the POSIX shell on this machine uses (`/c/…` on
@@ -1790,6 +1957,7 @@ mod tests {
         let main = base.join("code").join("app");
         init_repo(&main);
         git(&main, &["worktree", "add", "-b", "done", "../app-done"]);
+        commit_and_merge(&main, &base.join("code/app-done"), "done.txt");
         git(&main, &["worktree", "add", "-b", "wip", "../app-wip"]);
         commit_file(&base.join("code/app-wip"), "wip.txt");
         fs::write(base.join("code/app-wip/scratch"), "x").unwrap();
@@ -1799,7 +1967,7 @@ mod tests {
         );
         fs::write(
             base.join("code/app/.claude/worktrees/agent/big"),
-            vec![7u8; 400_000],
+            vec![7u8; 2_000_000],
         )
         .unwrap();
         git(&main, &["worktree", "add", "-b", "gone-dir", "../app-gone"]);
@@ -1839,9 +2007,11 @@ mod tests {
 
         let agent = worktree(repo, "agent");
         assert_eq!(agent.info.branch, None);
-        assert!(agent.info.status.as_ref().unwrap().merged);
+        let agent_status = agent.info.status.as_ref().unwrap();
+        assert!(agent_status.new && !agent_status.merged);
+        assert_eq!(agent_status.unique_commits, Some(0));
         let agent_size = agent.size_bytes.unwrap();
-        assert!(agent_size >= 400_000, "{agent_size}");
+        assert!(agent_size >= 2_000_000, "{agent_size}");
         assert!(
             main_wt.size_bytes.unwrap() < agent_size,
             "nested worktree is not counted twice: {:?} vs {agent_size}",
@@ -1857,7 +2027,7 @@ mod tests {
             .map(|c| c.info.display_name().to_string())
             .collect();
         names.sort();
-        assert_eq!(names, ["agent", "done", "gone-dir"]);
+        assert_eq!(names, ["done", "gone-dir"]);
     }
 
     #[test]
@@ -1948,6 +2118,112 @@ mod tests {
         assert!(!base.join("dir ty").exists());
     }
 
+    /// The host's rules must agree with the local ones; see
+    /// `tests/cli_cleanup_safety.rs` for the cases.
+    #[test]
+    fn scan_judges_like_a_local_listing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = crate::platform::canonicalize(tmp.path()).unwrap();
+        let server = base.join("server");
+        init_repo(&server);
+        let main = base.join("work").join("app");
+        let (from, to) = (server.to_str().unwrap(), main.to_str().unwrap());
+        git(&base, &["clone", "-q", from, to]);
+        git(&server, &["checkout", "-q", "--detach"]);
+        let wt = |name: &str| base.join("work").join(name);
+        for name in [
+            "fresh", "empty", "squashed", "late", "unpushed", "active", "merged",
+        ] {
+            let path = wt(name);
+            git(
+                &main,
+                &["worktree", "add", "-b", name, path.to_str().unwrap()],
+            );
+            if name != "fresh" && name != "empty" {
+                commit_file(&path, &format!("{name}-1.txt"));
+                commit_file(&path, &format!("{name}-2.txt"));
+            }
+            if ["empty", "squashed", "late", "unpushed"].contains(&name) {
+                git(&path, &["push", "-q", "-u", "origin", name]);
+            }
+        }
+        for name in ["squashed", "late"] {
+            git(&main, &["merge", "--squash", name]);
+            git(&main, &["commit", "-m", name]);
+        }
+        git(&main, &["merge", "--no-ff", "-m", "merge", "merged"]);
+        git(&main, &["push", "-q", "origin", "main"]);
+        // "empty" was pushed without a commit: new, although its upstream is gone.
+        for name in ["empty", "squashed", "late", "unpushed"] {
+            git(&main, &["push", "-q", "origin", "--delete", name]);
+        }
+        git(&wt("late"), &["rm", "-q", "late-2.txt"]);
+        git(&wt("late"), &["commit", "-m", "only copy"]);
+        git(
+            &main,
+            &["worktree", "add", "--detach", wt("loose").to_str().unwrap()],
+        );
+        commit_file(&wt("loose"), "loose.txt");
+
+        let repo = &scan_local(&base.join("work"))[0];
+        let ctx = crate::repo::discover(Some(&main)).unwrap();
+        let options = crate::worktree::ListOptions {
+            with_status: true,
+            base: Some("origin/main".to_string()),
+        };
+        for local in crate::worktree::list(&ctx, &options).unwrap() {
+            let name = local.display_name();
+            let host = worktree(repo, name).info.status.as_ref().unwrap();
+            let local = local.status.as_ref().unwrap();
+            let facts = |s: &WorktreeStatus| (s.merged, s.new, s.unique_commits, s.upstream_gone);
+            assert_eq!(facts(host), facts(local), "{name}");
+        }
+
+        let going = prune_candidates(repo, true, true, true);
+        let (kept, going): (Vec<_>, Vec<_>) =
+            going.into_iter().partition(|c| c.kept_because().is_some());
+        let names = |list: &[PruneCandidate]| {
+            let mut names: Vec<String> = list
+                .iter()
+                .map(|c| c.info.display_name().to_string())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(&going), ["merged", "squashed"]);
+        assert_eq!(names(&kept), ["late", "loose", "unpushed"]);
+
+        // The host checks again itself, whatever the scan said.
+        let all: Vec<&PruneCandidate> = going.iter().chain(&kept).collect();
+        let outcomes = parse_remove(&run_local(&remove_script(&posix(&main), &all, false)));
+        for outcome in outcomes {
+            let kept = kept.iter().any(|c| c.info.path == outcome.path);
+            assert_eq!(outcome.removed, !kept, "{outcome:?}");
+        }
+        assert!(wt("late").is_dir() && wt("loose").is_dir() && wt("unpushed").is_dir());
+    }
+
+    #[test]
+    fn remove_script_keeps_the_commits_of_a_worktree_that_left_its_branch() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = crate::platform::canonicalize(tmp.path()).unwrap();
+        let main = base.join("repo");
+        init_repo(&main);
+        git(&main, &["worktree", "add", "-b", "topic", "../topic"]);
+        let repo = &scan_local(&base)[0];
+        // Selected in the app: the branch is to stay.
+        let stale = candidate(worktree(repo, "topic"), false);
+
+        git(&base.join("topic"), &["checkout", "-q", "--detach"]);
+        commit_file(&base.join("topic"), "later.txt");
+
+        let outcomes = parse_remove(&run_local(&remove_script(&posix(&main), &[&stale], false)));
+        assert!(!outcomes[0].removed, "{:?}", outcomes[0]);
+        let message = outcomes[0].message.as_deref().unwrap();
+        assert!(message.contains("nowhere else"), "{message}");
+        assert!(base.join("topic/later.txt").exists());
+    }
+
     #[test]
     fn remove_script_rechecks_missing_and_keeps_a_moved_branch() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1966,6 +2242,8 @@ mod tests {
         fs::rename(&parked, base.join("back")).unwrap();
         fs::write(base.join("back/work.txt"), "unsaved").unwrap();
         commit_file(&base.join("moved"), "later.txt");
+        // The commit is safe elsewhere, so only the branch itself must stay.
+        git(&main, &["tag", "backup", "moved"]);
 
         let outcomes = parse_remove(&run_local(&remove_script(
             &posix(&main),
@@ -2203,7 +2481,7 @@ mod tests {
 
         let even = worktree(repo, "even-br").info.status.clone().unwrap();
         assert_eq!((even.ahead, even.behind), (Some(0), Some(0)));
-        assert!(even.merged);
+        assert!(even.new && !even.merged);
 
         let det = worktree(repo, "det-unmerged");
         assert_eq!(det.info.branch, None);
@@ -2214,7 +2492,7 @@ mod tests {
         for i in 0..10 {
             let b = format!("extra-{i:02}");
             let w = worktree(repo, &b);
-            assert!(w.info.status.as_ref().unwrap().merged, "{b}");
+            assert!(w.info.status.as_ref().unwrap().new, "{b}");
             assert!(w.size_bytes.is_some(), "{b}");
         }
     }

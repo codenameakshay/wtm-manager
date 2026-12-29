@@ -248,6 +248,9 @@ fn status_summary(w: &RemoteWorktree) -> String {
         if status.merged {
             labels.push("merged".to_string());
         }
+        if status.new {
+            labels.push("new".to_string());
+        }
     }
     if labels.is_empty() {
         if info.status.is_some() {
@@ -333,7 +336,7 @@ fn prune(
         } else {
             candidates
                 .into_iter()
-                .partition(|c| !c.info.status.as_ref().is_some_and(|s| s.dirty))
+                .partition(|c| c.kept_because().is_none())
         };
         plan.push((repo, kept, skipped));
     }
@@ -413,9 +416,10 @@ fn prune(
                 }
                 for c in skipped {
                     println!(
-                        "  skip {} ({}): uncommitted changes (use --force)",
+                        "  skip {} ({}): {} (use --force)",
                         c.info.display_name(),
-                        c.info.path.display()
+                        c.info.path.display(),
+                        c.kept_because().unwrap_or_default()
                     );
                 }
             }

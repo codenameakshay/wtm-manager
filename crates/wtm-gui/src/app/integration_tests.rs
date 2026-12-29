@@ -74,7 +74,7 @@ impl Drop for EnvGuard {
 /// Run a fixture-setup git command hermetically (fixed identity, no
 /// signing, no host global config), panicking on failure. Mirrors the `git`
 /// test helper `crate::data`'s own tests already use for the same purpose.
-fn git(dir: &Path, args: &[&str]) -> String {
+pub(super) fn git(dir: &Path, args: &[&str]) -> String {
     let out = wtm::platform::command("git")
         .args(["-c", "commit.gpgsign=false"])
         .args(args)
@@ -143,10 +143,9 @@ fn git_with_date(dir: &Path, args: &[&str], epoch_secs: i64) -> String {
 /// - one linked worktree on branch `feature-x`, with an uncommitted,
 ///   untracked file (dirty).
 ///
-/// [`Fixture::add_worktree`] grows additional linked worktrees (each
-/// trivially merged into `main`, since they start from its current tip)
-/// for tests that need more than this baseline.
-struct Fixture {
+/// [`Fixture::add_worktree`] grows additional linked worktrees (each new,
+/// without commits of its own) for tests that need more than this baseline.
+pub(super) struct Fixture {
     _tmp: TempDir,
     _env: EnvGuard,
     base: PathBuf,
@@ -154,7 +153,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let tmp = TempDir::new().expect("create tempdir");
         // Canonicalize up front so every derived path compares equal on
         // macOS (/tmp vs /private/tmp) — same reasoning as the root crate's
@@ -191,7 +190,7 @@ impl Fixture {
         fx
     }
 
-    fn root(&self) -> &Path {
+    pub(super) fn root(&self) -> &Path {
         &self.root
     }
 
@@ -204,13 +203,27 @@ impl Fixture {
     }
 
     /// Add a linked worktree on a brand new branch, from `main`'s current
-    /// tip — trivially merged into it (identical commit), and clean until
-    /// the caller writes something into it.
-    fn add_worktree(&self, branch: &str) -> PathBuf {
+    /// tip, clean until the caller writes something into it.
+    pub(super) fn add_worktree(&self, branch: &str) -> PathBuf {
         let path = self.worktree_path(branch);
         git(
             &self.root,
             &["worktree", "add", path.to_str().unwrap(), "-b", branch],
+        );
+        path
+    }
+
+    /// [`Self::add_worktree`] with a commit of its own that is merged into
+    /// `main`, so that Prune offers it.
+    pub(super) fn add_merged_worktree(&self, branch: &str) -> PathBuf {
+        let path = self.add_worktree(branch);
+        std::fs::write(path.join(format!("{branch}.txt")), "done\n").unwrap();
+        git(&path, &["add", "."]);
+        git(&path, &["commit", "-m", branch]);
+        git(&self.root, &["merge", "--no-ff", "-m", "merge", branch]);
+        git(
+            &self.root,
+            &["update-ref", "refs/remotes/origin/main", "HEAD"],
         );
         path
     }
@@ -234,7 +247,7 @@ impl Fixture {
         );
     }
 
-    fn write_untracked(&self, dir: &Path, name: &str, contents: &str) {
+    pub(super) fn write_untracked(&self, dir: &Path, name: &str, contents: &str) {
         std::fs::write(dir.join(name), contents).expect("write untracked file");
     }
 
@@ -260,7 +273,7 @@ impl Fixture {
         path
     }
 
-    fn branch_exists(&self, name: &str) -> bool {
+    pub(super) fn branch_exists(&self, name: &str) -> bool {
         !git(&self.root, &["branch", "--list", name]).is_empty()
     }
 
@@ -281,7 +294,7 @@ impl Fixture {
 
     /// Open this fixture's repository the same way `main.rs`/the sidebar
     /// does.
-    fn open(&self) -> OpenRepo {
+    pub(super) fn open(&self) -> OpenRepo {
         data::open_repo(&self.root).expect("open fixture repo")
     }
 
@@ -363,7 +376,7 @@ impl Fixture {
 /// [`open_app_with_prefs`] with `Prefs::default()` — every test that
 /// doesn't care what preferences the app starts with (nearly all of them)
 /// uses this instead.
-fn open_app(
+pub(super) fn open_app(
     cx: &mut TestAppContext,
     initial: Option<OpenRepo>,
 ) -> (Entity<WtmApp>, &mut VisualTestContext) {
@@ -421,7 +434,7 @@ fn open_app_with_prefs(
 /// instant `predicate` is satisfied, before that follow-up reload gets a
 /// chance to run. Panics (with a clear message, not a hang) if the
 /// dispatcher fully parks without ever satisfying `predicate`.
-fn run_until<T: 'static>(
+pub(super) fn run_until<T: 'static>(
     cx: &mut VisualTestContext,
     view: &Entity<T>,
     mut predicate: impl FnMut(&T) -> bool,
@@ -1089,10 +1102,10 @@ fn prune_computes_candidates_and_reports_removed_and_skipped_honestly(cx: &mut T
     let missing_path = fx.add_worktree("missing-branch");
     std::fs::remove_dir_all(&missing_path).unwrap();
 
-    let merged_dirty_path = fx.add_worktree("merged-dirty"); // same tip as main -> merged
+    let merged_dirty_path = fx.add_merged_worktree("merged-dirty");
     fx.write_untracked(&merged_dirty_path, "wip.txt", "not committed\n");
 
-    let merged_clean_path = fx.add_worktree("merged-clean");
+    let merged_clean_path = fx.add_merged_worktree("merged-clean");
 
     let repo = fx.open();
     let (view, cx) = open_app(cx, Some(repo));
@@ -1126,21 +1139,12 @@ fn prune_computes_candidates_and_reports_removed_and_skipped_honestly(cx: &mut T
             .map(|c| c.info.display_name().to_string())
             .collect();
         names.sort();
-        // `feature-x` is branched straight from `main`'s tip with no
-        // commits of its own (see `Fixture::new`), so its tip *is* an
-        // ancestor of `main` -- it is a real, correct merged candidate too,
-        // exactly like `merged-clean`/`merged-dirty`. Verified independently
-        // against the real `wtm` CLI: `wtm prune --merged --dry-run` against
-        // the equivalent fixture reports `feature-x ... [merged]`.
+        // `feature-x` has no commits of its own (see `Fixture::new`): it is
+        // new, not merged, and never offered.
         assert_eq!(
             names,
-            vec![
-                "feature-x",
-                "merged-clean",
-                "merged-dirty",
-                "missing-branch"
-            ],
-            "the merged toggle adds every merged candidate, including feature-x"
+            vec!["merged-clean", "merged-dirty", "missing-branch"],
+            "the merged toggle adds every merged candidate, and nothing new"
         );
     });
 
@@ -1158,17 +1162,16 @@ fn prune_computes_candidates_and_reports_removed_and_skipped_honestly(cx: &mut T
             .as_ref()
             .expect("a status message must report the outcome");
         // Removed: `missing-branch` (always force-removed) and
-        // `merged-clean`. Skipped (dirty, no force): `feature-x` and
-        // `merged-dirty`.
+        // `merged-clean`. Skipped (dirty, no force): `merged-dirty`.
         assert!(status.text.contains("pruned 2"), "{}", status.text);
         assert!(
-            status.text.contains("feature-x") && status.text.contains("merged-dirty"),
-            "both dirty candidates must be named as skipped: {}",
+            status.text.contains("merged-dirty"),
+            "the dirty candidate must be named as skipped: {}",
             status.text
         );
         assert!(
             !status.error,
-            "a partial success (two honest dirty skips) is not itself a failure"
+            "a partial success (an honest dirty skip) is not itself a failure"
         );
     });
     cx.run_until_parked();
@@ -1188,7 +1191,7 @@ fn prune_computes_candidates_and_reports_removed_and_skipped_honestly(cx: &mut T
     assert!(fx.branch_exists("merged-dirty"));
     assert!(
         fx.worktree_path("feature-x").is_dir(),
-        "feature-x is also a merged-but-dirty candidate and must survive too"
+        "feature-x is new and must survive"
     );
     assert!(fx.branch_exists("feature-x"));
     assert!(
@@ -1202,7 +1205,7 @@ fn prune_computes_candidates_and_reports_removed_and_skipped_honestly(cx: &mut T
 #[gpui::test]
 fn prune_dialog_recomputes_merged_candidates_when_status_lands(cx: &mut TestAppContext) {
     let fx = Fixture::new();
-    let _merged = fx.add_worktree("merged-clean");
+    let _merged = fx.add_merged_worktree("merged-clean");
     let repo = fx.open();
     let (view, cx) = open_app(cx, Some(repo));
     cx.run_until_parked();
@@ -1258,7 +1261,7 @@ fn prune_dialog_recomputes_merged_candidates_when_status_lands(cx: &mut TestAppC
 #[gpui::test]
 fn fast_pass_does_not_clear_an_open_prune_dialog(cx: &mut TestAppContext) {
     let fx = Fixture::new();
-    let _merged = fx.add_worktree("merged-clean");
+    let _merged = fx.add_merged_worktree("merged-clean");
     let repo = fx.open();
     let (view, cx) = open_app(cx, Some(repo));
     cx.run_until_parked();
@@ -1320,8 +1323,8 @@ fn watcher_changes_during_a_prune_only_mark_stale_and_reload_once_at_the_end(
     cx: &mut TestAppContext,
 ) {
     let fx = Fixture::new();
-    let merged_a = fx.add_worktree("merged-a");
-    let merged_b = fx.add_worktree("merged-b");
+    let merged_a = fx.add_merged_worktree("merged-a");
+    let merged_b = fx.add_merged_worktree("merged-b");
 
     let repo = fx.open();
     let (view, cx) = open_app(cx, Some(repo));
@@ -1385,7 +1388,7 @@ fn watcher_changes_during_a_prune_only_mark_stale_and_reload_once_at_the_end(
     assert!(!merged_b.is_dir(), "merged-b must have been pruned");
     assert!(
         fx.worktree_path("feature-x").is_dir(),
-        "feature-x is merged but dirty, so an unforced prune must leave it"
+        "feature-x is new, so a prune must leave it"
     );
 }
 
@@ -3066,8 +3069,10 @@ fn host_remove_selected_deletes_and_rescans(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn host_cleanup_removes_merged_and_skips_dirty_without_force(cx: &mut TestAppContext) {
-    let fx = Fixture::new(); // feature-x is merged and dirty
-    let done = fx.add_worktree("done");
+    let fx = Fixture::new(); // feature-x is new, so it is never offered
+    let done = fx.add_merged_worktree("done");
+    let dirty = fx.add_merged_worktree("done-dirty");
+    fx.write_untracked(&dirty, "scratch.txt", "uncommitted\n");
     let solo = fx.sibling_repo("solo");
     // Detached from `main`'s tip, then committed into: its HEAD is now a
     // descendant of `origin/main`, not merged into it. Clean Up must leave
@@ -3102,7 +3107,7 @@ fn host_cleanup_removes_merged_and_skips_dirty_without_force(cx: &mut TestAppCon
         let names = confirm_names(app);
         assert_eq!(
             names,
-            BTreeSet::from(["done".to_string(), "feature-x".to_string()]),
+            BTreeSet::from(["done".to_string(), "done-dirty".to_string()]),
             "the unmerged detached worktree must not be a candidate: {names:?}"
         );
     });
@@ -3115,11 +3120,8 @@ fn host_cleanup_removes_merged_and_skips_dirty_without_force(cx: &mut TestAppCon
         !fx.branch_exists("done"),
         "Clean Up deletes merged branches"
     );
-    assert!(
-        fx.worktree_path("feature-x").is_dir(),
-        "a dirty worktree survives without force"
-    );
-    assert!(fx.branch_exists("feature-x"));
+    assert!(dirty.is_dir(), "a dirty worktree survives without force");
+    assert!(fx.branch_exists("done-dirty"));
     assert!(
         detached.is_dir(),
         "an unmerged detached worktree survives Clean Up"
@@ -3134,12 +3136,12 @@ fn host_cleanup_removes_merged_and_skips_dirty_without_force(cx: &mut TestAppCon
             status.text
         );
         assert!(
-            status.text.contains("failed: feature-x: "),
+            status.text.contains("failed: done-dirty: "),
             "{}",
             status.text
         );
         assert!(host_worktree(app, "done").is_none());
-        assert!(host_worktree(app, "feature-x").is_some());
+        assert!(host_worktree(app, "done-dirty").is_some());
     });
 }
 

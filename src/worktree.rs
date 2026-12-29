@@ -15,11 +15,11 @@
 //! - **upstream_gone**: the branch has upstream configuration
 //!   (`branch.<name>.merge` in config) but the upstream ref no longer
 //!   exists.
-//! - **merged**: the branch tip is an ancestor of (or equal to) the resolved
-//!   base tip. The base is resolved once in the MAIN repository from
-//!   [`ListOptions::base`] via revparse. An explicit base must resolve; only
-//!   an unset base uses the main worktree's HEAD. The main worktree and a
-//!   worktree whose branch IS the base are never flagged merged.
+//! - **merged**, **new**, **unique commits**: see `src/landing.rs`. The base
+//!   is resolved once in the MAIN repository from [`ListOptions::base`] via
+//!   revparse. An explicit base must resolve; only an unset base uses the main
+//!   worktree's HEAD. The main worktree and a worktree whose branch IS the
+//!   base (or its local counterpart) are never flagged.
 
 use std::collections::HashMap;
 use std::fs;
@@ -37,6 +37,7 @@ use crate::gitfast::refs::RefTable;
 use crate::gitfast::registry::read_linked_entries;
 use crate::gitfast::status::{worktree_dirty_count, SharedStatusContext};
 use crate::gitfast::{from_git2_oid, to_git2_oid, Oid20};
+use crate::landing::{self, History, Tip, Verdict};
 use crate::model::{WorktreeInfo, WorktreeStatus};
 use crate::repo::RepoContext;
 
@@ -161,6 +162,7 @@ pub fn list(ctx: &RepoContext, opts: &ListOptions) -> Result<Vec<WorktreeInfo>> 
     let mut ab_cache: HashMap<(Oid20, Oid20), Option<(usize, usize)>> = HashMap::new();
     let mut merged_cache: HashMap<Oid20, bool> = HashMap::new();
     let mut graph_statuses: Vec<GraphStatus> = Vec::with_capacity(infos.len());
+    let mut history: Option<History> = None;
 
     for (info, &tip_oid) in infos.iter().zip(&tip_oids) {
         if info.is_missing || crate::platform::is_foreign_path(&info.path) {
@@ -218,16 +220,14 @@ pub fn list(ctx: &RepoContext, opts: &ListOptions) -> Result<Vec<WorktreeInfo>> 
             }
         }
 
-        let merged = match (tip_oid, base.as_ref()) {
-            (Some(_), Some(_)) if info.is_main => false,
-            (Some(tip), Some(base_ref)) => {
-                let is_base_itself = info
-                    .branch
-                    .as_deref()
-                    .is_some_and(|name| base_ref.names.iter().any(|n| n == name));
-                if is_base_itself {
-                    false
-                } else if base_ref.oid20 == Some(tip) {
+        let is_base_itself = info
+            .branch
+            .as_deref()
+            .zip(base.as_ref())
+            .is_some_and(|(name, base_ref)| base_ref.names.iter().any(|n| n == name));
+        let in_base = match (tip_oid, base.as_ref()) {
+            (Some(tip), Some(base_ref)) if !info.is_main && !is_base_itself => {
+                if base_ref.oid20 == Some(tip) {
                     true
                 } else if let Some(&cached) = merged_cache.get(&tip) {
                     cached
@@ -253,11 +253,29 @@ pub fn list(ctx: &RepoContext, opts: &ListOptions) -> Result<Vec<WorktreeInfo>> 
             _ => false,
         };
 
+        let mut verdict = Verdict::default();
+        if let Some(tip) = tip_oid.filter(|_| !info.is_main && !is_base_itself) {
+            if history.is_none() {
+                history = History::open(&ctx.git_dir, base.as_ref().map(|b| b.oid)).ok();
+            }
+            if let Some(history) = history.as_mut() {
+                let branch = info.branch.as_deref();
+                verdict = history.judge(&Tip {
+                    oid: to_git2_oid(tip),
+                    branch,
+                    log: landing::reflog_path(&ctx.git_dir, &info.name, branch),
+                    in_base,
+                    own_upstream: branch.is_some_and(|b| history.has_own_upstream(b)),
+                    upstream_gone: gone,
+                });
+            }
+        }
+
         graph_statuses.push(GraphStatus {
             ahead,
             behind,
             upstream_gone: gone,
-            merged,
+            verdict,
         });
     }
 
@@ -291,7 +309,9 @@ pub fn list(ctx: &RepoContext, opts: &ListOptions) -> Result<Vec<WorktreeInfo>> 
                         ahead: gs.ahead,
                         behind: gs.behind,
                         upstream_gone: gs.upstream_gone,
-                        merged: gs.merged,
+                        merged: gs.verdict.merged,
+                        new: gs.verdict.new,
+                        unique_commits: gs.verdict.unique_commits,
                     });
                 }
             }
@@ -316,12 +336,7 @@ fn list_via_git2(ctx: &RepoContext, opts: &ListOptions) -> Result<Vec<WorktreeIn
         drop(main_repo);
         infos.par_iter_mut().for_each(|info| {
             if !info.is_missing && !crate::platform::is_foreign_path(&info.path) {
-                info.status = compute_status(
-                    &info.path,
-                    info.branch.as_deref(),
-                    info.is_main,
-                    base.as_ref(),
-                );
+                info.status = compute_status(ctx, info, base.as_ref());
             }
         });
     }
@@ -334,7 +349,7 @@ struct GraphStatus {
     ahead: Option<usize>,
     behind: Option<usize>,
     upstream_gone: bool,
-    merged: bool,
+    verdict: Verdict,
 }
 
 type OidMeta = (Option<String>, Option<i64>, Option<Oid20>);
@@ -1196,6 +1211,14 @@ fn resolve_base(repo: &git2::Repository, base: Option<&str>) -> Result<Option<Re
                 names.push(short.to_string());
             }
         }
+        // `origin/HEAD` or `origin/main` also protects a local `main`.
+        if let Some(local) = reference
+            .and_then(|r| r.resolve().ok())
+            .and_then(|r| Some(r.name().ok()?.strip_prefix("refs/remotes/")?.to_string()))
+            .and_then(|name| Some(name.split_once('/')?.1.to_string()))
+        {
+            names.push(local);
+        }
         return Ok(Some(ResolvedBase {
             oid,
             oid20: from_git2_oid(oid),
@@ -1227,12 +1250,11 @@ fn resolve_base(repo: &git2::Repository, base: Option<&str>) -> Result<Option<Re
 /// cannot be opened; individual sub-checks degrade to their zero values
 /// rather than failing the whole listing.
 fn compute_status(
-    path: &Path,
-    branch: Option<&str>,
-    is_main: bool,
+    ctx: &RepoContext,
+    info: &WorktreeInfo,
     base: Option<&ResolvedBase>,
 ) -> Option<WorktreeStatus> {
-    let repo = git2::Repository::open(path).ok()?;
+    let repo = git2::Repository::open(&info.path).ok()?;
 
     let dirty_count = repo.statuses(Some(&mut dirty_status_options())).ok()?.len();
     let dirty = dirty_count > 0;
@@ -1242,7 +1264,7 @@ fn compute_status(
     let mut gone = false;
     let mut tip: Option<git2::Oid> = None;
 
-    if let Some(name) = branch {
+    if let Some(name) = info.branch.as_deref() {
         if let Ok(local) = repo.find_branch(name, git2::BranchType::Local) {
             tip = local.get().target();
             if let Ok(upstream) = local.upstream() {
@@ -1266,31 +1288,59 @@ fn compute_status(
             .map(|c| c.id());
     }
 
-    let merged = match (tip, base) {
-        (Some(_), Some(_)) if is_main => false,
-        (Some(tip_oid), Some(base_ref)) => {
-            let is_base_itself =
-                branch.is_some_and(|name| base_ref.names.iter().any(|n| n == name));
-            if is_base_itself {
-                false
-            } else {
-                tip_oid == base_ref.oid
-                    || repo
-                        .graph_descendant_of(base_ref.oid, tip_oid)
-                        .unwrap_or(false)
-            }
-        }
-        _ => false,
-    };
-
+    let verdict = tip.map_or(Verdict::default(), |tip| judge(ctx, info, tip, gone, base));
     Some(WorktreeStatus {
         dirty,
         dirty_count,
         ahead,
         behind,
         upstream_gone: gone,
-        merged,
+        merged: verdict.merged,
+        new: verdict.new,
+        unique_commits: verdict.unique_commits,
     })
+}
+
+fn judge(
+    ctx: &RepoContext,
+    info: &WorktreeInfo,
+    tip: git2::Oid,
+    upstream_gone: bool,
+    base: Option<&ResolvedBase>,
+) -> Verdict {
+    let branch = info.branch.as_deref();
+    let is_base_itself = branch
+        .zip(base)
+        .is_some_and(|(name, base)| base.names.iter().any(|n| n == name));
+    if info.is_main || is_base_itself {
+        return Verdict::default();
+    }
+    let Ok(mut history) = History::open(&ctx.git_dir, base.map(|b| b.oid)) else {
+        return Verdict::default();
+    };
+    history.judge(&Tip {
+        oid: tip,
+        branch,
+        log: landing::reflog_path(&ctx.git_dir, &info.name, branch),
+        in_base: history.in_base(tip),
+        own_upstream: branch.is_some_and(|b| history.has_own_upstream(b)),
+        upstream_gone,
+    })
+}
+
+/// Judge one worktree outside a full listing, for the app's single-row
+/// refresh. `base` is the listing's base (see [`listing_base`]).
+pub fn judge_one(
+    ctx: &RepoContext,
+    info: &WorktreeInfo,
+    tip: git2::Oid,
+    upstream_gone: bool,
+    base: Option<&str>,
+) -> Verdict {
+    let base = git2::Repository::open_bare(&ctx.git_dir)
+        .ok()
+        .and_then(|repo| resolve_base(&repo, base).ok().flatten());
+    judge(ctx, info, tip, upstream_gone, base.as_ref())
 }
 
 /// Does `branch` have upstream configuration (`branch.<name>.merge`) whose
@@ -1471,7 +1521,7 @@ pub fn short_id(repo: &git2::Repository, oid: git2::Oid) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testgit::{commit_file, git, init_repo};
+    use crate::testgit::{commit_and_merge, commit_file, git, init_repo};
 
     /// tmp dir with `main/` containing an initialized repo (branch "main",
     /// one commit).
@@ -1680,9 +1730,13 @@ mod tests {
     #[test]
     fn merged_against_default_base_main_head() {
         let (tmp, ctx) = fixture();
-        // "done" points at main's tip -> merged.
+        // "done" has its commit in main -> merged.
         let done = tmp.path().join("wts").join("done");
         add_worktree(&ctx, &done, "done");
+        commit_and_merge(&ctx.main_root, &done, "done.txt");
+        // "fresh" points at main's tip and has no commits of its own -> new.
+        let fresh = tmp.path().join("wts").join("fresh");
+        add_worktree(&ctx, &fresh, "fresh");
         // "wip" has an extra commit -> not merged.
         let wip = tmp.path().join("wts").join("wip");
         add_worktree(&ctx, &wip, "wip");
@@ -1691,6 +1745,8 @@ mod tests {
         let infos = list(&ctx, &status_opts()).unwrap();
         assert!(entry(&infos, "done").status.as_ref().unwrap().merged);
         assert!(!entry(&infos, "wip").status.as_ref().unwrap().merged);
+        let fresh = entry(&infos, "fresh").status.as_ref().unwrap();
+        assert!(fresh.new && !fresh.merged);
         // The base's own worktree (branch == base shorthand) is never merged.
         assert!(!entry(&infos, "main").status.as_ref().unwrap().merged);
     }
@@ -1741,6 +1797,7 @@ mod tests {
         let (tmp, ctx) = fixture();
         let done = tmp.path().join("wts").join("done");
         add_worktree(&ctx, &done, "done");
+        commit_and_merge(&ctx.main_root, &done, "done.txt");
 
         // Explicit base "main".
         let opts = ListOptions {
@@ -1776,11 +1833,13 @@ mod tests {
 
     #[test]
     fn unreadable_worktree_status_is_unavailable() {
-        let (tmp, _ctx) = fixture();
+        let (tmp, ctx) = fixture();
         let not_a_repo = tmp.path().join("not-a-repository");
         fs::create_dir(&not_a_repo).unwrap();
 
-        assert!(compute_status(&not_a_repo, Some("main"), false, None).is_none());
+        let mut info = list(&ctx, &ListOptions::default()).unwrap().remove(0);
+        info.path = not_a_repo;
+        assert!(compute_status(&ctx, &info, None).is_none());
     }
 
     #[test]
@@ -2127,9 +2186,10 @@ mod tests {
         );
         git(&ctx.main_root, &["push", "-u", "origin", "main"]);
 
-        // 1. Merged branch tracking origin/main (0 ahead, 0 behind, merged).
+        // 1. Merged branch tracking origin/main.
         let w_merged = tmp.path().join("wts").join("merged");
         add_worktree(&ctx, &w_merged, "merged-br");
+        commit_and_merge(&ctx.main_root, &w_merged, "merged.txt");
         git(
             &w_merged,
             &["branch", "--set-upstream-to=origin/main", "merged-br"],
@@ -2236,6 +2296,12 @@ mod tests {
                                 f.name
                             );
                             assert_eq!(fs.merged, ss.merged, "merged mismatch for {}", f.name);
+                            assert_eq!(fs.new, ss.new, "new mismatch for {}", f.name);
+                            assert_eq!(
+                                fs.unique_commits, ss.unique_commits,
+                                "unique_commits mismatch for {}",
+                                f.name
+                            );
                         }
                         (None, None) => {}
                         other => panic!("status presence mismatch for {}: {other:?}", f.name),

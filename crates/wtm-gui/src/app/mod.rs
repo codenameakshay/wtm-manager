@@ -12,6 +12,8 @@
 //! every submodule calls them.
 
 mod chrome;
+#[cfg(test)]
+mod cleanup_tests;
 mod commands;
 mod dialog_actions;
 mod dialog_forms;
@@ -36,6 +38,7 @@ use gpui::{
     UniformListScrollHandle, Window, WindowAppearance,
 };
 use wtm::commands::prune::{PruneCandidate, PruneReport};
+use wtm::commands::remove::{DeletedBranch, Removed};
 use wtm::model::WorktreeInfo;
 use wtm::registry::{self, RepoEntry};
 use wtm::remote::{self, Host};
@@ -148,6 +151,9 @@ enum MenuTarget {
 struct StatusMessage {
     text: String,
     error: bool,
+    /// Shown in full, and until it is clicked or replaced: it says how to
+    /// restore something.
+    keep: bool,
 }
 
 /// State for the bulk-remove confirmation shown when Remove is invoked
@@ -631,7 +637,26 @@ impl WtmApp {
         self.status = Some(StatusMessage {
             text: text.into(),
             error,
+            keep: false,
         });
+    }
+
+    /// Report a removal. When it deleted branches, the message stays, because
+    /// it has the commands that bring them back.
+    fn set_removal_status(
+        &mut self,
+        text: String,
+        deleted: &[DeletedBranch],
+        error: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut lines = vec![text];
+        lines.extend(deleted.iter().map(|b| format!("Deleted branch {b}")));
+        self.set_status(lines.join("\n"), error);
+        if let Some(status) = &mut self.status {
+            status.keep = !deleted.is_empty();
+        }
+        cx.notify();
     }
 
     /// `set_status(text, true)` plus the `cx.notify()` every call site

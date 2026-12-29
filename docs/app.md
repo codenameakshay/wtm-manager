@@ -158,14 +158,18 @@ if a setup command fails; the log says which one and why.
 
 **Remove** (⌘⌫ or Delete) confirms before doing anything, refuses on the
 main worktree unconditionally, and requires the Force toggle before
-touching a dirty worktree. A "delete branch too" toggle is disabled with a
-reason when the branch is in `prune.protected_branches`.
+losing uncommitted changes or commits that exist nowhere else. A "delete
+branch too" toggle is disabled with a reason when the branch is in
+`prune.protected_branches`. The footer then shows the deleted branch's commit
+and the command that restores it, until you click it.
 
 **Prune** (⌘⇧P) mirrors `wtm prune --merged --gone`: Merged and Gone toggles
 recompute the candidate list live (the same selection logic as the CLI, so
 the main worktree and protected branches are never candidates), a Force
-toggle covers dirty candidates, and the confirm button reports counts
-removed/skipped/failed honestly rather than claiming a uniform success.
+toggle covers candidates whose work would be lost (without it, their rows say
+why they are kept), and the footer reports counts removed/skipped/failed
+honestly rather than claiming a uniform success. New branches, without commits
+of their own, carry a `new` pill and are never candidates.
 
 Selecting more than one row (see Multi-select below) and pressing ⌘⌫ opens a
 bulk-remove confirmation instead of the single-target dialog, built from the
@@ -300,7 +304,7 @@ button.
 **Freeing space.** Two actions remove worktrees. Both run on the
 background executor, and both end with one confirmation that lists every
 worktree, how much space it frees, and a **Force** toggle when any
-worktree has uncommitted changes:
+worktree has uncommitted changes or commits that exist nowhere else:
 
 - **Remove.** Click rows to select them, then press ⌘⌫ or use the
   selection bar. The main worktree cannot be selected, and protected
@@ -311,7 +315,8 @@ worktree has uncommitted changes:
   deletes the branches of merged and upstream-gone worktrees.
 
 Removal always goes through `git worktree remove` and then
-`git worktree prune`. Without Force, git refuses a dirty worktree. A
+`git worktree prune`. Without Force, git refuses a dirty worktree, and a
+worktree whose commits exist nowhere else is kept. A
 worktree the scan saw as missing is forced only if it is still gone, and a
 branch is deleted only if it still points at the scanned commit. A second
 removal on a host cannot start while one is still running there, even

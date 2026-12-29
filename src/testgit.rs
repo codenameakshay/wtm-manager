@@ -48,3 +48,11 @@ pub(crate) fn commit_file(dir: &Path, file: &str) {
     git(dir, &["add", "."]);
     git(dir, &["commit", "-m", file]);
 }
+
+/// Commit in `worktree` and fast-forward `main` (checked out at `root`) to it,
+/// so the branch is really merged rather than new.
+pub(crate) fn commit_and_merge(root: &Path, worktree: &Path, file: &str) {
+    commit_file(worktree, file);
+    let tip = git(worktree, &["rev-parse", "HEAD"]);
+    git(root, &["merge", "--no-ff", "-m", file, &tip]);
+}

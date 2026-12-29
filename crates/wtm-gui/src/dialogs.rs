@@ -945,6 +945,9 @@ pub struct RemoveState {
     pub busy: bool,
     /// Set when a remove attempt fails; shown inline and cleared on retry.
     pub error: Option<String>,
+    /// An attempt was refused because commits would be lost, so the Force
+    /// toggle is offered.
+    pub loses_commits: bool,
 }
 
 impl RemoveState {
@@ -963,6 +966,7 @@ impl RemoveState {
             branch_protected,
             busy: false,
             error: None,
+            loses_commits: false,
         }
     }
 
@@ -970,12 +974,18 @@ impl RemoveState {
         self.target.status.as_ref().is_some_and(|s| s.dirty)
     }
 
+    /// Removing would lose uncommitted changes, or commits that exist nowhere
+    /// else.
+    pub fn needs_force(&self) -> bool {
+        self.is_dirty() || self.loses_commits
+    }
+
     /// Whether the destructive button may fire: never for the main
     /// worktree (removing it would leave the repository without one), and
     /// a dirty worktree needs the explicit Force toggle first so
     /// uncommitted changes are never discarded by a stray click.
     pub fn can_confirm(&self) -> bool {
-        !self.target.is_main && !self.busy && (!self.is_dirty() || self.force)
+        !self.target.is_main && !self.busy && (!self.needs_force() || self.force)
     }
 }
 
@@ -1010,6 +1020,11 @@ impl PruneState {
         }
     }
 
+    /// How many candidates would really go with the current Force setting.
+    pub fn going(&self) -> usize {
+        going(&self.candidates, self.force)
+    }
+
     /// Recompute `candidates` from the current listing. Candidate selection
     /// is pure and cheap (see `wtm::commands::prune::candidates`), so this
     /// runs directly on every toggle change instead of round-tripping
@@ -1024,6 +1039,15 @@ impl Default for PruneState {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// How many of `candidates` a removal takes; the others would lose work and are
+/// kept unless `force`.
+pub fn going(candidates: &[PruneCandidate], force: bool) -> usize {
+    candidates
+        .iter()
+        .filter(|c| force || c.kept_because().is_none())
+        .count()
 }
 
 /// Color a prune reason by what it means: `missing`/`gone` are the reasons
@@ -1043,7 +1067,23 @@ fn reason_color(reason: &str, theme: &Theme) -> Hsla {
 /// than a plain wash — the affected worktree gets real room, so each row
 /// reads as a real, weighty item about to be destroyed, not a throwaway
 /// list line.
-pub fn render_candidate_row(candidate: &PruneCandidate, theme: &Theme) -> impl IntoElement {
+///
+/// Without `force`, a candidate whose work would be lost stays, and the row
+/// says why instead.
+pub fn render_candidate_row(
+    candidate: &PruneCandidate,
+    force: bool,
+    theme: &Theme,
+) -> impl IntoElement {
+    let kept = candidate.kept_because();
+    let note = kept.map(|reason| {
+        if force {
+            format!("will be lost: {reason}")
+        } else {
+            format!("kept: {reason}")
+        }
+    });
+    let is_kept = note.is_some() && !force;
     div()
         .flex()
         .items_center()
@@ -1058,8 +1098,25 @@ pub fn render_candidate_row(candidate: &PruneCandidate, theme: &Theme) -> impl I
                 .min_w_0()
                 .truncate()
                 .text_size(px(TEXT_BASE))
-                .text_color(theme.text)
-                .child(candidate.info.display_name().to_string()),
+                .text_color(if is_kept {
+                    theme.text_faint
+                } else {
+                    theme.text
+                })
+                .child(candidate.info.display_name().to_string())
+                .when_some(note, |this, note| {
+                    this.child(
+                        div()
+                            .truncate()
+                            .text_size(px(TEXT_XS))
+                            .text_color(if is_kept {
+                                theme.text_faint
+                            } else {
+                                theme.danger
+                            })
+                            .child(note),
+                    )
+                }),
         )
         .child(
             div()
@@ -1073,7 +1130,7 @@ pub fn render_candidate_row(candidate: &PruneCandidate, theme: &Theme) -> impl I
                         .iter()
                         .map(|reason| ui::pill(*reason, reason_color(reason, theme))),
                 )
-                .when(candidate.delete_branch, |this| {
+                .when(candidate.delete_branch && !is_kept, |this| {
                     this.child(
                         div()
                             .text_size(px(TEXT_XS))
@@ -1292,6 +1349,8 @@ mod tests {
                 behind: None,
                 upstream_gone: false,
                 merged: false,
+                new: false,
+                unique_commits: None,
             }),
         }
     }
@@ -1368,6 +1427,8 @@ mod tests {
             behind: None,
             upstream_gone: false,
             merged: true,
+            new: false,
+            unique_commits: None,
         });
         let rows = vec![merged_row];
 
@@ -1393,6 +1454,8 @@ mod tests {
             behind: None,
             upstream_gone: true,
             merged: true,
+            new: false,
+            unique_commits: None,
         });
         let mut protected_row = worktree("release", false, false);
         protected_row.status = main_row.status.clone();

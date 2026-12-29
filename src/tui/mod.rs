@@ -114,6 +114,10 @@ pub fn run(global: &GlobalArgs) -> Result<()> {
     let result = event_loop(&mut app, &mut terminal, &ctx, &config, pending);
     drop(terminal);
     drop(guard);
+    // Printed here, where the text can still be read and copied later.
+    for branch in &app.deleted_branches {
+        eprintln!("Deleted branch {branch}");
+    }
 
     // Terminal is restored; now the switch target (if any) can be handled.
     if let Some(path) = result? {
@@ -324,7 +328,8 @@ fn run_effect(
             }))
         }
         Effect::Remove { info, force } => {
-            let msg = if remove::contains_cwd(&info.path) {
+            let inside = remove::contains_cwd(&info.path);
+            let msg = if inside && crate::cdfile::cd_file().is_none() {
                 Msg::ActionOutcome {
                     text: format!(
                         "refusing to remove '{}': it contains the current directory (cd elsewhere first)",
@@ -334,7 +339,16 @@ fn run_effect(
                     refresh: false,
                 }
             } else {
-                match remove::remove_worktree(ctx, &info, force, true) {
+                let removed = remove::remove_worktree(ctx, &info, force, true).and_then(|()| {
+                    // The shell setup moves the user to the main worktree when
+                    // the TUI exits.
+                    if inside {
+                        std::env::set_current_dir(&ctx.main_root)?;
+                        crate::cdfile::request(&ctx.main_root)?;
+                    }
+                    Ok(())
+                });
+                match removed {
                     Ok(()) => Msg::ActionOutcome {
                         text: format!("removed worktree '{}'", info.display_name()),
                         error: false,
@@ -351,19 +365,7 @@ fn run_effect(
         }
         Effect::Prune { candidates, force } => {
             let report = prune::execute(ctx, &candidates, force, false, &|_| {});
-            let mut text = format!("pruned {} worktree(s)", report.removed);
-            if !report.skipped.is_empty() {
-                text.push_str(&format!("; skipped (dirty): {}", report.skipped.join(", ")));
-            }
-            if !report.failures.is_empty() {
-                text.push_str(&format!("; failed: {}", report.failures.join("; ")));
-            }
-            let msg = Msg::ActionOutcome {
-                text,
-                error: !report.failures.is_empty(),
-                refresh: true,
-            };
-            Ok(Some(msg))
+            Ok(Some(Msg::Pruned(report)))
         }
         Effect::OpenEditor { path } => {
             let msg = match open::spawn_editor(config, &path) {

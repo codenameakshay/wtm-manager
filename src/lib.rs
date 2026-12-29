@@ -16,6 +16,7 @@ pub mod config;
 pub mod error;
 pub mod gitcmd;
 pub(crate) mod gitfast;
+pub(crate) mod landing;
 pub mod model;
 pub mod output;
 pub mod platform;
