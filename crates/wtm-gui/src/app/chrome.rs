@@ -1029,7 +1029,7 @@ impl WtmApp {
         let content_column = self.content_column(window);
 
         div()
-            .h(px(theme::FOOTER_HEIGHT))
+            .min_h(px(theme::FOOTER_HEIGHT))
             .w_full()
             .flex()
             .flex_none()
@@ -1050,6 +1050,25 @@ impl WtmApp {
                     .min_w_0()
                     .overflow_hidden()
                     .child(match &self.status {
+                        Some(message) if message.keep => div()
+                            .id("kept-status")
+                            .flex()
+                            .flex_col()
+                            .py(px(theme::SPACE_6))
+                            .max_h(px(160.0))
+                            .overflow_y_scroll()
+                            .text_color(if message.error {
+                                theme.danger
+                            } else {
+                                theme.text_muted
+                            })
+                            .children(message.text.lines().map(str::to_string))
+                            .child(div().text_color(theme.text_ghost).child("Click to dismiss"))
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.status = None;
+                                cx.notify();
+                            }))
+                            .into_any_element(),
                         Some(message) => div()
                             .min_w_0()
                             .truncate()

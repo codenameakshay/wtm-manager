@@ -759,7 +759,7 @@ impl WtmApp {
                 match removed.branch {
                     None => self.set_info("worktree removed".to_string(), cx),
                     Some(Ok(branch)) => {
-                        self.set_info(format!("worktree removed and branch deleted: {branch}"), cx)
+                        self.set_removal_status("worktree removed".into(), &[branch], false, cx)
                     }
                     Some(Err(e)) => self.set_error(e.to_string(), cx),
                 }
@@ -919,19 +919,12 @@ impl WtmApp {
         for kept in &report.kept {
             parts.push(format!("kept {}: {}", kept.name, kept.reason));
         }
-        for branch in &report.deleted_branches {
-            parts.push(format!("deleted branch {branch}"));
-        }
         let has_failures = !report.failures.is_empty();
         if has_failures {
             parts.push(format!("failed: {}", report.failures.join("; ")));
         }
         let message = parts.join(" · ");
-        if has_failures {
-            self.set_error(message, cx);
-        } else {
-            self.set_info(message, cx);
-        }
+        self.set_removal_status(message, &report.deleted_branches, has_failures, cx);
         self.reload(cx);
         cx.notify();
     }

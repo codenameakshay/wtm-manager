@@ -114,6 +114,10 @@ pub fn run(global: &GlobalArgs) -> Result<()> {
     let result = event_loop(&mut app, &mut terminal, &ctx, &config, pending);
     drop(terminal);
     drop(guard);
+    // Printed here, where the text can still be read and copied later.
+    for branch in &app.deleted_branches {
+        eprintln!("Deleted branch {branch}");
+    }
 
     // Terminal is restored; now the switch target (if any) can be handled.
     if let Some(path) = result? {
@@ -341,25 +345,7 @@ fn run_effect(
         }
         Effect::Prune { candidates, force } => {
             let report = prune::execute(ctx, &candidates, force, false, &|_| {});
-            let mut text = format!("pruned {} worktree(s)", report.removed);
-            if !report.skipped.is_empty() {
-                text.push_str(&format!("; skipped (dirty): {}", report.skipped.join(", ")));
-            }
-            for kept in &report.kept {
-                text.push_str(&format!("; kept {}: {}", kept.name, kept.reason));
-            }
-            for branch in &report.deleted_branches {
-                text.push_str(&format!("; deleted branch {branch}"));
-            }
-            if !report.failures.is_empty() {
-                text.push_str(&format!("; failed: {}", report.failures.join("; ")));
-            }
-            let msg = Msg::ActionOutcome {
-                text,
-                error: !report.failures.is_empty(),
-                refresh: true,
-            };
-            Ok(Some(msg))
+            Ok(Some(Msg::Pruned(report)))
         }
         Effect::OpenEditor { path } => {
             let msg = match open::spawn_editor(config, &path) {

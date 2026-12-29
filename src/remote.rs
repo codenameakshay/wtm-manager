@@ -922,7 +922,7 @@ judge() {
   if [ "$_in" = 1 ] && git -C "$repo" rev-list --first-parent "$base" 2>/dev/null | grep -qx "$_head"; then _side=0; fi
   _done=0
   case $_own$_gone$_how in
-    ??made|11expired|11unknown) _done=1 ;;
+    ??made|11expired) _done=1 ;;
     ??after|??expired|1?moved|1?unknown) _done=$_side ;;
   esac
   if [ "$_done" = 0 ] && ! { [ "$_how" = unknown ] && [ "$_in" = 0 ]; }; then _new=1; fi

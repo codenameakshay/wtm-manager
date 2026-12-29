@@ -59,6 +59,9 @@ fn removing_with_the_branch_asks_for_force_before_losing_commits(cx: &mut TestAp
             "{text}"
         );
     });
+    // The reload that follows must not take the restore command away.
+    cx.run_until_parked();
+    view.read_with(cx, |app, _| assert!(app.status.as_ref().unwrap().keep));
     assert!(!path.exists() && !fx.branch_exists("wip"));
 }
 

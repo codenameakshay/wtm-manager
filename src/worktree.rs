@@ -15,7 +15,7 @@
 //! - **upstream_gone**: the branch has upstream configuration
 //!   (`branch.<name>.merge` in config) but the upstream ref no longer
 //!   exists.
-//! - **merged**, **new**, **unique commits**: see [`crate::landing`]. The base
+//! - **merged**, **new**, **unique commits**: see `src/landing.rs`. The base
 //!   is resolved once in the MAIN repository from [`ListOptions::base`] via
 //!   revparse. An explicit base must resolve; only an unset base uses the main
 //!   worktree's HEAD. The main worktree and a worktree whose branch IS the

@@ -15,7 +15,8 @@ use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use crate::commands::prune::{self, PruneCandidate};
+use crate::commands::prune::{self, PruneCandidate, PruneReport};
+use crate::commands::remove::DeletedBranch;
 use crate::model::WorktreeInfo;
 use crate::worktree::WorktreeDetails;
 
@@ -42,6 +43,7 @@ pub(crate) enum Msg {
     },
     /// A side-effectful action finished; show its outcome and optionally
     /// trigger a refresh.
+    Pruned(PruneReport),
     ActionOutcome {
         text: String,
         error: bool,
@@ -150,6 +152,8 @@ pub(crate) struct App {
     requested: BTreeSet<PathBuf>,
     detail_generations: HashMap<PathBuf, u64>,
     pub message: Option<Message>,
+    /// Branches deleted so far. How to restore them is printed on exit.
+    pub deleted_branches: Vec<DeletedBranch>,
     /// True until a with-status listing has arrived (drives the "loading
     /// status…" indicator).
     pub status_loading: bool,
@@ -175,6 +179,7 @@ impl App {
             requested: BTreeSet::new(),
             detail_generations: HashMap::new(),
             message: None,
+            deleted_branches: Vec::new(),
             status_loading: true,
             next_generation: 0,
             rows_generation: 0,
@@ -230,6 +235,27 @@ impl App {
                 Vec::new()
             }
             Msg::Details { .. } => Vec::new(),
+            Msg::Pruned(report) => {
+                let mut parts = vec![format!("pruned {} worktree(s)", report.removed)];
+                if !report.failures.is_empty() {
+                    parts.push(format!("failed: {}", report.failures.join("; ")));
+                }
+                if !report.deleted_branches.is_empty() {
+                    parts.push("quit to see how to restore the deleted branches".to_string());
+                }
+                if !report.skipped.is_empty() {
+                    parts.push(format!("skipped (dirty): {}", report.skipped.join(", ")));
+                }
+                for kept in &report.kept {
+                    parts.push(format!("kept {}: {}", kept.name, kept.reason));
+                }
+                self.deleted_branches.extend(report.deleted_branches);
+                self.message = Some(Message {
+                    text: parts.join("; "),
+                    error: !report.failures.is_empty(),
+                });
+                vec![self.request_rows(true)]
+            }
             Msg::ActionOutcome {
                 text,
                 error,
@@ -1025,6 +1051,25 @@ mod tests {
         let fx = app.update(key(KeyCode::Char('n')));
         assert!(fx.is_empty());
         assert!(matches!(app.overlay, Overlay::None));
+    }
+
+    #[test]
+    fn deleted_branches_are_remembered_until_exit() {
+        let mut app = app_with(vec![info("main", true)]);
+        let branch = |name: &str| DeletedBranch {
+            branch: name.to_string(),
+            commit: "0123456789abcdef".to_string(),
+        };
+        for name in ["a", "b"] {
+            let fx = app.update(Msg::Pruned(PruneReport {
+                removed: 1,
+                deleted_branches: vec![branch(name)],
+                ..Default::default()
+            }));
+            assert!(matches!(&fx[..], [Effect::LoadRows { .. }]));
+        }
+        assert_eq!(app.deleted_branches, [branch("a"), branch("b")]);
+        assert!(app.message.unwrap().text.contains("quit to see"));
     }
 
     #[test]

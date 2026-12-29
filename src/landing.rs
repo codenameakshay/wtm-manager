@@ -318,10 +318,10 @@ impl History {
         let moved =
             |id: &str| Oid::from_str(id).is_ok_and(|id| self.base_merge_parent(id).is_some());
         let origin = origin(&tip.log, tip.oid, &moved);
-        // Pushed, and deleted on the remote: finished. But a reflog that shows
-        // how the tip got here still has the last word: a branch that was
-        // pushed without a commit of its own is new.
-        if tip.own_upstream && tip.upstream_gone && !matches!(origin, Origin::Arrived { .. }) {
+        // An old branch that was pushed, and deleted on the remote: finished.
+        // Without that history it may as well be new, pushed before its first
+        // commit, so it has to pass the tests below.
+        if tip.own_upstream && tip.upstream_gone && origin == Origin::Expired {
             return Work::Done;
         }
         // Merging the base into a branch adds no work to it.

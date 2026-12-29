@@ -153,10 +153,15 @@ fn a_pushed_branch_without_commits_stays_new_when_its_remote_branch_is_deleted()
     assert_eq!(status["upstream_gone"], true, "{status}");
     assert_eq!(status["new"], true, "{status}");
     assert_eq!(status["merged"], false, "{status}");
-    let result = r.prune(&["--merged", "--gone"]);
-    assert_eq!(result["removed"], 0, "{result}");
-    assert!(wt.join(".env").is_file());
-    assert!(r.repo.branch_exists("spike"));
+    // The same without a reflog, as with `core.logAllRefUpdates=false`.
+    let log = r.repo.root().join(".git/logs/refs/heads/spike");
+    for _ in 0..2 {
+        let result = r.prune(&["--merged", "--gone"]);
+        assert_eq!(result["removed"], 0, "{result}");
+        assert!(wt.join(".env").is_file());
+        assert!(r.repo.branch_exists("spike"));
+        let _ = std::fs::remove_file(&log);
+    }
 }
 
 #[test]

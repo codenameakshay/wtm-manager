@@ -154,7 +154,7 @@ main worktree unconditionally, and requires the Force toggle before
 losing uncommitted changes or commits that exist nowhere else. A "delete
 branch too" toggle is disabled with a reason when the branch is in
 `prune.protected_branches`. The footer then shows the deleted branch's commit
-and the command that restores it.
+and the command that restores it, until you click it.
 
 **Prune** (⌘⇧P) mirrors `wtm prune --merged --gone`: Merged and Gone toggles
 recompute the candidate list live (the same selection logic as the CLI, so

@@ -368,7 +368,7 @@ impl WtmApp {
                         self.context_menu_target = None;
                     }
                 }
-                if with_status && self.status.as_ref().is_some_and(|s| !s.error) {
+                if with_status && self.status.as_ref().is_some_and(|s| !s.error && !s.keep) {
                     self.status = None;
                 }
             }
