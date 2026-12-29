@@ -339,35 +339,3 @@ fn add_handles_slashed_non_ascii_and_registry_name_collisions() {
         repo.git(p, &["fsck", "--full"]);
     }
 }
-
-#[test]
-fn add_sets_upstream_tracking_when_branched_from_remote_ref() {
-    let repo = TestRepo::new();
-    let bare = repo.base().join("origin.git");
-    fs::create_dir(&bare).unwrap();
-    repo.git(&bare, &["init", "--bare", "-b", "main"]);
-    repo.git(
-        repo.root(),
-        &["remote", "add", "origin", bare.to_str().unwrap()],
-    );
-    repo.git(repo.root(), &["push", "-u", "origin", "main"]);
-
-    repo.wtm()
-        .args(["add", "tracked-feat", "--from", "origin/main"])
-        .assert()
-        .success();
-
-    let wt = canon(&repo.default_worktree_path("tracked-feat"));
-    assert_eq!(
-        repo.git(repo.root(), &["config", "branch.tracked-feat.remote"])
-            .trim(),
-        "origin"
-    );
-    assert_eq!(
-        repo.git(repo.root(), &["config", "branch.tracked-feat.merge"])
-            .trim(),
-        "refs/heads/main"
-    );
-    assert_eq!(repo.git(&wt, &["status", "--porcelain"]).trim(), "");
-    repo.git(&wt, &["fsck", "--full"]);
-}

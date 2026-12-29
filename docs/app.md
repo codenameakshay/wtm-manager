@@ -126,12 +126,16 @@ checked out elsewhere, which exist only as a remote-tracking ref, or have
 a gone upstream) and an optional base ref, then submit. Picking a
 remote-only row fills the branch with the short name and the base with
 the tracking ref (`origin/foo`), so the new worktree is created from that
-tip rather than from `default_base`/`HEAD`. The Base field doubles as a
+tip rather than from the default base. Typing the name of a remote-only
+branch and pressing Enter does the same. A line under the name says what
+Create will do ("Starts from origin/foo and tracks it.", "New branch from
+origin/main. Last fetch: 3 days ago.") next to a Fetch now button, or what
+is wrong with the name, with a button that fixes it. The Base field doubles as a
 searchable ref picker: typing (or just focusing the field) shows local
 branches, remote-tracking branches, and
-two synthetic entries — `current` (whatever the worktree you were looking at
+two marked entries — `current` (whatever the worktree you were looking at
 has checked out) and `default` (the repo's configured `default_base`, or
-`HEAD`) — each labeled with what it is. `origin/main` and local `main` are
+the branch wtm falls back to, usually `origin/main`) — each labeled with what it is. `origin/main` and local `main` are
 kept as separate, selectable entries rather than deduplicated into one
 guess, since branching from one or the other is a real, different choice.
 The field still accepts typed free text for a sha or a ref the picker
@@ -139,14 +143,17 @@ doesn't list; Escape closes the picker without closing the dialog underneath
 it, and Enter picks whatever's highlighted or, if nothing matches, submits
 exactly what you typed.
 
-Once submitted there's no going back to the form — the dialog
+If the create fails, the form comes back with everything still filled in
+and the reason above the buttons. Once submitted, the dialog
 switches to a streaming progress log of the same setup automation
 (`setup.commands`/`setup.copy`) the CLI runs, reported line-by-line as it
 happens via `setup::run_streaming` (a second entry point into setup
 alongside the CLI/TUI's `setup::run`, which inherits stdio instead of
 capturing it — the app has no stdio to inherit into). A run-setup toggle is
 disabled and explained, not hidden, when the repository has no setup
-commands or copy entries configured. The worktree is created and kept even
+commands or copy entries configured. When the repository has git-ignored
+`.env` files and configures no copies, a second toggle, off by default,
+offers to copy them into this and every later worktree. The worktree is created and kept even
 if a setup command fails; the log says which one and why.
 
 **Remove** (⌘⌫ or Delete) confirms before doing anything, refuses on the

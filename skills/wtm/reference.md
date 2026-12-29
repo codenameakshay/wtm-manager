@@ -30,23 +30,39 @@ on macOS and Linux, `C:\...` on Windows. See [Windows](#windows).
 
 Create a worktree for `<branch>`, creating the branch from a base ref if it
 doesn't exist yet (checked out as-is, erroring if already checked out
-elsewhere, if it does exist). `--unique` and `--detach` make `branch`
+elsewhere, if it does exist). When only a remote has `<branch>`, the new
+branch starts from that remote branch and tracks it; when several remotes
+have it, the command fails and asks for `--from`. `origin/<branch>` means
+`<branch>` on `origin`. Any other new branch has no upstream: push it with
+`git push -u origin <branch>`. `--unique` and `--detach` make `branch`
 optional.
 
 | Flag | Description |
 |---|---|
-| `--from <base>` | Base ref for a new branch. Falls back to `default_base`, then `origin/HEAD` / `origin/main` / `origin/master`, then `HEAD`. |
+| `--from <base>` | Base ref for a new branch. Always wins. Falls back to the remote branch named `<branch>`, then `default_base`, then `origin/HEAD` / `origin/main` / `origin/master`, then `HEAD`. |
 | `--unique [stem]` | Create `stem/<8 hex>` (default stem: `wtm`) and retry on collision. |
 | `--detach [name]` | Detached HEAD, no branch. `name` is only used in the path template. |
 | `--path <path>` | Explicit destination path, overriding the path template. |
 | `--cd` | cd into the new worktree after creation (requires the shell wrapper; writes to `$WTM_CD_FILE` when active). |
 | `--open` | Open the new worktree in the configured editor after creation. |
 | `--no-setup` | Skip `setup.commands`/`setup.copy` for this worktree. |
-| `--json` | Print one object on stdout (`ok`, `action`, `name`, `branch`, `path`, `detached`). Silences git/setup chatter. |
+| `--json` | Print one object on stdout (`ok`, `action`, `name`, `branch`, `path`, `detached`, `base`, `upstream`, `last_fetch`; plus `failed_step` and `error` when setup failed). Silences git; setup output goes to stderr. |
 
-Refuses if the destination path already exists. Setup failures are reported
-but the worktree is kept. `--json` on failure still prints `error:` on
-stderr (no JSON envelope).
+Refuses if the destination path already exists. `base` is the ref the new
+branch started from (`null` when an existing local branch was checked out),
+`upstream` is the branch's upstream or `null`, and `last_fetch` is the unix
+time of the last fetch or `null` when unknown. wtm never fetches here: run
+`wtm fetch` first when `last_fetch` is old.
+
+**Setup failed, worktree kept:** exit code 1, `error:` on stderr, and the
+JSON object on stdout with `"ok": false`, the `path`, the `failed_step` (the
+command, `copy <path>`, `--cd`, or `--open`) and the `error`. Do not run `wtm add` again: use
+the worktree at `path`, fix the step there, or remove it. When stdout is
+empty, no worktree was created.
+
+Git-ignored `.env` files are copied only if a person agreed to it for this
+repository (`wtm.copyEnv` in `.git/config`) or `setup.copy` lists them. Do
+not set that key yourself; ask the person.
 
 Example `--json` object:
 
@@ -57,7 +73,10 @@ Example `--json` object:
   "name": "wtm/a1b2c3d4",
   "branch": "wtm/a1b2c3d4",
   "path": "/abs/path",
-  "detached": false
+  "detached": false,
+  "base": "origin/main",
+  "upstream": null,
+  "last_fetch": 1757260800
 }
 ```
 

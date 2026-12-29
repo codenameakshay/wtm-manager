@@ -13,12 +13,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 
-use wtm::commands::{add, open, prune, remove};
+use wtm::commands::add::{self, Created, DefaultBase};
+use wtm::commands::{open, prune, remove};
 use wtm::config::{self, Config};
 use wtm::gitcmd;
 use wtm::model::{WorktreeInfo, WorktreeStatus};
 use wtm::repo::{self, RepoContext};
-use wtm::setup::SetupEvent;
+use wtm::setup::{self, EnvCopy, SetupEvent};
 use wtm::worktree::{self, CommitLine, ListOptions, WorktreeDetails};
 
 /// Cached remote URL templates resolved once when opening a repository so
@@ -92,6 +93,8 @@ pub struct OpenRepo {
     /// Resolved default base for merged detection (configured `default_base`,
     /// or `origin/HEAD` / `origin/main` / `origin/master` if present).
     pub default_base: Option<String>,
+    /// The base new branches start from, as Settings shows it.
+    pub default_base_label: String,
     /// Cached remote base URLs and branch->remote mappings.
     pub remote_urls: RemoteUrlCache,
 }
@@ -107,10 +110,12 @@ impl OpenRepo {
             ),
             Err(_) => (config.default_base.clone(), RemoteUrlCache::default()),
         };
+        let default_base_label = default_base_label(&ctx, &config);
         Self {
             ctx,
             config,
             default_base,
+            default_base_label,
             remote_urls,
         }
     }
@@ -140,6 +145,14 @@ pub fn open_repo(path: &Path) -> Result<OpenRepo, String> {
     let ctx = repo::discover(Some(path)).map_err(|e| e.to_string())?;
     let config = config::load(&ctx.main_root).map_err(|e| e.to_string())?;
     Ok(OpenRepo::from_ctx_and_config(ctx, config))
+}
+
+/// Label for the repo's default base, as Settings and the create form show it.
+pub(crate) fn default_base_label(ctx: &RepoContext, config: &Config) -> String {
+    match &config.default_base {
+        Some(configured) => configured.clone(),
+        None => format!("{} (default)", add::default_base(ctx, config).name),
+    }
 }
 
 /// Re-read cached repository metadata (`default_base` and `remote_urls`) after
@@ -374,14 +387,19 @@ pub fn worktree_details(path: &Path) -> Option<WorktreeDetails> {
 /// Create a worktree for `branch`, reporting post-create setup progress
 /// through `sink` as it happens instead of running it silently — for a
 /// create-dialog progress view that has to show something during a slow
-/// `npm install` rather than freezing until it finishes.
+/// `npm install` rather than freezing until it finishes. `Err` means no
+/// worktree was created; a failed setup step is in [`Created::failed_step`].
+///
+/// `copy_env` is the person's answer to the form's env-file question: files
+/// to copy now and into every later worktree. Empty when they did not agree.
 pub fn create_worktree_streaming(
     repo: &OpenRepo,
     branch: &str,
     base: Option<&str>,
     run_setup: bool,
+    copy_env: &[String],
     sink: &mut dyn FnMut(SetupEvent),
-) -> Result<PathBuf, String> {
+) -> Result<Created, String> {
     let request = add::CreateRequest {
         branch,
         unique: false,
@@ -390,11 +408,13 @@ pub fn create_worktree_streaming(
         path_override: None,
         cd: false,
         run_setup,
+        ask_env_copy: false,
         announce: false,
         quiet: true,
         verbose: false,
     };
-    add::create_streaming(&repo.ctx, &repo.config, &request, sink).map_err(|e| e.to_string())
+    add::create_streaming(&repo.ctx, &repo.config, &request, copy_env, sink)
+        .map_err(|e| e.to_string())
 }
 
 /// Remove a worktree through the safety-checked core (main worktree and
@@ -885,6 +905,9 @@ pub struct BranchInfo {
 pub struct CreateDialogRefs {
     pub branches: Vec<BranchInfo>,
     pub base_refs: Vec<RefInfo>,
+    /// Where a new branch starts when Base is left empty.
+    pub default_base: DefaultBase,
+    pub env_copy: EnvCopy,
 }
 
 /// Fast 7-char hex prefix of a commit OID without running an ODB uniqueness
@@ -944,6 +967,18 @@ pub fn list_create_dialog_refs(
     }
     locals.sort_by(|a, b| a.name.cmp(&b.name));
 
+    let mut remote_names: Vec<String> = git_repo
+        .remotes()
+        .ok()
+        .into_iter()
+        .flat_map(|r| {
+            r.iter()
+                .filter_map(|name| name.ok().flatten().map(str::to_owned))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    remote_names.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+
     let mut remotes: Vec<BranchInfo> = Vec::new();
     for entry in git_repo
         .branches(Some(git2::BranchType::Remote))
@@ -953,7 +988,16 @@ pub fn list_create_dialog_refs(
         let Some(full_name) = branch.name().map_err(|e| e.to_string())?.map(str::to_owned) else {
             continue;
         };
-        let Some((remote, short)) = full_name.split_once('/') else {
+        let Some((remote, short)) = remote_names
+            .iter()
+            .find_map(|r| {
+                Some((
+                    r.as_str(),
+                    full_name.strip_prefix(r.as_str())?.strip_prefix('/')?,
+                ))
+            })
+            .or_else(|| full_name.split_once('/'))
+        else {
             continue; // Not `<remote>/<name>` shaped; skip rather than guess.
         };
         if short == "HEAD" {
@@ -980,12 +1024,12 @@ pub fn list_create_dialog_refs(
     remotes.sort_by(|a, b| a.name.cmp(&b.name).then(a.from_remote.cmp(&b.from_remote)));
     locals.extend(remotes);
 
-    let default_base = repo.config.default_base.as_deref();
+    let default_base = add::default_base(&repo.ctx, &repo.config);
     let mut base_refs = assemble_ref_order(
         raw_refs,
         current_branch,
         &checked_out_elsewhere,
-        default_base,
+        Some(&default_base.name),
     );
 
     // Fill commit info only for any synthesized entry (at most one, e.g.
@@ -1001,6 +1045,12 @@ pub fn list_create_dialog_refs(
     Ok(CreateDialogRefs {
         branches: locals,
         base_refs,
+        env_copy: if repo.config.setup.copy.is_empty() {
+            setup::env_copy(&repo.ctx)
+        } else {
+            EnvCopy::None
+        },
+        default_base,
     })
 }
 
@@ -2555,17 +2605,10 @@ mod tests {
         let remote = refs.iter().find(|r| r.name == "origin/main").unwrap();
         assert_eq!(
             remote.kind,
-            RefKind::Remote {
-                remote: "origin".to_string()
-            }
+            RefKind::Default,
+            "with no default_base configured, new branches start here"
         );
-
-        // default_base is unset -> synthesized "HEAD" entry, distinct from
-        // "main" since HEAD is resolved as its own ref, not folded into the
-        // branch it happens to point at.
-        let default = refs.iter().find(|r| r.kind == RefKind::Default).unwrap();
-        assert_eq!(default.name, "HEAD");
-        assert!(default.subject.is_some());
+        assert!(!refs.iter().any(|r| r.name == "HEAD"));
     }
 
     #[test]
@@ -3099,6 +3142,53 @@ mod tests {
         assert_eq!(
             url,
             "https://github.com/codenameakshay/wtm-manager/tree/main"
+        );
+    }
+
+    #[test]
+    fn list_create_dialog_refs_splits_remote_names_with_slashes() {
+        let (tmp, main) = fixture();
+        let bare = tmp.path().join("corp.git");
+        std::fs::create_dir(&bare).unwrap();
+        git(&bare, &["init", "--bare", "-b", "main"]);
+        git(
+            &main,
+            &["remote", "add", "corp/origin", bare.to_str().unwrap()],
+        );
+        git(&main, &["checkout", "-b", "fix/pay"]);
+        std::fs::write(main.join("pay.txt"), "pay\n").unwrap();
+        git(&main, &["add", "pay.txt"]);
+        git(&main, &["commit", "-m", "pay"]);
+        git(&main, &["push", "corp/origin", "main", "fix/pay"]);
+        git(&main, &["remote", "set-head", "corp/origin", "main"]);
+        git(&main, &["checkout", "main"]);
+        git(&main, &["branch", "-D", "fix/pay"]);
+
+        let repo = test_repo(&main);
+        let checked_out = HashSet::from(["main".to_string()]);
+        let refs = list_create_dialog_refs(&repo, &checked_out, Some("main")).unwrap();
+
+        let pay = refs
+            .branches
+            .iter()
+            .find(|b| b.from_remote.as_deref() == Some("corp/origin/fix/pay"))
+            .expect("slashed remote branch must be listed");
+        assert_eq!(pay.name, "fix/pay");
+        assert!(
+            !refs.branches.iter().any(|b| b.name.ends_with("HEAD")),
+            "symbolic remote HEAD must be skipped even for slashed remotes: {:?}",
+            refs.branches
+        );
+        let base_pay = refs
+            .base_refs
+            .iter()
+            .find(|r| r.name == "corp/origin/fix/pay")
+            .expect("base_refs must include corp/origin/fix/pay");
+        assert_eq!(
+            base_pay.kind,
+            RefKind::Remote {
+                remote: "corp/origin".to_string()
+            }
         );
     }
 }

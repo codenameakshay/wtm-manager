@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+use crate::commands::add::{self, DefaultBase};
 use crate::commands::prune::{self, PruneCandidate};
 use crate::model::WorktreeInfo;
 use crate::worktree::WorktreeDetails;
@@ -58,9 +59,12 @@ pub(crate) enum Effect {
     LoadDetails { generation: u64, path: PathBuf },
     /// Write the cd file for `path` and quit.
     Switch { path: PathBuf },
-    /// Run the shared create core (base is never empty; "HEAD" when the
-    /// form's base field was cleared).
-    Create { branch: String, base: String },
+    /// Run the shared create core. No base means the default one, or the
+    /// remote branch of the same name.
+    Create {
+        branch: String,
+        base: Option<String>,
+    },
     /// Run the shared safety-checked remove core.
     Remove {
         info: Box<WorktreeInfo>,
@@ -156,14 +160,14 @@ pub(crate) struct App {
     pub status_loading: bool,
     next_generation: u64,
     rows_generation: u64,
-    /// Configured base for new branches (prefills the create form).
-    default_base: Option<String>,
+    /// What an empty base field stands for.
+    pub default_base: DefaultBase,
     /// Branches prune must never touch.
     protected: Vec<String>,
 }
 
 impl App {
-    pub fn new(default_base: Option<String>, protected: Vec<String>) -> Self {
+    pub fn new(default_base: DefaultBase, protected: Vec<String>) -> Self {
         App {
             rows: Vec::new(),
             filtered: Vec::new(),
@@ -434,21 +438,21 @@ impl App {
                 }
                 KeyCode::Enter => {
                     let branch = branch.trim().to_string();
-                    if branch.is_empty() {
-                        self.message = Some(Message {
-                            text: "branch name is required".to_string(),
-                            error: true,
-                        });
+                    let problem = if branch.is_empty() {
+                        Some("branch name is required".to_string())
+                    } else if !add::is_valid_branch_name(&branch) {
+                        let hint = add::suggest_branch_name(&branch)
+                            .map(|name| format!("; try '{name}'"))
+                            .unwrap_or_default();
+                        Some(format!("'{branch}' is not a valid branch name{hint}"))
+                    } else {
+                        None
+                    };
+                    if let Some(text) = problem {
+                        self.message = Some(Message { text, error: true });
                         return Vec::new();
                     }
-                    // Empty base = HEAD (the user cleared the prefilled
-                    // default_base on purpose).
-                    let base = base.trim().to_string();
-                    let base = if base.is_empty() {
-                        "HEAD".to_string()
-                    } else {
-                        base
-                    };
+                    let base = Some(base.trim().to_string()).filter(|base| !base.is_empty());
                     self.overlay = Overlay::None;
                     vec![Effect::Create { branch, base }]
                 }
@@ -553,7 +557,7 @@ impl App {
             KeyCode::Char('n') => {
                 self.overlay = Overlay::Create {
                     branch: String::new(),
-                    base: self.default_base.clone().unwrap_or_default(),
+                    base: String::new(),
                     field: CreateField::Branch,
                 };
                 Vec::new()
@@ -782,8 +786,15 @@ mod tests {
         i
     }
 
+    fn origin_main() -> DefaultBase {
+        DefaultBase {
+            name: "origin/main".to_string(),
+            last_fetch: None,
+        }
+    }
+
     fn app_with(rows: Vec<WorktreeInfo>) -> App {
-        let mut app = App::new(Some("origin/main".to_string()), vec!["main".to_string()]);
+        let mut app = App::new(origin_main(), vec!["main".to_string()]);
         app.update(Msg::RowsLoaded {
             generation: 0,
             rows,
@@ -1051,24 +1062,23 @@ mod tests {
     }
 
     #[test]
-    fn create_form_prefills_base_and_submits() {
+    fn create_form_leaves_an_empty_base_to_the_shared_core() {
         let mut app = three_row_app();
         app.update(key(KeyCode::Char('n')));
         let Overlay::Create { base, field, .. } = &app.overlay else {
             panic!("expected Create overlay");
         };
-        assert_eq!(base, "origin/main");
+        assert_eq!(base, "");
         assert_eq!(*field, CreateField::Branch);
 
         for c in "fix".chars() {
             app.update(key(KeyCode::Char(c)));
         }
-        // Enter with a branch name submits with the prefilled base.
         let fx = app.update(key(KeyCode::Enter));
         match &fx[..] {
             [Effect::Create { branch, base }] => {
                 assert_eq!(branch, "fix");
-                assert_eq!(base, "origin/main");
+                assert_eq!(*base, None);
             }
             other => panic!("expected Create, got {other:?}"),
         }
@@ -1076,7 +1086,7 @@ mod tests {
     }
 
     #[test]
-    fn create_form_empty_base_means_head_and_empty_branch_refused() {
+    fn create_form_passes_a_typed_base_and_refuses_bad_names() {
         let mut app = three_row_app();
         app.update(key(KeyCode::Char('n')));
         // Submitting without a branch is refused.
@@ -1084,17 +1094,27 @@ mod tests {
         assert!(fx.is_empty());
         assert!(app.message.as_ref().unwrap().error);
 
-        app.update(key(KeyCode::Char('f')));
-        // Tab to base, clear it entirely.
-        app.update(key(KeyCode::Tab));
-        for _ in 0.."origin/main".len() {
+        for c in "f x".chars() {
+            app.update(key(KeyCode::Char(c)));
+        }
+        assert!(app.update(key(KeyCode::Enter)).is_empty());
+        assert!(app.message.as_ref().unwrap().text.contains("try 'f-x'"));
+        assert!(
+            matches!(&app.overlay, Overlay::Create { branch, .. } if branch == "f x"),
+            "a refused name stays in the form"
+        );
+        for _ in 0.." x".len() {
             app.update(key(KeyCode::Backspace));
+        }
+        app.update(key(KeyCode::Tab));
+        for c in "HEAD".chars() {
+            app.update(key(KeyCode::Char(c)));
         }
         let fx = app.update(key(KeyCode::Enter));
         match &fx[..] {
             [Effect::Create { branch, base }] => {
                 assert_eq!(branch, "f");
-                assert_eq!(base, "HEAD");
+                assert_eq!(base.as_deref(), Some("HEAD"));
             }
             other => panic!("expected Create, got {other:?}"),
         }

@@ -27,6 +27,8 @@ use tempfile::TempDir;
 
 use super::*;
 
+mod create_form;
+
 // ---------------------------------------------------------------------
 // Fixture plumbing
 // ---------------------------------------------------------------------
@@ -604,9 +606,8 @@ fn create_rejects_branch_checked_out_elsewhere(cx: &mut TestAppContext) {
         );
     });
 
-    // Typed by hand rather than picked from the (disabled) row -- the
-    // dialog does not pre-validate the field, so this reaches the same
-    // `BranchInUse` refusal the underlying `wtm add` core enforces.
+    // Typed by hand rather than picked from the (disabled) row, so this
+    // reaches the `BranchInUse` refusal the shared `wtm add` core enforces.
     cx.simulate_input("feature-x");
     cx.simulate_keystrokes(&ui::keystroke("enter"));
     cx.run_until_parked();
@@ -616,15 +617,12 @@ fn create_rejects_branch_checked_out_elsewhere(cx: &mut TestAppContext) {
         let Some(Dialog::Create(state)) = &app.dialog else {
             panic!("dialog should still be open, showing the failure");
         };
-        let CreatePhase::Progress(progress) = &state.phase else {
-            panic!("expected the progress phase");
-        };
-        let outcome = progress
-            .outcome
-            .as_ref()
-            .expect("create should have finished (with an error)");
         assert!(
-            outcome.is_err(),
+            matches!(state.phase, CreatePhase::Form),
+            "a refused create goes back to the form"
+        );
+        assert!(
+            state.error.is_some(),
             "a branch already checked out elsewhere must be refused"
         );
     });
@@ -909,8 +907,8 @@ fn base_ref_picker_lists_filters_and_chosen_base_is_honored(cx: &mut TestAppCont
             state
                 .base_refs
                 .iter()
-                .any(|r| matches!(r.kind, data::RefKind::Remote { .. })),
-            "the picker must list the fixture's remote-tracking ref: {:?}",
+                .any(|r| r.name == "origin/main" && r.kind == data::RefKind::Default),
+            "the picker must mark the remote branch new branches start from: {:?}",
             state.base_refs.iter().map(|r| &r.name).collect::<Vec<_>>()
         );
         assert!(state.base_refs.iter().any(|r| r.name == "develop"));

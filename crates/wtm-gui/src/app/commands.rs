@@ -159,7 +159,14 @@ impl WtmApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.overlay_open() || self.fetching {
+        if !self.overlay_open() {
+            self.fetch_active(cx);
+        }
+    }
+
+    /// The fetch itself, also behind the create form's Fetch button.
+    pub(super) fn fetch_active(&mut self, cx: &mut Context<Self>) {
+        if self.fetching {
             // `self.fetching` is the real guard: every trigger for this
             // action funnels through this one method, so checking it here
             // — not just disabling the toolbar button's appearance — is
@@ -181,7 +188,9 @@ impl WtmApp {
                 .background_spawn(async move {
                     let outcome = data::fetch(&repo, None);
                     let meta = if outcome.is_ok() {
-                        Some(data::refresh_repo_metadata(&repo))
+                        let (default_base, remote_urls) = data::refresh_repo_metadata(&repo);
+                        let default_base_label = data::default_base_label(&repo.ctx, &repo.config);
+                        Some((default_base, default_base_label, remote_urls))
                     } else {
                         None
                     };
@@ -189,15 +198,16 @@ impl WtmApp {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                if let (Some((default_base, remote_urls)), Some(active)) =
+                if let (Some((default_base, default_base_label, remote_urls)), Some(active)) =
                     (refreshed_meta, this.active.as_mut())
                 {
                     if active.path() == repo_path {
                         active.default_base = default_base;
+                        active.default_base_label = default_base_label;
                         active.remote_urls = remote_urls;
                     }
                 }
-                this.apply_fetch_result(outcome, cx)
+                this.apply_fetch_result(&repo_path, outcome, cx)
             })
             .ok();
         })
@@ -211,12 +221,21 @@ impl WtmApp {
     /// doc comment) — a failed fetch never reloads on this path, but the
     /// same guarantee also protects the error from being wiped by anything
     /// else that reloads afterward (a manual ⌘R, the filesystem watcher).
-    fn apply_fetch_result(
+    pub(super) fn apply_fetch_result(
         &mut self,
+        repo_path: &Path,
         result: Result<data::FetchOutcome, String>,
         cx: &mut Context<Self>,
     ) {
         self.fetching = false;
+        let same_repo = self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.path() == repo_path);
+        if !same_repo {
+            cx.notify();
+            return;
+        }
         match result {
             Ok(outcome) => {
                 let message = if outcome.updated_refs > 0 {
@@ -230,9 +249,14 @@ impl WtmApp {
                     format!("fetched {} · already up to date", outcome.remote)
                 };
                 self.set_info(message, cx);
+                self.load_create_dialog_refs(cx);
                 self.reload(cx);
             }
-            Err(e) => self.set_error(format!("fetch failed: {e}"), cx),
+            Err(e) => {
+                let message = format!("fetch failed: {e}");
+                self.set_create_error(Some(message.clone()), cx);
+                self.set_error(message, cx);
+            }
         }
         cx.notify();
     }

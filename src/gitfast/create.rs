@@ -62,8 +62,8 @@ pub(crate) enum NativeCreateOutcome {
 /// Attempt to create a linked worktree natively without spawning `git`.
 ///
 /// `target_oid` is the commit OID to check out, and `upstream_shorthand` is
-/// the optional remote-tracking upstream (e.g. `"origin/main"`) to configure
-/// on a newly created branch when `branch.autoSetupMerge` permits.
+/// the optional remote-tracking upstream (e.g. `"origin/fix"`) to configure
+/// on a newly created branch.
 pub(crate) fn try_create_worktree(
     ctx: &RepoContext,
     repo: &git2::Repository,
@@ -73,9 +73,9 @@ pub(crate) fn try_create_worktree(
     target_oid: git2::Oid,
     upstream_shorthand: Option<&str>,
 ) -> Result<NativeCreateOutcome> {
-    let Some(gate) = check_safety_gate(ctx, repo, repo_cfg, &mode, upstream_shorthand) else {
+    if !passes_safety_gate(ctx, repo, repo_cfg, &mode).unwrap_or(false) {
         return Ok(NativeCreateOutcome::Fallback);
-    };
+    }
 
     // Validate destination leaf name early (needed for `<git_dir>/worktrees/<name>`).
     let Some(base_wt_name) = dest.file_name().and_then(|n| n.to_str()) else {
@@ -88,7 +88,7 @@ pub(crate) fn try_create_worktree(
     // Validate new branch name before touching disk; invalid names fall back so
     // `git` prints its canonical error message.
     if let CreateMode::NewBranch { branch } = mode {
-        if !git2::Branch::name_is_valid(branch).unwrap_or(false) {
+        if branch.starts_with('-') || !git2::Branch::name_is_valid(branch).unwrap_or(false) {
             return Ok(NativeCreateOutcome::Fallback);
         }
     }
@@ -147,7 +147,6 @@ pub(crate) fn try_create_worktree(
         &target_commit,
         target_commit_oid20,
         upstream_shorthand,
-        &gate,
         &target,
         &dir_tree,
         #[cfg(target_os = "macos")]
@@ -170,7 +169,6 @@ fn execute_mutations(
     target_commit: &git2::Commit<'_>,
     target_commit_oid20: Oid20,
     upstream_shorthand: Option<&str>,
-    gate: &SafetyGate,
     target: &TargetTree,
     dir_tree: &DirTree,
     #[cfg(target_os = "macos")] classification: Option<&Classification>,
@@ -203,11 +201,9 @@ fn execute_mutations(
         };
         guard.created_branch = Some(branch.to_string());
 
-        if gate.allow_auto_setup_merge {
-            if let Some(up) = upstream_shorthand {
-                if new_branch.set_upstream(Some(up)).is_err() {
-                    return Ok(NativeCreateOutcome::Fallback);
-                }
+        if let Some(up) = upstream_shorthand {
+            if new_branch.set_upstream(Some(up)).is_err() {
+                return Ok(NativeCreateOutcome::Fallback);
             }
         }
     }
@@ -338,17 +334,13 @@ impl Drop for RollbackGuard {
 // Section 1: Strict safety gate
 // ---------------------------------------------------------------------------
 
-struct SafetyGate {
-    allow_auto_setup_merge: bool,
-}
-
-fn check_safety_gate(
+/// `None` and `Some(false)` both mean the caller must use the git CLI.
+fn passes_safety_gate(
     ctx: &RepoContext,
     repo: &git2::Repository,
     repo_cfg: &RepoConfig,
     mode: &CreateMode<'_>,
-    upstream_shorthand: Option<&str>,
-) -> Option<SafetyGate> {
+) -> Option<bool> {
     // Any Git environment override falls back to the git CLI.
     // Note: `GIT_CONFIG_GLOBAL` is intentionally supported via `repo.config()`.
     for var in [
@@ -474,7 +466,6 @@ fn check_safety_gate(
         return None;
     }
 
-    let mut allow_auto_setup_merge = true;
     if matches!(mode, CreateMode::NewBranch { .. }) {
         if let Some(rebase) = auto_setup_rebase.as_deref() {
             if !rebase.eq_ignore_ascii_case("never") && !is_git_false(rebase) {
@@ -482,14 +473,7 @@ fn check_safety_gate(
             }
         }
         if let Some(merge) = auto_setup_merge.as_deref() {
-            if is_git_false(merge) {
-                allow_auto_setup_merge = false;
-            } else if is_git_true(merge) {
-                allow_auto_setup_merge = true;
-            } else if upstream_shorthand.is_some()
-                || merge.eq_ignore_ascii_case("always")
-                || merge.eq_ignore_ascii_case("inherit")
-            {
+            if merge.eq_ignore_ascii_case("always") || merge.eq_ignore_ascii_case("inherit") {
                 return None;
             }
         }
@@ -518,9 +502,7 @@ fn check_safety_gate(
         return None;
     }
 
-    Some(SafetyGate {
-        allow_auto_setup_merge,
-    })
+    Some(true)
 }
 
 fn resolve_hooks_dir(ctx: &RepoContext, configured: Option<&str>) -> Option<PathBuf> {

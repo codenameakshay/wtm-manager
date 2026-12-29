@@ -236,7 +236,11 @@ impl WtmApp {
     /// Load both the branch picker and the base-ref picker in a single
     /// background branch walk, reusing the checked-out branch set already
     /// loaded in `self.rows`.
-    fn load_create_dialog_refs(&mut self, cx: &mut Context<Self>) {
+    /// Does nothing when the create dialog is closed.
+    pub(super) fn load_create_dialog_refs(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.dialog, Some(Dialog::Create(_))) {
+            return;
+        }
         let Some(repo) = self.active.clone() else {
             return;
         };
@@ -277,9 +281,22 @@ impl WtmApp {
                 Ok(data::CreateDialogRefs {
                     branches,
                     base_refs,
+                    default_base,
+                    env_copy,
                 }) => {
                     state.set_branches(branches);
                     state.set_base_refs(base_refs);
+                    state.set_env_copy(env_copy);
+                    let placeholder = format!("{} (default)", default_base.name);
+                    state.base_input.update(cx, |input, cx| {
+                        input.set_placeholder(placeholder.clone(), cx)
+                    });
+                    state.default_base = Some(default_base);
+                    if let Some(active) = self.active.as_mut() {
+                        if active.config.default_base.is_none() {
+                            active.default_base_label = placeholder;
+                        }
+                    }
                 }
                 Err(e) => self.set_error(format!("could not list branches: {e}"), cx),
             }
@@ -513,6 +530,36 @@ impl WtmApp {
         cx.notify();
     }
 
+    /// Show why a create or fetch failed inside the form, or clear that.
+    pub(crate) fn set_create_error(&mut self, error: Option<String>, cx: &mut Context<Self>) {
+        if let Some(Dialog::Create(state)) = &mut self.dialog {
+            state.error = error;
+        }
+        cx.notify();
+    }
+
+    /// Replace the typed branch name with the valid one the form suggests.
+    pub(super) fn use_suggested_name(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(Dialog::Create(state)) = &mut self.dialog {
+            let input = state.branch_input.clone();
+            input.update(cx, |input, cx| input.set_value(name, window, cx));
+            window.focus(&input.focus_handle(cx));
+        }
+        self.set_create_error(None, cx);
+    }
+
+    pub(super) fn toggle_copy_env(&mut self, cx: &mut Context<Self>) {
+        if let Some(Dialog::Create(state)) = &mut self.dialog {
+            state.copy_env = !state.copy_env;
+        }
+        cx.notify();
+    }
+
     pub(super) fn toggle_run_setup(&mut self, cx: &mut Context<Self>) {
         if let Some(Dialog::Create(state)) = &mut self.dialog {
             if state.setup_available {
@@ -533,7 +580,8 @@ impl WtmApp {
             return;
         }
         let branch = state.branch_input.read(cx).value().trim().to_string();
-        if branch.is_empty() {
+        // The form already says what is wrong with a name git would refuse.
+        if !wtm::commands::add::is_valid_branch_name(&branch) {
             return;
         }
         let Some(repo) = self.active.clone() else {
@@ -541,7 +589,16 @@ impl WtmApp {
         };
         let base_text = state.base_input.read(cx).value().trim().to_string();
         let base = (!base_text.is_empty()).then_some(base_text);
-        let run_setup = state.run_setup;
+        let copy_env = if state.copy_env && state.can_copy_env() {
+            state.env_files.clone()
+        } else {
+            Vec::new()
+        };
+        let run_setup = state.run_setup || !copy_env.is_empty();
+        let load_id = state.load_id;
+        let repo_path = repo.path().to_path_buf();
+        let branch_focus = state.branch_input.focus_handle(cx);
+        let window_handle = window.window_handle();
 
         state.start_progress(branch.clone());
         // The form's branch/base fields are unmounted the moment the
@@ -574,9 +631,10 @@ impl WtmApp {
                     &branch,
                     base.as_deref(),
                     run_setup,
+                    &copy_env,
                     &mut sink,
                 );
-                let _ = tx_done.send(StreamMsg::Done(result));
+                let _ = tx_done.send(StreamMsg::Done(Box::new(result)));
             }
         })
         .detach();
@@ -585,7 +643,15 @@ impl WtmApp {
             cx,
             rx,
             |msg| matches!(msg, StreamMsg::Done(_)),
-            |this, batch, cx| this.apply_create_stream(batch, cx),
+            move |this, batch, cx| {
+                if this.apply_create_stream(load_id, &repo_path, batch, cx) {
+                    // Back in the form, so typing goes to the name again.
+                    let focus = branch_focus.clone();
+                    cx.defer(move |cx| {
+                        let _ = window_handle.update(cx, |_, window, _| window.focus(&focus));
+                    });
+                }
+            },
         );
     }
 
@@ -654,42 +720,80 @@ impl WtmApp {
         .detach();
     }
 
-    /// Apply a batch of streamed events to the progress log. A no-op if the
-    /// dialog was closed (or a new create started) since the batch was
-    /// captured — the background create itself is not cancelled by closing
-    /// the dialog, but nothing updates for it once no `Progress` phase is
-    /// there to receive it.
-    fn apply_create_stream(&mut self, batch: Vec<StreamMsg>, cx: &mut Context<Self>) {
+    /// Apply a batch of streamed events to the progress log. A no-op on the
+    /// dialog if it was closed, replaced, or belongs to a different repo —
+    /// the background create itself is not cancelled by closing the dialog,
+    /// and a stale stream must never overwrite a newer create dialog or
+    /// reload another repository.
+    ///
+    /// Returns whether the create failed and the form is back on screen.
+    pub(super) fn apply_create_stream(
+        &mut self,
+        load_id: u64,
+        repo_path: &Path,
+        batch: Vec<StreamMsg>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let same_repo = self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.path() == repo_path);
+        let matches_dialog = matches!(
+            &self.dialog,
+            Some(Dialog::Create(state))
+                if state.load_id == load_id && matches!(state.phase, CreatePhase::Progress(_))
+        );
+        if !matches_dialog {
+            if same_repo {
+                if let Some(branch) = batch.into_iter().find_map(|msg| match msg {
+                    StreamMsg::Done(result) => result.ok().map(|created| created.name),
+                    StreamMsg::Event(_) => None,
+                }) {
+                    self.pending_select = Some(branch);
+                    self.reload(cx);
+                }
+            }
+            return false;
+        }
+
         let Some(Dialog::Create(state)) = &mut self.dialog else {
-            return;
+            return false;
         };
         let CreatePhase::Progress(progress) = &mut state.phase else {
-            return;
+            return false;
         };
 
         let mut select_branch = None;
+        let mut error = None;
         for msg in batch {
             match msg {
                 StreamMsg::Event(event) => progress.push_event(event),
-                StreamMsg::Done(result) => {
-                    match &result {
-                        Ok(path) => {
-                            progress.destination = Some(path.clone());
-                            select_branch = Some(progress.branch.clone());
-                        }
-                        Err(e) => progress.push_error(e.clone()),
+                StreamMsg::Done(result) => match *result {
+                    Ok(created) => {
+                        select_branch = Some(created.name.clone());
+                        progress.finish(created);
                     }
-                    progress.outcome = Some(result);
-                }
+                    Err(e) => error = Some(e),
+                },
             }
+        }
+        let failed = error.is_some();
+        if failed {
+            state.phase = CreatePhase::Form;
+            state.error = error;
+            // The lists may be what was out of date.
+            self.load_create_dialog_refs(cx);
         }
 
         cx.notify();
 
-        if let Some(branch) = select_branch {
-            self.pending_select = Some(branch);
-            self.reload(cx);
+        if same_repo {
+            if let Some(branch) = select_branch {
+                self.pending_select = Some(branch);
+                self.reload(cx);
+            }
         }
+        failed
     }
 
     // -------------------------------------------------------------

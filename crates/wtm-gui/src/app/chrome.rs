@@ -1793,6 +1793,7 @@ mod tests {
                 ..Config::default()
             },
             default_base: None,
+            default_base_label: String::new(),
             remote_urls: data::RemoteUrlCache::default(),
         }
     }

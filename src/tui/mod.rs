@@ -98,7 +98,7 @@ pub fn run(global: &GlobalArgs) -> Result<()> {
         },
     )?;
     let mut app = App::new(
-        config.default_base.clone(),
+        add::default_base(&ctx, &config),
         config.prune.protected_branches.clone(),
     );
     let mut pending = app.update(Msg::RowsLoaded {
@@ -170,6 +170,10 @@ fn event_loop(
 
         // Drain background results (status listings, detail loads).
         while let Ok(msg) = rx.try_recv() {
+            // Fetch reports back here; the create form shows its age.
+            if matches!(msg, Msg::ActionOutcome { .. }) {
+                app.default_base = add::default_base(ctx, config);
+            }
             effects.extend(app.update(msg));
             needs_draw = true;
         }
@@ -189,6 +193,9 @@ fn event_loop(
             // and this Acquire load, its result is already queued in `rx` —
             // pick it up immediately instead of sleeping for `POLL_IDLE`.
             if let Ok(msg) = rx.try_recv() {
+                if matches!(msg, Msg::ActionOutcome { .. }) {
+                    app.default_base = add::default_base(ctx, config);
+                }
                 effects.extend(app.update(msg));
                 needs_draw = true;
                 continue;
@@ -279,10 +286,11 @@ fn run_effect(
                     branch: &branch,
                     unique: false,
                     detach: false,
-                    base_override: Some(&base),
+                    base_override: base.as_deref(),
                     path_override: None,
                     cd: false,
                     run_setup: true,
+                    ask_env_copy: add::can_prompt(),
                     announce: false,
                     quiet: false,
                     verbose: false,
@@ -290,12 +298,24 @@ fn run_effect(
                 add::create(ctx, config, &request)
             })?;
             Ok(Some(match outcome {
-                Ok(dest) => Msg::ActionOutcome {
-                    text: format!("created worktree '{branch}' at {}", dest.display()),
-                    error: false,
-                    refresh: true,
-                },
-                // A setup failure still leaves the worktree in place.
+                Ok(created) => {
+                    let mut text = format!(
+                        "created worktree '{}' at {}",
+                        created.name,
+                        created.path.display()
+                    );
+                    if let Some(base) = &created.base {
+                        text.push_str(&format!(" from {base}"));
+                    }
+                    if let Some(failed) = &created.failed_step {
+                        text.push_str(&format!("; {}", failed.error));
+                    }
+                    Msg::ActionOutcome {
+                        text,
+                        error: created.failed_step.is_some(),
+                        refresh: true,
+                    }
+                }
                 Err(e) => Msg::ActionOutcome {
                     text: format!("create failed: {e}"),
                     error: true,
