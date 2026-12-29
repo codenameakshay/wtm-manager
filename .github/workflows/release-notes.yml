@@ -1,0 +1,42 @@
+# Adds the app's first-launch steps to the release text, then checks the
+# published release once more.
+#
+# dist runs this last in release.yml (`post-announce-jobs` in
+# dist-workspace.toml), and never in a dry run.
+name: Finish release notes
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        description: The dist plan, which names the release tag.
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  notes:
+    name: App notes
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG: ${{ fromJson(inputs.plan).announcement_tag }}
+      NOTARIZED: ${{ secrets.MACOS_CERTIFICATE_P12 != '' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Add the app notes
+        run: |
+          gh release view "$TAG" --json body --jq .body > "$RUNNER_TEMP/notes.md"
+          if grep -q 'wtm-app-notes' "$RUNNER_TEMP/notes.md"; then
+            echo "The notes are already there."
+            exit 0
+          fi
+          bash scripts/release-notes.sh "$NOTARIZED" >> "$RUNNER_TEMP/notes.md"
+          gh release edit "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
+
+      - name: Check the published release
+        run: gh release view "$TAG" --json assets --jq '.assets[].name' | bash scripts/check-downloads.sh
