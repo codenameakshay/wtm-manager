@@ -148,6 +148,9 @@ impl WtmApp {
         self.repos = sidebar_sorted(std::mem::take(&mut self.repos));
         self.missing_repos.remove(&repo_path);
         self.prefs.last_repo = Some(repo_path.clone());
+        if !repo.config.problems.is_empty() {
+            self.show_config_problems(&repo);
+        }
 
         let forgotten_gen = forgotten_gen_for(&repo_path);
         let save_gen = self.prefs_save_gen.fetch_add(1, Ordering::AcqRel) + 1;
@@ -231,6 +234,21 @@ impl WtmApp {
         }
     }
 
+    /// Say which config entry is being skipped, or clear that message once
+    /// the file is fixed.
+    fn show_config_problems(&mut self, repo: &OpenRepo) {
+        match repo.config.problems.first() {
+            Some(problem) => self.set_status(
+                format!(
+                    "ignored a setting in {} (details in Settings)",
+                    problem.place()
+                ),
+                true,
+            ),
+            None => self.status = None,
+        }
+    }
+
     /// Reload the active repository's worktrees.
     ///
     /// When `self.rows` is empty (repo switch / initial fallback), runs the
@@ -268,16 +286,27 @@ impl WtmApp {
             }
 
             let repo_path = repo.path().to_path_buf();
-            let (full, (default_base, remote_urls)) = cx
-                .background_spawn(async move { data::list_worktrees_refreshing_metadata(&repo) })
+            let (config, (full, (default_base, remote_urls))) = cx
+                .background_spawn(async move {
+                    let repo = repo.reread_config();
+                    let listing = data::list_worktrees_refreshing_metadata(&repo);
+                    (repo.config, listing)
+                })
                 .await;
             this.update(cx, |this, cx| {
                 if generation == this.generation {
+                    let mut reworded = None;
                     if let Some(active) = this.active.as_mut() {
                         if active.path() == repo_path {
                             active.default_base = default_base;
                             active.remote_urls = remote_urls;
+                            let changed = active.config.problems != config.problems;
+                            active.config = config;
+                            reworded = changed.then(|| active.clone());
                         }
+                    }
+                    if let Some(repo) = reworded {
+                        this.show_config_problems(&repo);
                     }
                 }
                 this.apply_rows(generation, full, true, cx);

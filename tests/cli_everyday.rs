@@ -76,8 +76,8 @@ fn bash_file() -> &'static str {
     }
 }
 
-/// A switch into a folder with spaces, a failed switch, and a plain command,
-/// all through the wrapper that a new shell loads.
+/// A switch into a folder with spaces, a failed switch, a plain command, and
+/// removing the worktree the shell is in, all through the wrapper that a new shell loads.
 #[cfg(unix)]
 fn check_wrapper(shell: &str, args: &[&str], script: &str, repo: &TestRepo, home: &Path) {
     let feat = repo.base().join("dir with space").join("feat");
@@ -85,6 +85,8 @@ fn check_wrapper(shell: &str, args: &[&str], script: &str, repo: &TestRepo, home
         .args(["add", "feat", "--path", feat.to_str().unwrap()])
         .assert()
         .success();
+    // Read now: the script removes the folder.
+    let feat_shown = canon(&feat).display().to_string();
     let temp = repo.base().join("temp");
     let outside = repo.base().join("outside");
     fs::create_dir(&temp).unwrap();
@@ -105,10 +107,13 @@ fn check_wrapper(shell: &str, args: &[&str], script: &str, repo: &TestRepo, home
     );
     assert!(out.status.success(), "{shown}");
     let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 3, "{shown}");
-    assert_eq!(canon(Path::new(lines[0])), canon(&feat), "{shown}");
+    assert_eq!(lines.len(), 4, "{shown}");
+    assert!(feat_shown.ends_with(lines[0].trim_start_matches("/private")), "{shown}");
     assert_eq!(lines[1], "failed with 1", "{shown}");
     assert_eq!(canon(Path::new(lines[2])), canon(repo.root()), "{shown}");
+    // `wtm rm` from inside the worktree moves the shell to the main one.
+    assert_eq!(canon(Path::new(lines[3])), canon(repo.root()), "{shown}");
+    assert!(!feat.exists(), "{shown}");
     assert!(shown.contains("named 'nope'"), "{shown}");
     assert_eq!(fs::read_dir(&temp).unwrap().count(), 0, "{shown}");
 }
@@ -122,6 +127,8 @@ pwd
 wtm switch nope
 echo "failed with $?"
 wtm path main || exit 43
+wtm -q rm feat || exit 44
+pwd
 "#;
 
 #[cfg(unix)]
@@ -190,7 +197,9 @@ wtm -C $env.REPO switch feat
 print $env.PWD
 try {{ wtm switch nope }}
 print $'failed with ($env.LAST_EXIT_CODE)'
-wtm path main",
+wtm path main
+wtm -q rm feat
+print $env.PWD",
         file.display()
     );
     check_wrapper("nu", &["-n", "-c"], &script, &repo, &home);

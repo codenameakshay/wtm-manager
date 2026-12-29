@@ -15,6 +15,8 @@ mod chrome;
 #[cfg(test)]
 mod cleanup_tests;
 mod commands;
+#[cfg(test)]
+mod config_sharing_tests;
 mod dialog_actions;
 mod dialog_forms;
 mod hosts;
@@ -364,6 +366,8 @@ pub struct WtmApp {
     /// Snapshot of global/repo config file existence probed once when opening
     /// Settings so `settings::render` never stats the filesystem per frame.
     settings_config_paths: settings::ConfigPathsStatus,
+    /// Looked up each time Settings opens (at most one request a day).
+    newer_version: Option<wtm::update::Version>,
     /// Live GUI preferences, initialized from `prefs::load()` in `main.rs`
     /// and persisted by `save_prefs` on every meaningful change.
     prefs: Prefs,
@@ -596,6 +600,7 @@ impl WtmApp {
             context_menu_target: None,
             settings_open: false,
             settings_config_paths: settings::ConfigPathsStatus::default(),
+            newer_version: None,
             prefs,
             prefs_save_gen: Arc::new(AtomicU64::new(0)),
             terminal_input,
@@ -826,6 +831,7 @@ impl Render for WtmApp {
                 &self.prefs,
                 self.active.as_ref(),
                 &self.settings_config_paths,
+                self.newer_version,
                 self.terminal_input.clone(),
                 &self.settings_scroll,
                 &theme,

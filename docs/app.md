@@ -272,8 +272,9 @@ wtm runs the system `ssh` with `BatchMode=yes`, so it never asks for a
 password. It also clears any port forwards from your ssh config for these
 calls, so a host whose config forwards a port still scans while another
 session holds that port. Key or agent login must work, and the host key must already be
-in `known_hosts`. Run `ssh <destination>` in a terminal once before you
-add the host.
+in `known_hosts`: `ssh <destination>` must connect without asking for
+anything. Adding the host tests this right away. A host that can't connect
+yet stays saved.
 
 **The host view.** Selecting a host closes the open repository and shows
 the host in place of the worktree list. Nothing else stays live: no
@@ -296,10 +297,11 @@ pills mean the same as in the local list. One difference: `default_base`
 is not read from the host, so merged is checked against `origin/HEAD`,
 `origin/main`, `origin/master`, then `HEAD`. Protected branches come from
 your global config merged with each repository's `.worktree.toml` and
-`.worktree.local.toml` on the host, and a scan fails if one of those files
-does not parse. ⌘R and the **Rescan** button
-scan again. A failed scan shows ssh's own message with a **Retry**
-button.
+`.worktree.local.toml` on the host. If one of those files hides them behind
+a mistake, the repository is still listed, but Remove and Clean Up stop and
+name the line. ⌘R and the **Rescan** button
+scan again. A failed scan shows ssh's own message, the next step to fix it,
+and a **Retry** button.
 
 **Freeing space.** Two actions remove worktrees. Both run on the
 background executor, and both end with one confirmation that lists every
@@ -338,7 +340,8 @@ host. Forget only removes the saved entry and never touches the host.
 and the app's own actions (New Worktree, Remove Worktree, Prune, Reload,
 Open in Editor/Terminal, Reveal in Finder, Copy Path, Toggle Sidebar/Detail
 Panel, Settings, Fetch, Add Repository, Remove Missing from Sidebar, Detail
-Panel: Details/Files/Changes Tab, Run Command, Open on Remote). The scorer
+Panel: Details/Files/Changes Tab, Run Command, Open on Remote, Copy Setup
+for a Teammate, which copies the same text as `wtm share`). The scorer
 favors matches at word boundaries — the start of the string, or right after
 `/`, `-`, `_`, `.`, a space, or a lowercase-to-uppercase transition — so a
 query like `mwg` lands on the initials of `migrate`/`wtm`/`gpui` in a branch
@@ -423,8 +426,12 @@ registry entry, the same guarantee as the sidebar's own row menu above.
 
 ## Settings
 
-⌘, opens a settings sheet with five sections:
+⌘, opens a settings sheet with six sections:
 
+- **Version** — the installed version, and a "New version available" line
+  with a **Get It** button that opens the releases page. Opening Settings
+  looks for a new version at most once a day; see
+  [New versions](../README.md#new-versions) for how to turn that off.
 - **Appearance** — System, Light, or Dark, persisted and applied
   immediately. Forcing Light or Dark survives a live OS appearance change;
   System keeps following it.
@@ -451,7 +458,9 @@ registry entry, the same guarantee as the sidebar's own row menu above.
   there, since Reveal in Finder's own missing-path fallback would land on
   the containing folder, not a file that doesn't exist. This is
   deliberately not editable here: it's the CLI's config, potentially
-  checked into the repository, and the app must never rewrite it.
+  checked into the repository, and the app must never rewrite it. An entry
+  wtm had to skip is listed here with its file and line. While that entry
+  may hide the protected branches, Remove and Prune stay blocked.
 - **Keyboard Shortcuts** — generated from the same table `main.rs` uses to
   register the real key bindings (`cx.bind_keys`), so this list is
   structurally unable to drift from what's actually bound. See the

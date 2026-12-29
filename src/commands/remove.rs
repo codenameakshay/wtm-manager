@@ -12,6 +12,7 @@ use std::sync::Mutex;
 use serde::Serialize;
 
 use crate::cli::{GlobalArgs, RemoveArgs};
+use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::gitfast::remove::{self as fast_remove, RemoveTarget};
 use crate::landing::Guard;
@@ -41,7 +42,7 @@ impl std::fmt::Display for DeletedBranch {
 
 /// Remove a worktree (picked interactively when no name is given).
 pub fn run(args: &RemoveArgs, global: &GlobalArgs) -> Result<()> {
-    let (ctx, config) = super::prepare(global)?;
+    let (ctx, config) = super::prepare_checked(global, Config::require_protected_branches)?;
     let target = super::resolve_target(&ctx, args.name.as_deref(), "remove")?;
 
     // Validate branch deletion before removing the worktree. A protected

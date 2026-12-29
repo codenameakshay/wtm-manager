@@ -30,7 +30,7 @@ fn main() {
             return;
         }
         Some(FastPath::Cli(cli)) => cli,
-        None => Cli::try_parse_from(args).unwrap_or_else(|err| without_delete_tips(err).exit()),
+        None => Cli::try_parse_from(&args).unwrap_or_else(|err| without_delete_tips(err).exit()),
     };
 
     if let Err(err) = wtm::commands::dispatch(&cli) {
@@ -48,6 +48,13 @@ fn main() {
             eprintln!("hint: {hint}");
         }
         std::process::exit(1);
+    }
+
+    if !matches!(
+        cli.command,
+        Some(Command::Upgrade | Command::Init(_) | Command::Completions(_))
+    ) {
+        wtm::update::after_command(&args, cli.global.quiet);
     }
 }
 

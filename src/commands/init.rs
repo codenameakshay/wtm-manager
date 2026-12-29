@@ -39,7 +39,7 @@ const WRAPPER: &str = r#"wtm() {
     esac
   done
   case "$_wtm_cmd" in
-    list|ls|path|prune|clean|fetch|host|config|open|app|gui|init|completions|help|-h|--help|-V|--version)
+    list|ls|path|prune|clean|fetch|host|config|open|app|gui|init|completions|upgrade|update|share|help|-h|--help|-V|--version)
       command wtm "$@"
       return $?
       ;;
@@ -102,7 +102,7 @@ const POWERSHELL_WRAPPER: &str = r#"function wtm {
     if ($wtmArg -cin '-h', '--help', '-V', '--version' -or -not $wtmArg.StartsWith('-')) { $wtmCmd = $wtmArg }
     break
   }
-  if ($wtmCmd -cin 'list', 'ls', 'path', 'prune', 'clean', 'fetch', 'host', 'config', 'open', 'app', 'gui', 'init', 'completions', 'help', '-h', '--help', '-V', '--version') {
+  if ($wtmCmd -cin 'list', 'ls', 'path', 'prune', 'clean', 'fetch', 'host', 'config', 'open', 'app', 'gui', 'init', 'completions', 'upgrade', 'update', 'share', 'help', '-h', '--help', '-V', '--version') {
     & $wtmExe @args
     return
   }
@@ -151,7 +151,7 @@ const FISH_WRAPPER: &str = r#"function wtm --description 'Git worktree manager'
         break
     end
   end
-  if contains -- "$_wtm_cmd" list ls path remove rm prune clean fetch host config open app gui init completions help -h --help -V --version
+  if contains -- "$_wtm_cmd" list ls path prune clean fetch host config open app gui init completions upgrade update share help -h --help -V --version
     command wtm $argv
     return $status
   end
@@ -182,6 +182,7 @@ const NUSHELL_WRAPPER: &str = r#"def --env --wrapped wtm [..._wtm_args] {
   mut _wtm_cmd = ''
   mut _wtm_skip = false
   mut _wtm_has_cd = false
+  mut _wtm_has_json = false
   mut _wtm_bypass = false
   for _wtm_arg in ($_wtm_args | each { into string }) {
     if $_wtm_arg == '--' { break }
@@ -192,6 +193,7 @@ const NUSHELL_WRAPPER: &str = r#"def --env --wrapped wtm [..._wtm_args] {
       $_wtm_cmd = $_wtm_arg
     } else {
       if $_wtm_arg == '--cd' { $_wtm_has_cd = true }
+      if $_wtm_arg == '--json' { $_wtm_has_json = true }
       if $_wtm_arg in ['--print-path' '-h' '--help' '-V' '--version'] { $_wtm_bypass = true }
     }
   }
@@ -199,6 +201,7 @@ const NUSHELL_WRAPPER: &str = r#"def --env --wrapped wtm [..._wtm_args] {
     (not $_wtm_bypass) and (
       ($_wtm_cmd in ['' 'switch' 'cd' 'sw' 'tui' 'ui'])
       or (($_wtm_cmd in ['add' 'new' 'create']) and $_wtm_has_cd)
+      or (($_wtm_cmd in ['remove' 'rm']) and not $_wtm_has_json)
     )
   )
   if not $_wtm_may_cd {

@@ -86,7 +86,10 @@ pub fn run(global: &GlobalArgs) -> Result<()> {
     }
 
     let ctx = repo::discover(global.repo.as_deref())?;
-    let config = config::load(&ctx.main_root)?;
+    let config = config::load(&ctx);
+    for problem in &config.problems {
+        eprintln!("warning: {problem}");
+    }
 
     // Fast first paint: list without status before the terminal is even
     // entered, then kick off the full-status load in the background.
@@ -105,6 +108,14 @@ pub fn run(global: &GlobalArgs) -> Result<()> {
         .ok()
         .and_then(|cwd| worktree::containing_light(&ctx, &cwd).ok().flatten())
         .map(|worktree| worktree.path);
+    app.delete_blocked = config
+        .require_protected_branches()
+        .err()
+        .map(|e| e.to_string());
+    app.message = config.problems.first().map(|problem| app::Message {
+        text: problem.to_string(),
+        error: true,
+    });
     let mut pending = app.update(Msg::RowsLoaded {
         generation: 0,
         rows,
@@ -334,15 +345,18 @@ fn run_effect(
                     refresh: false,
                 }
             } else {
-                let removed = remove::remove_worktree(ctx, &info, force, true).and_then(|()| {
-                    // The shell setup moves the user to the main worktree when
-                    // the TUI exits.
-                    if inside {
-                        std::env::set_current_dir(&ctx.main_root)?;
-                        crate::cdfile::request(&ctx.main_root)?;
-                    }
-                    Ok(())
-                });
+                let removed = config::load(ctx)
+                    .require_protected_branches()
+                    .and_then(|()| remove::remove_worktree(ctx, &info, force, true))
+                    .and_then(|()| {
+                        // The shell setup moves the user to the main worktree
+                        // when the TUI exits.
+                        if inside {
+                            std::env::set_current_dir(&ctx.main_root)?;
+                            crate::cdfile::request(&ctx.main_root)?;
+                        }
+                        Ok(())
+                    });
                 match removed {
                     Ok(()) => Msg::ActionOutcome {
                         text: format!("removed worktree '{}'", info.display_name()),
@@ -359,6 +373,16 @@ fn run_effect(
             Ok(Some(msg))
         }
         Effect::Prune { candidates, force } => {
+            let candidates = match prune::still_allowed(&config::load(ctx), candidates) {
+                Ok(candidates) => candidates,
+                Err(e) => {
+                    return Ok(Some(Msg::ActionOutcome {
+                        text: e.to_string(),
+                        error: true,
+                        refresh: false,
+                    }))
+                }
+            };
             let report = prune::execute(ctx, &candidates, force, false, &|_| {});
             Ok(Some(Msg::Pruned(report)))
         }

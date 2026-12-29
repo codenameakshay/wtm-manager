@@ -389,7 +389,7 @@ fn host_rm_with_branch_respects_repo_protected_branches() {
 }
 
 #[test]
-fn host_scan_fails_on_invalid_repo_config() {
+fn host_scan_lists_past_an_invalid_repo_config_but_prune_stops() {
     let repo = TestRepo::new();
     let ssh = common::write_fake_ssh(repo.base());
     repo.write_repo_config("not toml [[[");
@@ -398,10 +398,58 @@ fn host_scan_fails_on_invalid_repo_config() {
 
     wtm_posix(&repo)
         .env("WTM_SSH", &ssh)
-        .args(["host", "scan", "vps"])
+        .args(["host", "scan", "vps", "--json"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"name\": \"repo\""))
+        .stderr(predicate::str::contains(".worktree.toml line 1"));
+
+    let wt = repo.default_worktree_path("feat");
+    repo.git(
+        repo.root(),
+        &["worktree", "add", "-q", "-b", "feat", wt.to_str().unwrap()],
+    );
+    wtm_posix(&repo)
+        .env("WTM_SSH", &ssh)
+        .args(["host", "prune", "vps", "--merged"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains(".worktree.toml"));
+        .stderr(predicate::str::contains("nothing was deleted"));
+    wtm_posix(&repo)
+        .env("WTM_SSH", &ssh)
+        .args(["host", "rm", "vps", "--with-branch"])
+        .arg(posix(&common::canon(&wt)))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("nothing was deleted"));
+    assert!(wt.is_dir());
+}
+
+#[test]
+fn host_add_tests_the_connection_and_saves_even_when_it_fails() {
+    let repo = TestRepo::new();
+    let ssh = common::write_fake_ssh(repo.base());
+    host_add(&repo, &ssh, "ubuntu@example.com", &[])
+        .success()
+        .stderr(predicate::str::contains("connected"));
+
+    let failing = repo.base().join("failing-ssh");
+    common::write_executable_script(
+        &failing,
+        "#!/bin/sh\necho 'ubuntu@new.example.com: Permission denied (publickey,password).' >&2\nexit 255\n",
+    );
+    host_add(&repo, &failing, "ubuntu@new.example.com", &[])
+        .success()
+        .stderr(
+            predicate::str::contains("vps is saved, but wtm can't use it yet")
+                .and(predicate::str::contains("Permission denied"))
+                .and(predicate::str::contains(
+                    "ssh-copy-id ubuntu@new.example.com",
+                ))
+                .and(predicate::str::contains("wtm host scan vps")),
+        );
+    let list = host_list_json(&repo, &ssh);
+    assert_eq!(list[0]["destination"], "ubuntu@new.example.com");
 }
 
 #[test]
@@ -545,11 +593,11 @@ fn host_ssh_connection_failure_is_reported_without_login_hint() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("Connection refused"))
-        .stderr(predicate::str::contains("BatchMode=yes").not());
+        .stderr(predicate::str::contains("ssh-copy-id").not());
 }
 
 #[test]
-fn host_ssh_login_failure_suggests_an_interactive_login() {
+fn host_ssh_login_failure_explains_the_key_login() {
     let repo = TestRepo::new();
     let ssh = repo.base().join("fake-ssh-denied");
     common::write_executable_script(
@@ -568,9 +616,7 @@ fn host_ssh_login_failure_suggests_an_interactive_login() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("Permission denied (publickey)."))
-        .stderr(predicate::str::contains(
-            "run `ssh ubuntu@example.com` in a terminal once",
-        ));
+        .stderr(predicate::str::contains("ssh-copy-id ubuntu@example.com"));
 }
 
 #[test]
@@ -632,6 +678,7 @@ fn host_rm_targeted_uses_one_ssh_call_and_handles_detached_missing_and_override(
     let det_path = repo.default_worktree_path("det-1");
 
     host_add(&repo, &ssh, "ubuntu@example.com", &[repo.base()]).success();
+    fs::remove_file(&count_file).unwrap();
 
     // 1) Targeted removal with --with-branch on repo without .worktree.toml -> 1 SSH RTT
     let assert = wtm_posix(&repo)
@@ -811,6 +858,7 @@ fn host_prune_multi_repo_batches_removal_into_one_ssh_round_trip() {
     }
 
     host_add(&repo, &ssh, "ubuntu@example.com", &[&root]).success();
+    fs::remove_file(&count_file).unwrap();
 
     let assert = wtm_posix(&repo)
         .env("WTM_SSH", &ssh)
@@ -897,6 +945,7 @@ fn host_prune_fails_cleanly_without_deleting_worktrees_when_remote_mktemp_fails(
     let wt_path = repo.default_worktree_path("merged-safe");
     repo.commit_and_merge(&wt_path);
     host_add(&repo, &ssh, "ubuntu@example.com", &[repo.base()]).success();
+    fs::remove_file(&count_file).unwrap();
 
     let assert = wtm_posix(&repo)
         .env("WTM_SSH", &ssh)
@@ -944,6 +993,7 @@ fn host_rm_rejects_relative_path_without_invoking_ssh() {
         &["worktree", "add", "-b", "rel-wt", home_wt.to_str().unwrap()],
     );
     host_add(&repo, &ssh, "ubuntu@example.com", &[repo.base()]).success();
+    fs::remove_file(&count_file).unwrap();
 
     wtm_posix(&repo)
         .env("WTM_SSH", &ssh)

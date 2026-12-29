@@ -525,7 +525,7 @@ pub fn can_prompt() -> bool {
 
 /// Create a worktree for `args.branch`, creating the branch when needed.
 pub fn run(args: &AddArgs, global: &GlobalArgs) -> Result<()> {
-    let (ctx, config) = super::prepare(global)?;
+    let (ctx, config) = super::prepare_checked(global, Config::require_creation_settings)?;
 
     let branch = args.branch.as_deref().unwrap_or("");
     let json = args.json;
@@ -739,6 +739,7 @@ fn ask_env_copy(ctx: &RepoContext, files: &[String]) -> Result<()> {
 /// branch-exists check, native fast-path worktree creation (with `git worktree
 /// add` fallback), and the success announcement.
 fn create_core(ctx: &RepoContext, config: &Config, req: &CreateRequest) -> Result<Created> {
+    config.require_creation_settings()?;
     if req.unique && req.detach {
         return Err(Error::Other(
             "--unique and --detach cannot be combined".into(),

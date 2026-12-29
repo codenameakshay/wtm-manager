@@ -9,10 +9,6 @@
 //! repository listings, so switching either way drops the other's
 //! in-flight results.
 
-use std::ffi::OsString;
-use std::io::Write;
-use std::process::Stdio;
-
 use wtm::commands::prune;
 use wtm::remote::{RemoteRepo, RemoveOutcome};
 
@@ -185,123 +181,6 @@ struct HostRemoveReport {
     failures: Vec<String>,
 }
 
-const SSH_OPTIONS: &[&str] = &[
-    "-T",
-    "-a",
-    "-x",
-    "-o",
-    "RemoteCommand=none",
-    "-o",
-    "ClearAllForwardings=yes",
-    "-o",
-    "BatchMode=yes",
-    "-o",
-    "ConnectTimeout=10",
-    "-o",
-    "ServerAliveInterval=15",
-    "-o",
-    "ServerAliveCountMax=3",
-];
-
-const MUX_PATH_OVERHEAD: usize = "/.ssh/wtm-".len() + 40 + 17;
-const SOCKET_PATH_MAX: usize = 104;
-const SSH_MUX_OPTIONS: &[&str] = &[
-    "-o",
-    "ControlMaster=auto",
-    "-o",
-    "ControlPath=~/.ssh/wtm-%C",
-    "-o",
-    "ControlPersist=60",
-];
-
-fn ssh_program() -> OsString {
-    #[cfg(windows)]
-    return wtm::remote::ssh_program();
-    #[cfg(not(windows))]
-    std::env::var_os("WTM_SSH")
-        .filter(|p| !p.is_empty())
-        .unwrap_or_else(|| OsString::from("ssh"))
-}
-
-fn ssh_mux_available() -> bool {
-    // Connection sharing needs Unix-domain control sockets, which Windows'
-    // OpenSSH does not provide reliably. Each call runs its own connection there.
-    if cfg!(windows) {
-        return false;
-    }
-    let Some(home) = std::env::var_os("HOME") else {
-        return false;
-    };
-    home.len() + MUX_PATH_OVERHEAD <= SOCKET_PATH_MAX && Path::new(&home).join(".ssh").is_dir()
-}
-
-fn needs_login_hint(stderr: &str) -> bool {
-    const LOGIN_FAILURES: &[&str] = &[
-        "permission denied",
-        "host key verification failed",
-        "no more authentication methods",
-        "too many authentication failures",
-        "remote host identification has changed",
-        "authentication failed",
-    ];
-    let stderr = stderr.to_lowercase();
-    stderr.is_empty() || LOGIN_FAILURES.iter().any(|f| stderr.contains(f))
-}
-
-/// Run a POSIX shell script on `host` via `ssh <destination> sh -s`, honoring
-/// `$WTM_SSH` and ControlMaster multiplexing just like `wtm::remote`.
-fn run_ssh_script(host: &Host, script: &str) -> Result<String, String> {
-    let program = ssh_program();
-    let mut cmd = wtm::platform::command(&program);
-    cmd.args(SSH_OPTIONS);
-    if ssh_mux_available() {
-        cmd.args(SSH_MUX_OPTIONS);
-    }
-    cmd.arg("--")
-        .arg(&host.destination)
-        .arg("sh -s")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = cmd.spawn().map_err(|e| {
-        format!(
-            "{}: could not run {}: {e}",
-            host.name,
-            program.to_string_lossy()
-        )
-    })?;
-
-    let mut stdin = child.stdin.take().expect("stdin is piped");
-    let script = script.to_owned();
-    let writer = std::thread::spawn(move || stdin.write_all(script.as_bytes()));
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("{}: {e}", host.name))?;
-    let _ = writer.join();
-
-    if output.status.success() {
-        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    let message = if output.status.code() == Some(255) && needs_login_hint(&stderr) {
-        format!(
-            "{} (wtm connects with BatchMode=yes: run `ssh {}` in a terminal once to accept the host key and check that key-based login works)",
-            if stderr.is_empty() {
-                "ssh failed"
-            } else {
-                &stderr
-            },
-            host.destination
-        )
-    } else if stderr.is_empty() {
-        format!("remote script failed with {}", output.status)
-    } else {
-        stderr
-    };
-    Err(format!("{}: {message}", host.name))
-}
-
 fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
@@ -368,7 +247,7 @@ fn scan_sizes_only(host: &Host, paths: &[PathBuf]) -> Result<HashMap<PathBuf, u6
     if paths.is_empty() {
         return Ok(HashMap::new());
     }
-    let output = run_ssh_script(host, &sizes_only_script(paths))?;
+    let output = remote::run_script(host, &sizes_only_script(paths)).map_err(|e| e.to_string())?;
     Ok(parse_sizes_only(&output))
 }
 
@@ -845,24 +724,30 @@ impl WtmApp {
         if self.removing_hosts.contains(&view.host.name) || view.selected.is_empty() {
             return;
         }
-        let groups: Vec<RemovalGroup> = view
-            .repos
-            .iter()
-            .flatten()
-            .filter_map(|repo| {
-                let picked: Vec<WorktreeInfo> = repo
-                    .worktrees
-                    .iter()
-                    .filter(|w| view.selected.contains(&w.info.path))
-                    .map(|w| w.info.clone())
-                    .collect();
-                let candidates = with_sizes(
-                    repo,
-                    prune::selection_candidates(picked, &repo.protected_branches),
-                );
-                (!candidates.is_empty()).then(|| (repo.path.clone(), candidates))
-            })
-            .collect();
+        let mut groups: Vec<RemovalGroup> = Vec::new();
+        for repo in view.repos.iter().flatten() {
+            let picked: Vec<WorktreeInfo> = repo
+                .worktrees
+                .iter()
+                .filter(|w| view.selected.contains(&w.info.path))
+                .map(|w| w.info.clone())
+                .collect();
+            if picked.is_empty() {
+                continue;
+            }
+            let protected = match &repo.protected_branches {
+                Ok(protected) => protected,
+                Err(e) => {
+                    let message = e.clone();
+                    self.set_error(message, cx);
+                    return;
+                }
+            };
+            let candidates = with_sizes(repo, prune::selection_candidates(picked, protected));
+            if !candidates.is_empty() {
+                groups.push((repo.path.clone(), candidates));
+            }
+        }
         if groups.is_empty() {
             self.set_error(
                 "nothing to remove — the selection is only protected branches",
@@ -896,7 +781,13 @@ impl WtmApp {
         let Some(repo) = view.repos.iter().flatten().find(|r| r.path == repo_path) else {
             return;
         };
-        let candidates = with_sizes(repo, remote::prune_candidates(repo, true, true, false));
+        let candidates = match remote::prune_candidates(repo, true, true, false) {
+            Ok(candidates) => with_sizes(repo, candidates),
+            Err(e) => {
+                self.set_error(e.to_string(), cx);
+                return;
+            }
+        };
         if candidates.is_empty() {
             let message = format!("nothing to clean up in {}", repo.name);
             self.set_info(message, cx);
@@ -1500,7 +1391,8 @@ impl WtmApp {
                     .text_color(theme.text_ghost)
                     .child(format!(
                         "Key-based login only: wtm never asks for a password. \
-                         Run “ssh {destination}” in a terminal once first."
+                         “ssh {destination}” must connect without asking for \
+                         anything. The host is saved even if it can't connect yet."
                     )),
             )
             .when_some(state.error.clone(), |this, error| {
@@ -1737,7 +1629,7 @@ mod tests {
             name: path.to_string(),
             path: PathBuf::from(path),
             worktrees,
-            protected_branches: vec![],
+            protected_branches: Ok(vec![]),
         }
     }
 

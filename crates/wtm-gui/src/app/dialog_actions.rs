@@ -117,6 +117,10 @@ impl WtmApp {
         let Some(repo) = self.active.as_ref() else {
             return;
         };
+        if let Err(e) = repo.require_protected_branches() {
+            self.set_error(e, cx);
+            return;
+        }
         let state = RemoveState::new(info, &repo.config.prune.protected_branches);
         self.dialog = Some(Dialog::Remove(state));
         window.focus(&self.dialog_safe_focus);
@@ -140,6 +144,10 @@ impl WtmApp {
             cx.notify();
             return;
         };
+        if let Err(e) = repo.require_protected_branches() {
+            self.set_error(e, cx);
+            return;
+        }
         let mut state = PruneState::new();
         state.recompute(&repo, &self.rows);
         self.dialog = Some(Dialog::Prune(state));
@@ -1200,6 +1208,12 @@ impl WtmApp {
             }
             palette::CommandId::RunCommand => self.on_run_command(&RunCommand, window, cx),
             palette::CommandId::OpenRemote => self.open_remote_selected(window, cx),
+            palette::CommandId::CopyTeammateSetup => {
+                cx.write_to_clipboard(
+                    gpui::ClipboardItem::new_string(wtm::commands::share::text()),
+                );
+                self.set_info("setup copied, paste it to a teammate", cx);
+            }
         }
     }
 
@@ -1263,6 +1277,10 @@ impl WtmApp {
         let Some(repo) = self.active.clone() else {
             return;
         };
+        if let Err(e) = repo.require_protected_branches() {
+            self.set_error(e, cx);
+            return;
+        }
         let rows: Vec<WorktreeInfo> = indices
             .into_iter()
             .filter_map(|ix| self.rows.get(ix).cloned())

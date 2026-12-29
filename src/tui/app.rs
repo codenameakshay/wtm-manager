@@ -169,6 +169,8 @@ pub(crate) struct App {
     pub default_base: DefaultBase,
     /// Branches prune must never touch.
     protected: Vec<String>,
+    /// Why `protected` can't be trusted, which stops every removal.
+    pub delete_blocked: Option<String>,
 }
 
 impl App {
@@ -192,6 +194,7 @@ impl App {
             rows_generation: 0,
             default_base,
             protected,
+            delete_blocked: None,
         }
     }
 
@@ -588,6 +591,10 @@ impl App {
                 Vec::new()
             }
             KeyCode::Char('d') => {
+                if let Some(text) = self.delete_blocked.clone() {
+                    self.overlay = Overlay::Notice { text };
+                    return Vec::new();
+                }
                 let Some(info) = self.selected().cloned() else {
                     return Vec::new();
                 };
@@ -610,6 +617,10 @@ impl App {
                 Vec::new()
             }
             KeyCode::Char('p') => {
+                if let Some(text) = self.delete_blocked.clone() {
+                    self.overlay = Overlay::Notice { text };
+                    return Vec::new();
+                }
                 if self.status_loading {
                     self.message = Some(Message {
                         text: "wait for status loading to finish before pruning".to_string(),

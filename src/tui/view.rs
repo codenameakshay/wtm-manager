@@ -386,16 +386,24 @@ fn draw_help(f: &mut Frame) {
 
 /// A small, dismissible notice modal (rejected actions, etc.).
 fn draw_notice(f: &mut Frame, text: &str) {
-    let lines = vec![
-        Line::from(text.to_string()),
-        Line::raw(""),
-        Line::styled(
-            "press enter or esc to dismiss",
-            Style::new().fg(Color::DarkGray),
-        ),
-    ];
-    let width = (text.len() as u16 + 4).clamp(28, f.area().width.max(28));
-    let area = centered(f.area(), width, (lines.len() + 2) as u16);
+    let mut lines: Vec<Line> = text.lines().map(Line::from).collect();
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        "press enter or esc to dismiss",
+        Style::new().fg(Color::DarkGray),
+    ));
+    let longest = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
+    let width = (longest + 4).clamp(28, f.area().width.max(28));
+    // Wrapping at words can need one row more than the character count says.
+    let inner = usize::from(width - 2);
+    let rows: usize = lines
+        .iter()
+        .map(|l| match l.width() {
+            w if w <= inner => 1,
+            w => w.div_ceil(inner) + 1,
+        })
+        .sum();
+    let area = centered(f.area(), width, (rows + 2) as u16);
     f.render_widget(Clear, area);
     f.render_widget(
         Paragraph::new(Text::from(lines))

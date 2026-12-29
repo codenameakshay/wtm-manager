@@ -95,6 +95,13 @@ pub enum Command {
     /// Generate shell completions for wtm.
     Completions(CompletionsArgs),
 
+    /// Show how to upgrade wtm for the way it was installed.
+    #[command(visible_alias = "update")]
+    Upgrade,
+
+    /// Print a short install note for a teammate (and copy it on a terminal).
+    Share,
+
     /// Inspect or scaffold wtm configuration files.
     Config(ConfigArgs),
 

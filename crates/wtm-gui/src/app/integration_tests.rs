@@ -49,6 +49,8 @@ impl EnvGuard {
         let previous = std::env::var_os("WTM_CONFIG_DIR");
         let previous_ssh = std::env::var_os("WTM_SSH");
         std::env::set_var("WTM_CONFIG_DIR", dir);
+        // Opening Settings must not reach the network from a test.
+        std::env::set_var("WTM_NO_UPDATE_CHECK", "1");
         EnvGuard {
             previous,
             previous_ssh,
@@ -324,7 +326,7 @@ impl Fixture {
     /// remote script on stdin, so [`LOCAL_SSH`] makes this fixture's scratch
     /// space the "host". `_env` restores the variable; its lock is already
     /// held and not reentrant.
-    fn fake_ssh(&self, body: &str) -> PathBuf {
+    pub(super) fn fake_ssh(&self, body: &str) -> PathBuf {
         use std::sync::atomic::{AtomicUsize, Ordering};
         // A fresh file per call, never one a finished scan just executed.
         static SCRIPTS: AtomicUsize = AtomicUsize::new(0);
@@ -363,7 +365,7 @@ impl Fixture {
 
     /// A saved-host value whose only root is this fixture's scratch space,
     /// never the real home directory.
-    fn host(&self) -> Host {
+    pub(super) fn host(&self) -> Host {
         Host::new(
             "box",
             "box-alias",
@@ -2819,10 +2821,11 @@ fn remove_missing_repos_via_palette_names_and_removes_the_entry(cx: &mut TestApp
 
 /// Stands in for `ssh <host> sh -s`: runs the piped script locally, with the
 /// same hermetic git config as `git` above.
-const LOCAL_SSH: &str = "export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+pub(super) const LOCAL_SSH: &str =
+    "export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
                          GIT_CONFIG_NOSYSTEM=1\nexec sh -s";
 
-fn shown_host(app: &WtmApp) -> &HostView {
+pub(super) fn shown_host(app: &WtmApp) -> &HostView {
     app.host.as_ref().expect("a host must be shown")
 }
 
@@ -3199,9 +3202,8 @@ fn host_view_keys_inert_and_ssh_failure_shown(cx: &mut TestAppContext) {
         assert!(!shown.scanning);
         let error = shown.error.as_deref().expect("the ssh failure is shown");
         assert!(
-            error.starts_with(
-                "box: Permission denied (publickey). (wtm connects with BatchMode=yes"
-            ),
+            error.starts_with("box: Permission denied (publickey).\nNext step: ")
+                && error.contains("ssh-copy-id box-alias"),
             "{error}"
         );
         assert_eq!(
