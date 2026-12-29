@@ -49,9 +49,7 @@ impl WtmApp {
     /// write failure is surfaced: a papercut worth telling the user about,
     /// never a reason to interrupt what they were doing.
     pub(super) fn save_prefs(&mut self) {
-        self.prefs_save_gen.fetch_add(1, Ordering::AcqRel);
-        let _guard = PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(e) = prefs::save(&self.prefs) {
+        if let Err(e) = save_prefs_sync(&self.prefs) {
             self.set_status(format!("could not save preferences: {e}"), true);
         }
     }
@@ -126,7 +124,7 @@ impl WtmApp {
     // Settings sheet
     // -------------------------------------------------------------
 
-    pub(super) fn on_open_settings(
+    pub(crate) fn on_open_settings(
         &mut self,
         _: &OpenSettings,
         _window: &mut Window,
@@ -630,6 +628,9 @@ impl WtmApp {
     /// host. A no-op with nothing selected, matching every other
     /// single-target action's guard in this file.
     pub(super) fn open_remote_selected(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay_open() {
+            return;
+        }
         let Some(info) = self.selected_row().cloned() else {
             return;
         };
@@ -750,6 +751,7 @@ impl WtmApp {
     /// never orphans an in-flight listing for the currently active repo, and
     /// a background watcher/⌘R reload never silently drops the user's click.
     pub(super) fn select_repo(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.stop_looking();
         if self.active.as_ref().is_some_and(|r| r.path() == path) {
             self.open_generation += 1;
             return;
@@ -892,88 +894,6 @@ impl WtmApp {
             },
             cx,
         );
-    }
-
-    // -------------------------------------------------------------
-    // Add repository
-    // -------------------------------------------------------------
-
-    /// Open a native folder picker and add whatever repository the user
-    /// chooses — the mouse-driven answer to "how do I add more repos (no
-    /// plus button)?": the sidebar's `+` button, its empty state, the
-    /// `⌘⇧O` binding, and the empty-space context menu's "Add
-    /// Repository…" all funnel through this one handler.
-    pub(super) fn on_add_repository(
-        &mut self,
-        _: &AddRepository,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.overlay_open() {
-            return;
-        }
-        let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Add".into()),
-        });
-        cx.spawn(async move |this, cx| {
-            // Three ways this resolves to "nothing to do": the oneshot
-            // channel was dropped (outer `Err`), the platform call itself
-            // failed (inner `Err`), or the user cancelled the picker
-            // (`Ok(None)`) — none of them are errors worth a status
-            // message, they are all just "never mind".
-            let Ok(Ok(Some(paths))) = paths.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-            this.update(cx, |this, cx| this.finish_add_repository(path, cx))
-                .ok();
-        })
-        .detach();
-    }
-
-    /// Resolve `path` to its repository and add it. `activate_repo` already
-    /// records the repository in the registry (`wtm::registry::remember`,
-    /// called from `begin_activate_repo`) and selects it — exactly the "add
-    /// to the registry, then select it" this affordance promises, reusing
-    /// the same path a sidebar click already takes rather than duplicating
-    /// its registry bookkeeping here.
-    ///
-    /// `pub(super)` (rather than private) so `integration_tests` can call it
-    /// directly: gpui 0.2.2's `TestAppContext` has no way to simulate the
-    /// platform's `prompt_for_paths` (unlike `prompt_for_new_path`, which
-    /// `simulate_new_path_selection` drives — see that test module's doc
-    /// comment on `add_repository_resolves_and_activates_chosen_directory`
-    /// for the full explanation), so this is the testable core of "Add
-    /// Repository" reached directly, skipping only the picker itself.
-    pub(super) fn finish_add_repository(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        self.open_generation += 1;
-        let open_gen = self.open_generation;
-        cx.spawn(async move |this, cx| {
-            let open_path = path.clone();
-            let result = cx
-                .background_spawn(async move { data::open_repo(&open_path) })
-                .await;
-            this.update(cx, |this, cx| {
-                if this.open_generation != open_gen {
-                    return;
-                }
-                match result {
-                    Ok(repo) => this.activate_repo(repo, cx),
-                    Err(e) => this.set_error(
-                        format!("{} is not a git repository: {e}", path.display()),
-                        cx,
-                    ),
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
     }
 }
 

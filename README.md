@@ -151,7 +151,8 @@ framework behind Zed). On a terminal, bare `wtm` opens it — falling back to
 the [TUI](#tui) when the app isn't installed, and to the TUI (with a warning)
 if the app is installed but fails to launch. `wtm app` (alias `wtm gui`)
 opens it explicitly and errors instead of falling back if it isn't
-installed. Every other subcommand is unchanged, and a piped/non-TTY
+installed. There is one window: run `wtm` in another project and the window
+already open switches to it. Every other subcommand is unchanged, and a piped/non-TTY
 invocation of bare `wtm` — a script, an agent, CI — still just prints help
 and exits `0`; it never opens a window any more than it opens a full-screen
 UI.
@@ -242,11 +243,11 @@ next to the `wtm` binary itself; on Linux, `~/.local/bin/wtm-gui`,
 `%LOCALAPPDATA%\Programs\wtm\wtm-gui.exe`; and finally `wtm-gui` on
 `$PATH`.
 
-**Adding a repository.** Click the `+` next to "Repositories" in the
-sidebar, press `⌘⇧O`, or (with no repositories open yet) use the "Add
-Repository…" row in the sidebar's empty state — any of the three opens a
-native folder picker; pick a git repository and it's added to the sidebar
-and opened.
+**Adding a repository.** Use the sidebar's **Add Repository** row, press
+`⌘⇧O`, use the first screen's **Choose Folder…** button, or drop folders on
+the window. Choosing a repository (or a folder inside one) opens it; choosing
+a parent folder searches up to four levels down and lets you add the
+repositories it finds together.
 
 **Remote hosts.** The sidebar's Hosts section lists machines you reach
 over SSH, such as a VPS. Click **Add Host…** and give a name, an SSH
@@ -286,7 +287,7 @@ type-to-filter, multi-select (shift/⌘-click or a row checkbox) with bulk
 remove, right-click context menus covering the full action set, full
 keyboard navigation (Tab with a visible focus ring; dialogs trap Tab
 instead of leaking focus to the app behind them), empty states that offer
-their next action directly (e.g. "Add Repository…") instead of just
+their next action directly (e.g. "Choose Folder…") instead of just
 describing what's missing, and a settings sheet (appearance, a **Reduce
 motion** toggle, the terminal in use, effective config, and the keyboard
 shortcut table). See [`docs/app.md`](docs/app.md) for the full guide.

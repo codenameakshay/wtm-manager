@@ -622,6 +622,7 @@ impl WtmApp {
     /// refresh so external CLI changes and unfinished sizing passes always
     /// catch up.
     pub(super) fn select_host(&mut self, host: Host, cx: &mut Context<Self>) {
+        self.stop_looking();
         if self.host.as_ref().is_some_and(|view| view.host == host) {
             self.open_generation += 1;
             return;
@@ -629,10 +630,6 @@ impl WtmApp {
         // Discard any in-flight async `open_repo` before switching to a host.
         self.open_generation += 1;
         self.clear_active_repo(cx);
-        self.dialog = None;
-        self.host_dialog = None;
-        self.context_menu.close();
-        self.context_menu_target = None;
         self.loading = false;
 
         let cached_view = self

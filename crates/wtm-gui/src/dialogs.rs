@@ -41,6 +41,7 @@ pub enum Dialog {
     Create(CreateState),
     Remove(RemoveState),
     Prune(PruneState),
+    AddRepositories(crate::app::AddRepositoriesState),
 }
 
 // ---------------------------------------------------------------------
