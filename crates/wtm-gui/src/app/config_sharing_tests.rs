@@ -80,16 +80,20 @@ fn a_confirmed_removal_reads_the_config_again(cx: &mut TestAppContext) {
     view.update_in(cx, |app, _window, _cx| {
         let row = app.rows.iter().find(|r| r.path == release).unwrap().clone();
         let repo = app.active.clone().unwrap();
-        let confirmed = data::selection_candidates(&repo, vec![row]);
+        let confirmed = data::selection_candidates(&repo, vec![row.clone()]);
         assert_eq!(confirmed.len(), 1);
 
         std::fs::write(&file, HIDES_PROTECTED).unwrap();
         let report = data::run_prune(&repo, &confirmed, true, &|_| {});
         assert_eq!(report.removed, 0);
         assert!(report.failures[0].contains(".worktree.toml"));
+        assert!(data::remove_worktree(&repo, &row, true).is_err());
+        assert!(data::delete_branch(&repo, "feature-x").is_err());
 
         std::fs::write(&file, "[prune]\nprotected_branches = [\"release\"]\n").unwrap();
         assert_eq!(data::run_prune(&repo, &confirmed, true, &|_| {}).removed, 0);
+        let error = data::delete_branch(&repo, "release").unwrap_err();
+        assert!(error.contains("is protected"), "{error}");
         assert!(release.is_dir());
 
         std::fs::write(&file, "").unwrap();

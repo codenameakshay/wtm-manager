@@ -288,8 +288,7 @@ impl WtmApp {
             let repo_path = repo.path().to_path_buf();
             let (config, (full, (default_base, remote_urls))) = cx
                 .background_spawn(async move {
-                    let mut repo = repo;
-                    repo.config = wtm::config::load(&repo.ctx);
+                    let repo = repo.reread_config();
                     let listing = data::list_worktrees_refreshing_metadata(&repo);
                     (repo.config, listing)
                 })

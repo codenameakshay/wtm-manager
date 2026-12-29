@@ -44,12 +44,11 @@ fn scaffold(global: &GlobalArgs) -> Result<()> {
     let ctx = repo::discover(global.repo.as_deref())?;
     let path = config::scaffold_repo_config(&ctx.main_root)?;
     println!("Created {}", path.display());
-    config::exclude_local_config(&ctx)?;
-    if !global.quiet {
-        eprintln!(
-            "note: put your own settings in {}; git ignores it in this clone",
-            config::LOCAL_CONFIG_FILENAME
-        );
+    let local = config::LOCAL_CONFIG_FILENAME;
+    match config::exclude_local_config(&ctx) {
+        Ok(()) if global.quiet => {}
+        Ok(()) => eprintln!("note: put your own settings in {local}; git ignores it in this clone"),
+        Err(e) => eprintln!("warning: could not add {local} to .git/info/exclude: {e}"),
     }
     Ok(())
 }

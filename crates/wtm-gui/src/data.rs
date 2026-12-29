@@ -137,6 +137,15 @@ impl OpenRepo {
         }
     }
 
+    /// The same repository with its config as it is on disk now. A dialog can
+    /// stay open while the file changes.
+    pub fn reread_config(&self) -> Self {
+        Self {
+            config: config::load(&self.ctx),
+            ..self.clone()
+        }
+    }
+
     /// Pure in-memory browsable remote URL for `branch`.
     pub fn remote_branch_url(&self, branch: &str) -> Option<String> {
         self.remote_urls.branch_url(branch)
@@ -413,7 +422,7 @@ pub fn create_worktree_streaming(
 /// dirty checks still apply). The GUI does not apply the CLI/TUI cwd
 /// guard: this process's working directory is not the user's shell.
 pub fn remove_worktree(repo: &OpenRepo, info: &WorktreeInfo, force: bool) -> Result<(), String> {
-    repo.require_protected_branches()?;
+    repo.reread_config().require_protected_branches()?;
     remove::remove_worktree(&repo.ctx, info, force, true).map_err(|e| e.to_string())
 }
 
@@ -1069,6 +1078,7 @@ pub fn list_branches(repo: &OpenRepo) -> Result<Vec<BranchInfo>, String> {
 /// Delete a local branch, refusing the repo's protected branches (mirrors
 /// `wtm prune`'s and `wtm rm --with-branch`'s safety rule).
 pub fn delete_branch(repo: &OpenRepo, branch: &str) -> Result<(), String> {
+    let repo = repo.reread_config();
     repo.require_protected_branches()?;
     if repo
         .config

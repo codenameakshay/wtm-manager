@@ -325,7 +325,10 @@ fn run_effect(
                     refresh: false,
                 }
             } else {
-                match remove::remove_worktree(ctx, &info, force, true) {
+                let removed = config::load(ctx)
+                    .require_protected_branches()
+                    .and_then(|()| remove::remove_worktree(ctx, &info, force, true));
+                match removed {
                     Ok(()) => Msg::ActionOutcome {
                         text: format!("removed worktree '{}'", info.display_name()),
                         error: false,
