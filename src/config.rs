@@ -75,7 +75,8 @@ enum Cause {
     },
     /// Only has a meaning in the global config.
     GlobalOnly,
-    Unknown,
+    /// Holds the names that do work in that place.
+    Unknown(&'static str),
     Invalid(String),
 }
 
@@ -93,7 +94,7 @@ impl Problem {
     /// counts: it may be a misspelled `protected_branches`.
     fn may_hide_protected_branches(&self) -> bool {
         match (&self.cause, self.key.as_deref()) {
-            (Cause::Unknown, _) | (Cause::Invalid(_), None) => true,
+            (Cause::Unknown(_), _) | (Cause::Invalid(_), None) => true,
             (Cause::Invalid(_), Some(key)) => key == "prune" || key.starts_with("prune."),
             (Cause::RunsCode { .. } | Cause::GlobalOnly, _) => false,
         }
@@ -139,7 +140,7 @@ impl fmt::Display for Problem {
                 "this file is committed to git, so it can't choose what runs on your machine; if it is yours, run `git rm --cached {LOCAL_CONFIG_FILENAME}`"
             ),
             Cause::GlobalOnly => write!(f, "it only works in the global config"),
-            Cause::Unknown => write!(f, "wtm has no setting with this name"),
+            Cause::Unknown(known) => write!(f, "not a wtm setting; known here: {known}"),
             Cause::Invalid(reason) => write!(f, "{}", printable(reason)),
         }
     }
@@ -416,7 +417,7 @@ impl<'a> LayerReader<'a> {
                                 layer.setup_commands = self.code("setup.commands", at, value);
                             }
                             "copy" => layer.setup_copy = self.value("setup.copy", at, value),
-                            other => self.unknown(&format!("setup.{other}"), at),
+                            other => self.unknown(&format!("setup.{other}"), at, "commands, copy"),
                         }
                     }
                 }
@@ -428,11 +429,17 @@ impl<'a> LayerReader<'a> {
                                 layer.protected_branches =
                                     self.value("prune.protected_branches", at, value);
                             }
-                            other => self.unknown(&format!("prune.{other}"), at),
+                            other => {
+                                self.unknown(&format!("prune.{other}"), at, "protected_branches")
+                            }
                         }
                     }
                 }
-                other => self.unknown(other, at),
+                other => self.unknown(
+                    other,
+                    at,
+                    "path_template, default_base, editor, update_check, [setup], [prune]",
+                ),
             }
         }
         layer
@@ -480,8 +487,8 @@ impl<'a> LayerReader<'a> {
         }
     }
 
-    fn unknown(&mut self, key: &str, at: usize) {
-        self.report(Some(key), Some(at), Cause::Unknown);
+    fn unknown(&mut self, key: &str, at: usize, known: &'static str) {
+        self.report(Some(key), Some(at), Cause::Unknown(known));
     }
 
     fn report(&mut self, key: Option<&str>, at: Option<usize>, cause: Cause) {
@@ -814,6 +821,7 @@ protected_branches = ["main", "release"]
             )),
             "{problems:?}"
         );
+        assert!(problems[0].contains("path_template"), "{problems:?}");
         assert!(
             problems[1].contains("line 2: ignored `default_base`"),
             "{problems:?}"
