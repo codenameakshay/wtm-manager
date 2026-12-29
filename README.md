@@ -448,9 +448,14 @@ Global flags apply to every subcommand:
 ### `wtm add <branch>` (aliases: `new`, `create`)
 
 Create a worktree for `<branch>`. If `<branch>` already exists locally it is
-checked out as-is (error if it's already checked out in another worktree);
-otherwise a new branch is created from a base. Any configured setup
-automation (`setup.commands`/`setup.copy`) runs in the fresh worktree:
+checked out as-is (error if it's already checked out in another worktree).
+If only a remote has it, the new branch starts from that remote branch and
+tracks it, as in `git worktree add`; when several remotes have it, wtm asks
+you to pick one with `--from`. `wtm add origin/fix` means the branch `fix`
+of `origin`. Otherwise a new branch is created from a base, without an
+upstream, so your first `git push` suggests the right command. Any
+configured setup automation (`setup.commands`/`setup.copy`) runs in the
+fresh worktree:
 
 <p align="center">
   <img src="assets/add.gif" alt="wtm add creating a worktree and running its setup automation" width="840">
@@ -458,18 +463,29 @@ automation (`setup.commands`/`setup.copy`) runs in the fresh worktree:
 
 | Flag | Description |
 | --- | --- |
-| `--from <base>` | Base ref for a new branch. Must resolve to a commit. If omitted, uses `default_base`, then `origin/HEAD` / `origin/main` / `origin/master`, then `HEAD`. |
+| `--from <base>` | Base ref for a new branch. Must resolve to a commit. If omitted, uses the remote branch named `<branch>`, then `default_base`, then `origin/HEAD` / `origin/main` / `origin/master`, then `HEAD`. |
 | `--unique [stem]` | Create `stem/<8 hex>` (default stem: `wtm`) and retry if that name already exists. Does not auto-suffix a normal `wtm add` that hits `BranchInUse`. |
 | `--detach [name]` | Detached HEAD, no branch. `name` is only used in the path template. |
 | `--path <path>` | Explicit destination path, overriding the path template. |
 | `--cd` | After creating, `cd` into the new worktree (shell wrapper required — see above). |
 | `--open` | Open the new worktree in your editor after creation. |
 | `--no-setup` | Skip running `setup.commands`/`setup.copy` for this worktree. |
-| `--json` | Print one JSON object on stdout (`ok`, `action`, `name`, `branch`, `path`, `detached`). Git/setup chatter is silenced. |
+| `--json` | Print one JSON object on stdout (`ok`, `action`, `name`, `branch`, `path`, `detached`, `base`, `upstream`, `last_fetch`). Git output is silenced and setup output goes to stderr. If a setup step fails, `ok` is `false`, `failed_step` and `error` say why, and the exit code is 1. |
 
 Refuses if the destination path already exists. Setup automation failures
 are reported but the worktree is kept — fix the issue and rerun the setup
 commands yourself, or `wtm rm` it.
+
+wtm never fetches on its own. When the base is a remote branch, `wtm add`
+says how old the last fetch is.
+
+If the repository has git-ignored `.env` or `.env.*` files and no
+`[[setup.copy]]`, `wtm add` asks once whether to copy them into new
+worktrees. It looks in the root and up to two folders down. The answer is
+kept as `wtm.copyEnv` in `.git/config`; run
+`git config --unset-all wtm.copyEnv` to be asked again. wtm never asks in a
+script, in CI, under a coding agent or with `--json`, and it copies nothing
+until you have said yes.
 
 ### `wtm list` (alias: `ls`)
 

@@ -5,6 +5,7 @@
 //! and reports them line-by-line through a callback (for the GUI), keeping
 //! the CLI's own stdout/stderr streams undisturbed.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Component, Path};
@@ -14,11 +15,143 @@ use std::thread;
 
 use crate::config::{Config, CopyMode};
 use crate::error::{Error, Result};
+use crate::repo::RepoContext;
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 use windows::materialize_at;
+
+/// The setup step that failed, and why. The worktree stays.
+#[derive(Debug)]
+pub struct StepFailed {
+    /// The command as configured, or `copy <path>`.
+    pub step: String,
+    pub error: Error,
+}
+
+impl StepFailed {
+    fn copy(path: &str, error: Error) -> Self {
+        Self {
+            step: format!("copy {path}"),
+            error: match error {
+                Error::Setup(_) => error,
+                other => Error::Setup(format!("copying '{path}' failed: {other}")),
+            },
+        }
+    }
+
+    fn command(command: &str, error: Error) -> Self {
+        Self {
+            step: command.to_string(),
+            error,
+        }
+    }
+}
+
+/// Git config key that remembers a person's answer about env files: one
+/// value per file to copy, or `false` for never. It lives in `.git/config`,
+/// so it holds for every worktree and never shows up in `git status`.
+const ENV_COPY_KEY: &str = "wtm.copyEnv";
+
+/// What to do with env files when no `setup.copy` is configured.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnvCopy {
+    /// These exist and nobody was asked yet.
+    Unanswered(Vec<String>),
+    /// A person agreed to copy these.
+    Files(Vec<String>),
+    /// Nothing to copy: a person said no, or there are no env files.
+    None,
+}
+
+pub fn env_copy(ctx: &RepoContext) -> EnvCopy {
+    let Ok(repo) = ctx.open_main() else {
+        return EnvCopy::None;
+    };
+    if let Some(answer) = repo.config().ok().and_then(|c| env_copy_from_config(&c)) {
+        return answer;
+    }
+    match env_files(&repo, &ctx.main_root) {
+        files if files.is_empty() => EnvCopy::None,
+        files => EnvCopy::Unanswered(files),
+    }
+}
+
+/// The remembered answer. Values come lowest priority first (global, then
+/// this repository): `false` drops the ones before it, a file adds to them.
+fn env_copy_from_config(config: &git2::Config) -> Option<EnvCopy> {
+    let mut answer: Option<Vec<String>> = None;
+    let mut values = config.multivar(ENV_COPY_KEY, None).ok()?;
+    while let Some(Ok(entry)) = values.next() {
+        let Ok(value) = entry.value() else { continue };
+        if git2::Config::parse_bool(value).is_ok_and(|on| !on) {
+            answer = Some(Vec::new());
+        } else {
+            answer.get_or_insert_default().push(value.to_owned());
+        }
+    }
+    answer.map(|files| match files.is_empty() {
+        true => EnvCopy::None,
+        false => EnvCopy::Files(files),
+    })
+}
+
+/// Remember which env files to copy into new worktrees; none means never.
+/// Replaces an earlier answer.
+pub fn remember_env_copy(ctx: &RepoContext, files: &[String]) -> Result<()> {
+    let repo = ctx.open_main()?;
+    let mut config = repo.config()?.open_level(git2::ConfigLevel::Local)?;
+    match config.remove_multivar(ENV_COPY_KEY, ".*") {
+        Err(e) if e.code() != git2::ErrorCode::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    if files.is_empty() {
+        config.set_str(ENV_COPY_KEY, "false")?;
+    }
+    for file in files {
+        // The pattern matches no existing value, so each call adds one.
+        config.set_multivar(ENV_COPY_KEY, "^$", file)?;
+    }
+    Ok(())
+}
+
+/// `.env` and `.env.*` files that git ignores, next to tracked files.
+/// Files git does not ignore are left out: a copy could end up in a commit.
+// Looks at most two folders deep (`apps/web/.env`), so big repositories stay fast.
+fn env_files(repo: &git2::Repository, main_root: &Path) -> Vec<String> {
+    let Ok(index) = repo.index() else {
+        return Vec::new();
+    };
+    let mut dirs = BTreeSet::from([String::new()]);
+    for entry in index.iter() {
+        let path = String::from_utf8_lossy(&entry.path);
+        for (end, _) in path.match_indices('/').take(2) {
+            if !dirs.contains(&path[..=end]) {
+                dirs.insert(path[..=end].to_string());
+            }
+        }
+    }
+    let mut files = Vec::new();
+    for dir in dirs {
+        let mut names: Vec<String> = fs::read_dir(main_root.join(&dir))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| name == ".env" || name.starts_with(".env."))
+            .map(|name| format!("{dir}{name}"))
+            .filter(|path| {
+                index.get_path(Path::new(path), 0).is_none()
+                    && repo.is_path_ignored(path).unwrap_or(false)
+            })
+            .collect();
+        names.sort();
+        files.append(&mut names);
+    }
+    files
+}
 
 /// Run post-create automation in this order:
 /// 1. For each setup.copy entry, validate that the relative source remains
@@ -27,26 +160,35 @@ use windows::materialize_at;
 ///    Copy mode preserves permissions; symlink mode targets the contained
 ///    absolute source.
 /// 2. Run each setup.commands entry via `sh -c`, cwd = worktree, streaming
-///    stdout/stderr to the user (inherit). First failing command ⇒
+///    stdout/stderr to the user (inherit). In quiet mode both go to stderr,
+///    so stdout stays clean for `--json`. First failing command ⇒
 ///    Error::Setup naming the command (the worktree stays).
-pub fn run(config: &Config, main_root: &Path, worktree: &Path, quiet: bool) -> Result<()> {
+pub fn run(
+    config: &Config,
+    main_root: &Path,
+    worktree: &Path,
+    quiet: bool,
+) -> std::result::Result<(), StepFailed> {
     for entry in &config.setup.copy {
-        copy_entry(main_root, worktree, &entry.path, entry.mode, quiet)?;
+        copy_entry(main_root, worktree, &entry.path, entry.mode, quiet)
+            .map_err(|e| StepFailed::copy(&entry.path, e))?;
     }
 
     for command in &config.setup.commands {
         if !quiet {
             eprintln!("wtm: running setup command: {command}");
         }
-        let status = crate::platform::shell()
-            .arg("-c")
-            .arg(command)
-            .current_dir(worktree)
-            .status()
-            .map_err(|e| Error::Setup(format!("`{command}` could not be started: {e}")))?;
-        if !status.success() {
-            return Err(Error::Setup(format!("`{command}` failed ({status})")));
+        let mut child = crate::platform::shell();
+        child.arg("-c").arg(command).current_dir(worktree);
+        if quiet {
+            child.stdout(std::io::stderr());
         }
+        let failure = match child.status() {
+            Ok(status) if status.success() => continue,
+            Ok(status) => format!("`{command}` failed ({status})"),
+            Err(e) => format!("`{command}` could not be started: {e}"),
+        };
+        return Err(StepFailed::command(command, Error::Setup(failure)));
     }
 
     Ok(())
@@ -91,12 +233,13 @@ pub fn run_streaming(
     main_root: &Path,
     worktree: &Path,
     sink: &mut dyn FnMut(SetupEvent),
-) -> Result<()> {
+) -> std::result::Result<(), StepFailed> {
     for entry in &config.setup.copy {
         sink(SetupEvent::CopyStarted {
             path: entry.path.clone(),
         });
-        copy_entry(main_root, worktree, &entry.path, entry.mode, true)?;
+        copy_entry(main_root, worktree, &entry.path, entry.mode, true)
+            .map_err(|e| StepFailed::copy(&entry.path, e))?;
         sink(SetupEvent::CopyFinished {
             path: entry.path.clone(),
         });
@@ -106,7 +249,8 @@ pub fn run_streaming(
         sink(SetupEvent::CommandStarted {
             command: command.clone(),
         });
-        run_command_streaming(command, worktree, sink)?;
+        run_command_streaming(command, worktree, sink)
+            .map_err(|e| StepFailed::command(command, e))?;
     }
 
     Ok(())
@@ -711,7 +855,7 @@ mod tests {
                 vec![],
             );
 
-            let err = run(&config, &main, &wt, true).unwrap_err();
+            let err = run(&config, &main, &wt, true).unwrap_err().error;
             assert_setup_error(err, "relative path");
         }
     }
@@ -731,7 +875,7 @@ mod tests {
             vec![],
         );
 
-        let err = run(&config, &main, &wt, true).unwrap_err();
+        let err = run(&config, &main, &wt, true).unwrap_err().error;
         assert_setup_error(err, "escapes the main worktree");
     }
 
@@ -751,7 +895,7 @@ mod tests {
             vec![],
         );
 
-        let err = run(&config, &main, &wt, true).unwrap_err();
+        let err = run(&config, &main, &wt, true).unwrap_err().error;
         assert_setup_error(err, "escapes the new worktree");
     }
 
@@ -771,7 +915,7 @@ mod tests {
             vec![],
         );
 
-        let err = run(&config, &main, &wt, true).unwrap_err();
+        let err = run(&config, &main, &wt, true).unwrap_err().error;
         assert_setup_error(err, "contains a symlink");
     }
 
@@ -803,7 +947,7 @@ mod tests {
             }],
             vec![],
         );
-        let err = run(&config, &main, &wt, true).unwrap_err();
+        let err = run(&config, &main, &wt, true).unwrap_err().error;
         assert_setup_error(err, "contains a symlink");
 
         let (_tmp, main, wt) = fixture();
@@ -818,7 +962,7 @@ mod tests {
             }],
             vec![],
         );
-        let err = run(&config, &main, &wt, true).unwrap_err();
+        let err = run(&config, &main, &wt, true).unwrap_err().error;
         assert_setup_error(err, "escapes the new worktree");
         assert!(!outside.path().join("config.toml").exists());
     }
@@ -837,7 +981,7 @@ mod tests {
             vec![],
         );
 
-        let err = run(&config, &main, &wt, true).unwrap_err();
+        let err = run(&config, &main, &wt, true).unwrap_err().error;
         assert_setup_error(err, "contains a symlink");
     }
 
@@ -882,7 +1026,7 @@ mod tests {
             vec![],
         );
 
-        let err = run(&config, &main, &wt, true).unwrap_err();
+        let err = run(&config, &main, &wt, true).unwrap_err().error;
         assert_setup_error(err, "regular file");
     }
 
@@ -904,7 +1048,7 @@ mod tests {
             vec![],
         );
 
-        let err = run(&config, &main, &wt, true).unwrap_err();
+        let err = run(&config, &main, &wt, true).unwrap_err().error;
         assert_setup_error(err, "escapes the main worktree");
     }
 
@@ -947,7 +1091,7 @@ mod tests {
                 "printf never > should-not-exist.txt".to_string(),
             ],
         );
-        let err = run(&config, &main, &wt, true).unwrap_err();
+        let err = run(&config, &main, &wt, true).unwrap_err().error;
         match err {
             Error::Setup(msg) => assert!(msg.contains("exit 7"), "{msg}"),
             other => panic!("expected Setup error, got {other}"),
@@ -1035,7 +1179,9 @@ mod tests {
         );
 
         let mut events = Vec::new();
-        let err = run_streaming(&config, &main, &wt, &mut |event| events.push(event)).unwrap_err();
+        let err = run_streaming(&config, &main, &wt, &mut |event| events.push(event))
+            .unwrap_err()
+            .error;
         match err {
             Error::Setup(msg) => assert!(msg.contains("exit 7"), "{msg}"),
             other => panic!("expected Setup error, got {other}"),
@@ -1102,5 +1248,61 @@ mod tests {
         // Mutating the copied file must not mutate the source (true CoW isolation).
         fs::write(wt.join("blob.bin"), b"modified").unwrap();
         assert_eq!(fs::read(main.join("blob.bin")).unwrap(), payload);
+    }
+
+    #[test]
+    fn env_files_are_offered_only_when_ignored_and_the_answer_is_remembered() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = tmp.path().join("repo");
+        crate::testgit::init_repo(&main);
+        let git = |args: &[&str]| crate::testgit::git(&main, args);
+        fs::create_dir_all(main.join("apps/web/deep")).unwrap();
+        fs::write(main.join("apps/web/deep/code"), "x").unwrap();
+        fs::write(main.join(".gitignore"), ".env\n.env.local\n").unwrap();
+        fs::write(main.join(".env.example"), "KEY=").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "files"]);
+        let ctx = crate::repo::discover(Some(&main)).unwrap();
+        assert_eq!(env_copy(&ctx), EnvCopy::None);
+
+        fs::write(main.join(".env"), "KEY=1").unwrap();
+        fs::write(main.join("apps/web/.env.local"), "KEY=2").unwrap();
+        // Not ignored, so a copy could be committed by accident.
+        fs::write(main.join(".env.staging"), "KEY=3").unwrap();
+        // Untracked folder, such as a dependency's own checkout.
+        fs::create_dir(main.join("vendor")).unwrap();
+        fs::write(main.join("vendor/.env"), "KEY=4").unwrap();
+        let files = vec![".env".to_string(), "apps/web/.env.local".to_string()];
+        assert_eq!(env_copy(&ctx), EnvCopy::Unanswered(files.clone()));
+
+        remember_env_copy(&ctx, &files).unwrap();
+        remember_env_copy(&ctx, &files).unwrap();
+        assert_eq!(env_copy(&ctx), EnvCopy::Files(files));
+
+        remember_env_copy(&ctx, &[]).unwrap();
+        assert_eq!(env_copy(&ctx), EnvCopy::None);
+
+        git(&["config", "wtm.copyEnv", "False"]);
+        assert_eq!(env_copy(&ctx), EnvCopy::None);
+    }
+
+    #[test]
+    fn local_env_copy_overrides_global_false() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = tmp.path().join("repo");
+        crate::testgit::init_repo(&main);
+        let ctx = crate::repo::discover(Some(&main)).unwrap();
+        remember_env_copy(&ctx, &[".env".to_string()]).unwrap();
+
+        let global_cfg = tmp.path().join("global.gitconfig");
+        fs::write(&global_cfg, "[wtm]\n\tcopyEnv = false\n").unwrap();
+        let repo = git2::Repository::open(&main).unwrap();
+        let mut cfg = repo.config().unwrap();
+        cfg.add_file(&global_cfg, git2::ConfigLevel::Global, true)
+            .unwrap();
+        assert_eq!(
+            env_copy_from_config(&cfg),
+            Some(EnvCopy::Files(vec![".env".to_string()]))
+        );
     }
 }

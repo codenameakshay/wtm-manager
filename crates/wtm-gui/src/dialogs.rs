@@ -26,9 +26,10 @@ use gpui::{
     Subscription, UniformListScrollHandle,
 };
 
+use wtm::commands::add::{self, Created, DefaultBase};
 use wtm::commands::prune::PruneCandidate;
 use wtm::model::WorktreeInfo;
-use wtm::setup::SetupEvent;
+use wtm::setup::{EnvCopy, SetupEvent};
 
 use crate::app::WtmApp;
 use crate::data::{BranchInfo, OpenRepo, RefInfo, RefKind};
@@ -101,6 +102,14 @@ pub struct CreateState {
     /// false, so the user learns *why* nothing runs instead of wondering
     /// where the option went.
     pub setup_available: bool,
+    /// Env files nobody was asked about yet; the form offers to copy them.
+    pub env_files: Vec<String>,
+    /// The person ticked that offer.
+    pub copy_env: bool,
+    /// Where a new branch starts when Base is empty. `None` while loading.
+    pub default_base: Option<DefaultBase>,
+    /// Why the last create or fetch failed, shown in the form until an edit.
+    pub error: Option<String>,
     pub phase: CreatePhase,
     /// Identifies this dialog instance so a background `list_branches` /
     /// `list_refs` result from a previous create dialog cannot fill this
@@ -127,8 +136,8 @@ struct CreateFilterCache {
 }
 
 /// The create dialog has exactly two phases: filling out the form, and
-/// watching it run. There is no going back from `Progress` to `Form` — once
-/// a create is in flight there is nothing left to edit.
+/// watching it run. A create that fails before the worktree exists goes back
+/// to the form with everything still filled in.
 pub enum CreatePhase {
     Form,
     Progress(ProgressState),
@@ -140,18 +149,19 @@ pub const LOG_ROW_HEIGHT: f32 = 16.0;
 /// Progress view state: the streamed setup log, plus the outcome once the
 /// background create finishes (`None` while still running).
 pub struct ProgressState {
-    pub branch: String,
-    /// Filled in once creation succeeds; `None` beforehand and on failure.
+    pub title: String,
+    /// Filled in once the worktree exists.
     pub destination: Option<PathBuf>,
     pub log: Vec<LogEntry>,
     pub scroll: UniformListScrollHandle,
+    /// `Err` when the worktree exists but a setup step failed.
     pub outcome: Option<Result<PathBuf, String>>,
 }
 
 impl ProgressState {
     fn new(branch: String) -> Self {
         Self {
-            branch,
+            title: format!("Creating '{branch}'…"),
             destination: None,
             log: Vec::new(),
             scroll: UniformListScrollHandle::new(),
@@ -179,8 +189,20 @@ impl ProgressState {
         }
     }
 
-    pub fn push_error(&mut self, message: String) {
-        self.push(LogKind::Error, message);
+    pub fn finish(&mut self, created: Created) {
+        self.title = match &created.base {
+            Some(base) => format!("Created '{}' from {base}", created.name),
+            None => format!("Created '{}'", created.name),
+        };
+        self.destination = Some(created.path.clone());
+        self.outcome = Some(match created.failed_step {
+            None => Ok(created.path),
+            Some(failed) => {
+                let message = failed.error.to_string();
+                self.push(LogKind::Error, message.clone());
+                Err(message)
+            }
+        });
     }
 
     fn push(&mut self, kind: LogKind, text: String) {
@@ -210,7 +232,116 @@ pub enum LogKind {
 /// loop never noticing completion.
 pub enum StreamMsg {
     Event(SetupEvent),
-    Done(Result<PathBuf, String>),
+    Done(Box<Result<Created, String>>),
+}
+
+/// What the create form says under the branch name.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NameNote {
+    /// Nothing typed, or nothing to say yet.
+    Empty,
+    /// What Create will do.
+    Start(String),
+    /// Create would fail. `fix` is a name that would work.
+    Problem { why: String, fix: Option<String> },
+}
+
+/// Describe what creating `typed` from `base` would do. The shared create
+/// core decides for real; this reads the lists the form already loaded.
+pub fn describe_name(
+    typed: &str,
+    base: &str,
+    branches: &[BranchInfo],
+    base_refs: &[RefInfo],
+    default_base: Option<&DefaultBase>,
+) -> NameNote {
+    let (typed, base) = (typed.trim(), base.trim());
+    if typed.is_empty() {
+        return NameNote::Empty;
+    }
+    if !add::is_valid_branch_name(typed) {
+        let why = if typed.contains(char::is_whitespace) {
+            "A branch name can't contain spaces."
+        } else {
+            "Git doesn't allow this branch name."
+        };
+        return NameNote::Problem {
+            why: why.to_string(),
+            fix: add::suggest_branch_name(typed),
+        };
+    }
+
+    // `origin/fix` (or `corp/origin/fix`) means the local branch `fix` once
+    // there is one.
+    let local_name = if branches.iter().any(|b| b.name == typed) {
+        typed
+    } else if let Some(remote_ref) = base_refs.iter().find(|r| r.name == typed) {
+        match &remote_ref.kind {
+            RefKind::Remote { remote } => typed
+                .strip_prefix(remote.as_str())
+                .and_then(|rest| rest.strip_prefix('/'))
+                .unwrap_or(typed),
+            _ => {
+                let mut known_remotes: Vec<&str> = base_refs
+                    .iter()
+                    .filter_map(|r| match &r.kind {
+                        RefKind::Remote { remote } => Some(remote.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                known_remotes.sort_by_key(|name| std::cmp::Reverse(name.len()));
+                known_remotes
+                    .into_iter()
+                    .find_map(|r| typed.strip_prefix(r)?.strip_prefix('/'))
+                    .or_else(|| typed.split_once('/').map(|(_, rest)| rest))
+                    .unwrap_or(typed)
+            }
+        }
+    } else {
+        typed
+    };
+    let local = branches
+        .iter()
+        .find(|b| b.name == local_name && b.from_remote.is_none());
+    if let Some(local) = local {
+        if local.is_checked_out {
+            return NameNote::Problem {
+                why: format!("'{local_name}' is already open in another worktree."),
+                fix: None,
+            };
+        }
+        let unused = if base.is_empty() {
+            ""
+        } else {
+            " Base is not used."
+        };
+        return NameNote::Start(format!("Opens your branch '{local_name}'.{unused}"));
+    }
+
+    let remotes: Vec<&str> = branches
+        .iter()
+        .filter(|b| b.name == typed || b.from_remote.as_deref() == Some(typed))
+        .filter_map(|b| b.from_remote.as_deref())
+        .collect();
+    let start = if base.is_empty() { None } else { Some(base) };
+    match (start, remotes.as_slice()) {
+        (None, [remote]) => NameNote::Start(format!("Starts from {remote} and tracks it.")),
+        (None, [_, _, ..]) => NameNote::Start(format!(
+            "Exists as {}. Pick one below.",
+            remotes.join(" and ")
+        )),
+        (Some(base), remotes) if remotes.contains(&base) => {
+            NameNote::Start(format!("Starts from {base} and tracks it."))
+        }
+        (Some(base), _) => NameNote::Start(format!("New branch from {base}.")),
+        (None, []) => match default_base {
+            None => NameNote::Empty,
+            Some(DefaultBase { name, last_fetch }) => NameNote::Start(match last_fetch {
+                Some(time) => format!("New branch from {name}. Last fetch: {}.", add::ago(*time)),
+                None => format!("New branch from {name}."),
+            }),
+        },
+    }
 }
 
 impl CreateState {
@@ -225,13 +356,8 @@ impl CreateState {
         window: &mut gpui::Window,
         cx: &mut Context<WtmApp>,
     ) -> Self {
-        let base_placeholder = repo
-            .config
-            .default_base
-            .clone()
-            .unwrap_or_else(|| "HEAD".to_string());
         let branch_input = cx.new(|cx| TextInput::new("branch name", window, cx));
-        let base_input = cx.new(|cx| TextInput::new(base_placeholder, window, cx));
+        let base_input = cx.new(|cx| TextInput::new(repo.default_base_label.clone(), window, cx));
 
         // `subscribe_in` rather than `subscribe`: closing the dialog or
         // submitting the form both need to hand focus back to the root
@@ -248,7 +374,7 @@ impl CreateState {
                 // it, which is computed at render time — so a keystroke has
                 // to force a repaint or the list would only ever update on
                 // some unrelated event.
-                InputEvent::Changed => cx.notify(),
+                InputEvent::Changed => app.set_create_error(None, cx),
             },
         );
         // Unlike `branch_sub`, `InputEvent::Submit`/`Cancel` here route
@@ -265,7 +391,7 @@ impl CreateState {
             |app: &mut WtmApp, _input, event, window, cx| match event {
                 InputEvent::Submit => app.submit_create_or_pick_base(window, cx),
                 InputEvent::Cancel => app.close_base_picker_or_dialog(window, cx),
-                InputEvent::Changed => cx.notify(),
+                InputEvent::Changed => app.set_create_error(None, cx),
             },
         );
 
@@ -313,6 +439,10 @@ impl CreateState {
             base_picker_highlight: 0,
             run_setup: setup_available,
             setup_available,
+            env_files: Vec::new(),
+            copy_env: false,
+            default_base: None,
+            error: None,
             phase: CreatePhase::Form,
             load_id,
             filter_cache: Box::default(),
@@ -375,9 +505,41 @@ impl CreateState {
         &self.filter_cache.cached_ref_indices
     }
 
-    /// Enter the progress phase for `branch`. Called once, when the form is
-    /// submitted; there is no way back to `Form` from here.
+    /// What the form says under the branch name right now.
+    pub fn name_note(&self, cx: &App) -> NameNote {
+        describe_name(
+            self.branch_input.read(cx).value(),
+            self.base_input.read(cx).value(),
+            &self.branches,
+            &self.base_refs,
+            self.default_base.as_ref(),
+        )
+    }
+
+    /// Whether the env-file offer applies: it runs as part of setup.
+    pub fn can_copy_env(&self) -> bool {
+        self.run_setup || !self.setup_available
+    }
+
+    /// Take in what git says about env files: offer to copy them, or count
+    /// an earlier yes as setup this repository has.
+    pub fn set_env_copy(&mut self, env_copy: EnvCopy) {
+        self.env_files.clear();
+        match env_copy {
+            EnvCopy::Unanswered(files) => self.env_files = files,
+            EnvCopy::Files(_) if !self.setup_available => {
+                self.setup_available = true;
+                self.run_setup = true;
+            }
+            EnvCopy::Files(_) => {}
+            EnvCopy::None => self.copy_env = false,
+        }
+    }
+
+    /// Enter the progress phase for `branch`.
     pub fn start_progress(&mut self, branch: String) {
+        self.error = None;
+        self.base_picker_open = false;
         self.phase = CreatePhase::Progress(ProgressState::new(branch));
     }
 }
@@ -474,7 +636,12 @@ fn remote_pill_name(from_remote: &str) -> &str {
 /// handler based on `branch.is_checked_out`.
 pub fn render_branch_row(branch: &BranchInfo, theme: &Theme) -> Stateful<Div> {
     let disabled = branch.is_checked_out;
-    let remote_name = branch.from_remote.as_deref().map(remote_pill_name);
+    let remote_name = branch.from_remote.as_deref().map(|from_remote| {
+        from_remote
+            .strip_suffix(&branch.name)
+            .and_then(|prefix| prefix.strip_suffix('/'))
+            .unwrap_or_else(|| remote_pill_name(from_remote))
+    });
 
     ui::row(SharedString::from(branch_row_id(branch)), false, theme)
         .flex()
@@ -1173,6 +1340,7 @@ mod tests {
                 ..Config::default()
             },
             default_base: None,
+            default_base_label: String::new(),
             remote_urls: crate::data::RemoteUrlCache::default(),
         }
     }

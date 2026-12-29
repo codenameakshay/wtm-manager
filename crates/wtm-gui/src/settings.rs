@@ -251,10 +251,7 @@ fn render_config_section(
             ))
             .child(config_row(
                 "Default base",
-                repo.config
-                    .default_base
-                    .clone()
-                    .unwrap_or_else(|| "HEAD".to_string()),
+                repo.default_base_label.clone(),
                 theme,
             ))
             .child(config_row(

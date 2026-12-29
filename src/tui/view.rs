@@ -10,6 +10,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
 
+use crate::commands::add::{ago, DefaultBase};
 use crate::model::WorktreeInfo;
 use crate::tui::app::{App, CreateField, Overlay};
 
@@ -52,7 +53,7 @@ pub(crate) fn draw(f: &mut Frame, app: &App) {
             branch,
             base,
             field,
-        } => draw_create(f, branch, base, *field),
+        } => draw_create(f, branch, base, *field, &app.default_base),
         Overlay::Command { input } => draw_command(f, input),
     }
 }
@@ -419,7 +420,13 @@ fn draw_confirm_prune(
     );
 }
 
-fn draw_create(f: &mut Frame, branch: &str, base: &str, field: CreateField) {
+fn draw_create(
+    f: &mut Frame,
+    branch: &str,
+    base: &str,
+    field: CreateField,
+    default_base: &DefaultBase,
+) {
     let input_line = |label: &str, value: &str, active: bool| {
         let marker = if active { "> " } else { "  " };
         let cursor = if active { "▏" } else { "" };
@@ -435,16 +442,25 @@ fn draw_create(f: &mut Frame, branch: &str, base: &str, field: CreateField) {
             Span::raw(format!("{value}{cursor}")),
         ])
     };
-    let lines = vec![
+    let mut lines = vec![
         input_line("branch", branch, field == CreateField::Branch),
         input_line("base", base, field == CreateField::Base),
         Line::raw(""),
-        Line::styled("empty base = HEAD", Style::new().fg(Color::DarkGray)),
         Line::styled(
-            "enter create   tab switch field   esc cancel",
+            format!("empty base = {} (default)", default_base.name),
             Style::new().fg(Color::DarkGray),
         ),
     ];
+    if let Some(time) = default_base.last_fetch {
+        lines.push(Line::styled(
+            format!("last fetch: {}", ago(time)),
+            Style::new().fg(Color::DarkGray),
+        ));
+    }
+    lines.push(Line::styled(
+        "enter create   tab switch field   esc cancel",
+        Style::new().fg(Color::DarkGray),
+    ));
     let area = centered(f.area(), 56, (lines.len() + 2) as u16);
     f.render_widget(Clear, area);
     f.render_widget(
@@ -519,7 +535,13 @@ mod tests {
     }
 
     fn app() -> App {
-        let mut app = App::new(Some("origin/main".to_string()), vec!["main".to_string()]);
+        let mut app = App::new(
+            DefaultBase {
+                name: "origin/main".to_string(),
+                last_fetch: Some(std::time::SystemTime::now()),
+            },
+            vec!["main".to_string()],
+        );
         app.update(Msg::RowsLoaded {
             generation: 0,
             rows: vec![
@@ -643,14 +665,14 @@ mod tests {
     }
 
     #[test]
-    fn create_form_renders_fields_and_prefill() {
+    fn create_form_renders_fields_and_the_real_default_base() {
         let mut app = app();
         press(&mut app, KeyCode::Char('n'));
         let out = render(&app);
         assert!(out.contains("New worktree"));
         assert!(out.contains("branch"));
-        assert!(out.contains("origin/main"), "base prefilled from config");
-        assert!(out.contains("empty base = HEAD"));
+        assert!(out.contains("empty base = origin/main (default)"));
+        assert!(out.contains("last fetch: just now"));
     }
 
     #[test]

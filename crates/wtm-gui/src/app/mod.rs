@@ -47,7 +47,8 @@ use crate::context_menu::{ContextMenu, MenuItem};
 use crate::data::{self, OpenRepo};
 use crate::detail_panel::{self, DetailTab};
 use crate::dialogs::{
-    self, CreatePhase, CreateState, Dialog, ProgressState, PruneState, RemoveState, StreamMsg,
+    self, CreatePhase, CreateState, Dialog, NameNote, ProgressState, PruneState, RemoveState,
+    StreamMsg,
 };
 use crate::diff_view::{self, ChangesState};
 use crate::file_browser::{self, FileBrowserState, SelectedFileDiff};

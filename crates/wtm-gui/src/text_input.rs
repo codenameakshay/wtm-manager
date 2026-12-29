@@ -219,6 +219,11 @@ impl TextInput {
         self
     }
 
+    pub fn set_placeholder(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.placeholder = text.into();
+        cx.notify();
+    }
+
     pub fn value(&self) -> &str {
         &self.content
     }

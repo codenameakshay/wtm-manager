@@ -170,6 +170,10 @@ jobs:
   audit:
     name: rustsec audit
     runs-on: ubuntu-latest
+    # audit-check reports its result as a check run.
+    permissions:
+      contents: read
+      checks: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
