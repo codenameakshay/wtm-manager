@@ -509,8 +509,8 @@ faking it:
 **macOS.** The release build (`WTM-macOS.zip`, attached to GitHub Releases
 by `.github/workflows/release-app.yml`) and a bundle you build yourself with
 `scripts/bundle-mac.sh` are both ad-hoc signed by default, not notarized —
-see the [README](../README.md#app) for what that means for Gatekeeper on
-first launch.
+see the [README](../README.md#open-it-on-macos) for how to open it the first
+time. The release build runs on Apple silicon and Intel.
 
 **Linux.** `wtm-gui` also builds and runs on Linux, against both X11 and
 Wayland sessions through GPUI's Linux backend, for `x86_64` and `aarch64`.
@@ -519,8 +519,8 @@ a matrix over `macos-latest`, `ubuntu-latest` and `windows-latest`, so every
 push and PR exercises all three platforms equally, not just macOS.
 
 **Installing it.** Two artifacts, both attached to GitHub Releases by
-`.github/workflows/release-app.yml`, built natively on `ubuntu-latest`
-(x86_64) and `ubuntu-24.04-arm` (aarch64):
+`.github/workflows/release-app.yml`, built natively on Ubuntu 22.04 (x86_64
+and aarch64). They need glibc 2.35 or later:
 
 - `WTM-linux-<arch>.tar.xz` — a self-contained tarball built by
   `scripts/package-linux.sh` (see [`scripts/README.md`](../scripts/README.md)):
@@ -604,7 +604,7 @@ or `gui.json` had to change to work there.
 
 **Honesty check.** The Linux build is verified in CI — `cargo build`,
 `cargo test -p wtm-gui`, and `cargo clippy -p wtm-gui` all run on
-`ubuntu-latest`/`ubuntu-24.04-arm`, and the release tarball and `.deb` are
+`ubuntu-latest`, and the release tarball and `.deb` are
 built, installed, and inspected (`dpkg -i`, `dpkg -c`,
 `desktop-file-validate`, running `install.sh`) inside a headless container —
 but nobody on the maintaining side has run the app on a real Linux desktop
