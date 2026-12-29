@@ -1967,7 +1967,7 @@ mod tests {
         );
         fs::write(
             base.join("code/app/.claude/worktrees/agent/big"),
-            vec![7u8; 400_000],
+            vec![7u8; 2_000_000],
         )
         .unwrap();
         git(&main, &["worktree", "add", "-b", "gone-dir", "../app-gone"]);
@@ -2011,7 +2011,7 @@ mod tests {
         assert!(agent_status.new && !agent_status.merged);
         assert_eq!(agent_status.unique_commits, Some(0));
         let agent_size = agent.size_bytes.unwrap();
-        assert!(agent_size >= 400_000, "{agent_size}");
+        assert!(agent_size >= 2_000_000, "{agent_size}");
         assert!(
             main_wt.size_bytes.unwrap() < agent_size,
             "nested worktree is not counted twice: {:?} vs {agent_size}",
