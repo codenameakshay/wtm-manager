@@ -9,7 +9,7 @@ on:
   workflow_call:
     inputs:
       plan:
-        description: The dist plan, which names the installers.
+        description: The dist plan. Unused here (read from built/plan-dist-manifest.json), but dist always passes it.
         required: true
         type: string
 
@@ -33,15 +33,41 @@ jobs:
 
       - name: Verify checksums
         working-directory: built
-        run: cat ./*.sha256 | sha256sum --check --strict
+        run: |
+          shopt -s nullglob
+          files=(./*.sha256)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "error: no .sha256 files found" >&2
+            exit 1
+          fi
+          for file in "${files[@]}"; do
+            target="${file#./}"
+            target="${target%.sha256}"
+            # dist ends .sha256 files with an extra blank line, which --strict rejects.
+            lines="$(grep -v '^$' "$file" || true)"
+            if [ -z "$lines" ]; then
+              echo "error: $file is empty" >&2
+              exit 1
+            fi
+            if [ "$(printf '%s\n' "$lines" | wc -l)" -ne 1 ]; then
+              echo "error: $file must contain one checksum line" >&2
+              exit 1
+            fi
+            case "$lines" in
+              *"  $target"|*" *$target") ;;
+              *)
+                echo "error: $file does not name $target" >&2
+                exit 1
+                ;;
+            esac
+            sha256sum --check --strict - <<<"$lines"
+          done
 
       # dist builds the installers in a job that runs beside this one, so their
       # names come from the plan. The release also needs that job to pass.
       - name: Check that nothing is missing
-        env:
-          PLAN: ${{ inputs.plan }}
         run: |
           {
             ls built
-            jq -r '.artifacts[] | select(.kind == "installer") | .name' <<< "$PLAN"
+            jq -r '.artifacts[] | select(.kind == "installer") | .name' built/plan-dist-manifest.json
           } | bash scripts/check-downloads.sh

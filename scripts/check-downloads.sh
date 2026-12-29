@@ -18,7 +18,12 @@ available="$(cat)"
 promised="$(
 	cd "$root"
 	find README.md docs skills -type f \( -name '*.md' -o -name '*.html' -o -name '*.js' -o -name '*.sh' -o -name '*.ps1' \) \
-		-exec grep -ohE '\b(WTM|wtm)-([A-Za-z0-9_.-]|<version>)+\.(zip|deb|dmg|msi|tar\.xz|sh|ps1)\b' {} + | sort -u
+		-exec awk '1' {} + |
+		sed 's/<version>/__WTM_VERSION__/g' |
+		LC_ALL=C tr -cs 'A-Za-z0-9_.-' '\n' |
+		sed -e 's/\.*$//' -e 's/\.sha256$//' -e 's/__WTM_VERSION__/<version>/g' |
+		{ grep -xE '(WTM|wtm)-([A-Za-z0-9_.-]|<version>)+\.(zip|deb|dmg|msi|tar\.xz|sh|ps1)' || [ "$?" -eq 1 ]; } |
+		sort -u
 )"
 if [ -z "$promised" ]; then
 	echo "error: found no downloads in the docs, so there is nothing to check" >&2
@@ -26,25 +31,44 @@ if [ -z "$promised" ]; then
 fi
 
 missing=0
-has() {
+matches() {
 	local pattern
-	pattern="$(sed -e 's/\./\\./g' -e 's/<version>/[0-9][0-9A-Za-z.-]*/' <<<"$1")"
-	grep -qxE -- "$pattern" <<<"$available"
-}
-need() {
-	if has "$1"; then
-		echo "ok       $1"
-	else
-		echo "MISSING  $1"
-		missing=$((missing + 1))
-	fi
+	pattern="$(sed -e 's/\./\\./g' -e 's/<version>/[0-9][0-9A-Za-z.-]*/g' <<<"$1")"
+	grep -xE -- "$pattern" <<<"$available"
 }
 
 while IFS= read -r name; do
-	need "$name"
+	found="$(matches "$name" || true)"
+	if [ -n "$found" ]; then
+		echo "ok       $name"
+	else
+		echo "MISSING  $name"
+		missing=$((missing + 1))
+	fi
 	case "$name" in
 	*.sh | *.ps1) ;;
-	*) need "$name.sha256" ;;
+	*)
+		if [ -n "$found" ]; then
+			all_have_sha=true
+			while IFS= read -r file; do
+				if ! grep -qxF -- "$file.sha256" <<<"$available"; then
+					all_have_sha=false
+					break
+				fi
+			done <<<"$found"
+			if [ "$all_have_sha" = true ]; then
+				echo "ok       $name.sha256"
+			else
+				echo "MISSING  $name.sha256"
+				missing=$((missing + 1))
+			fi
+		elif matches "$name.sha256" >/dev/null 2>&1; then
+			echo "ok       $name.sha256"
+		else
+			echo "MISSING  $name.sha256"
+			missing=$((missing + 1))
+		fi
+		;;
 	esac
 done <<<"$promised"
 

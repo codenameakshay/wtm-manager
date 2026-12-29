@@ -218,8 +218,11 @@ echo "==> assembling $bundle"
 rm -rf "$bundle"
 mkdir -p "$contents/MacOS" "$contents/Resources"
 
-# With one input this is a copy; with two it makes the universal binary.
-lipo -create "${binaries[@]}" -output "$contents/MacOS/wtm-gui"
+if [ "$universal" = true ]; then
+	lipo -create "${binaries[@]}" -output "$contents/MacOS/wtm-gui"
+else
+	cp "${binaries[0]}" "$contents/MacOS/wtm-gui"
+fi
 chmod +x "$contents/MacOS/wtm-gui"
 
 sed \

@@ -139,7 +139,8 @@ release that is live now:
 gh release view --json assets --jq '.assets[].name' | scripts/check-downloads.sh
 ```
 
-`test-release-scripts.sh` tests this script and `notarize-mac.sh`. CI runs it.
+`test-release-scripts.sh` tests `check-downloads.sh`, `notarize-mac.sh`,
+`release-notes.sh` and (on macOS) `bundle-mac.sh`. CI runs it.
 
 ## Releasing
 

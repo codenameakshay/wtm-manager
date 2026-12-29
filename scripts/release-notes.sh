@@ -4,12 +4,19 @@
 # the release text. release-notes.yml appends it to every release.
 set -euo pipefail
 
-if [ "${1:?usage: release-notes.sh true|false}" = true ]; then
+case "${1:-}" in
+true)
 	macos='Signed and notarized by Apple.'
-else
+	;;
+false)
 	# shellcheck disable=SC2016 # the backticks are Markdown
 	macos='Not notarized by Apple, so macOS blocks the first launch. Open `WTM.app` once and click **Done**. Then open **System Settings**, select **Privacy & Security**, scroll down to **Security**, and click **Open Anyway**. You do this once for each version you install.'
-fi
+	;;
+*)
+	echo "usage: release-notes.sh true|false" >&2
+	exit 1
+	;;
+esac
 
 cat <<EOF
 

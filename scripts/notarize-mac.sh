@@ -33,16 +33,25 @@ fi
 work="$(mktemp -d)"
 keychain="$work/signing.keychain-db"
 keychains=()
-while IFS= read -r line; do
-	line="${line#*\"}"
-	keychains+=("${line%\"*}")
-done < <(security list-keychains -d user)
+keychains_modified=false
 cleanup() {
-	security list-keychains -d user -s ${keychains[@]+"${keychains[@]}"}
+	if [ "$keychains_modified" = true ]; then
+		security list-keychains -d user -s ${keychains[@]+"${keychains[@]}"} || true
+	fi
 	security delete-keychain "$keychain" 2>/dev/null || true
 	rm -rf "$work"
 }
 trap cleanup EXIT
+
+existing_keychains="$(security list-keychains -d user)"
+while IFS= read -r line; do
+	case "$line" in
+	*\"*\"*)
+		line="${line#*\"}"
+		keychains+=("${line%\"*}")
+		;;
+	esac
+done <<<"$existing_keychains"
 
 echo "==> importing the certificate into a temporary keychain"
 keychain_password="$(uuidgen)"
@@ -53,6 +62,7 @@ security set-keychain-settings -lut 21600 "$keychain"
 security unlock-keychain -p "$keychain_password" "$keychain"
 security import "$work/certificate.p12" -k "$keychain" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
 security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" >/dev/null
+keychains_modified=true
 security list-keychains -d user -s "$keychain" ${keychains[@]+"${keychains[@]}"}
 
 identity="$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application/ { print $2; exit }')"
@@ -71,8 +81,12 @@ credentials=(--key "$work/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY
 # notarytool can exit 0 for a rejected app, so read the status.
 result="$(xcrun notarytool submit "$work/app.zip" "${credentials[@]}" --wait --timeout 30m --output-format json)"
 echo "$result"
-if [ "$(plutil -extract status raw -o - - <<<"$result")" != Accepted ]; then
-	xcrun notarytool log "$(plutil -extract id raw -o - - <<<"$result")" "${credentials[@]}" >&2 || true
+status="$(plutil -extract status raw -o - - <<<"$result" 2>/dev/null || true)"
+if [ "$status" != Accepted ]; then
+	submission_id="$(plutil -extract id raw -o - - <<<"$result" 2>/dev/null || true)"
+	if [ -n "$submission_id" ]; then
+		xcrun notarytool log "$submission_id" "${credentials[@]}" >&2 || true
+	fi
 	echo "error: Apple did not accept the app" >&2
 	exit 1
 fi
