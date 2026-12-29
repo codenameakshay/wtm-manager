@@ -54,7 +54,7 @@ header a:hover { text-decoration: underline; }
 .hero .go { visibility: hidden; transition: visibility .35s; }
 .hero.on .go { visibility: visible; pointer-events: auto; }
 .hero h1 { max-width: 9ch; font-size: clamp(46px, min(9.4vw, 17vh), 158px); }
-.hero p { max-width: 44ch; margin-top: 26px; font-size: 1.16em; font-weight: 500; }
+.hero p { max-width: 56ch; margin-top: 26px; font-size: 1.16em; font-weight: 500; }
 .hero .note { margin-top: 14px; font-size: .94em; font-weight: 400; }
 .hero .note + .note { margin-top: 4px; }
 #site-link { font-weight: 600; overflow-wrap: anywhere; }
