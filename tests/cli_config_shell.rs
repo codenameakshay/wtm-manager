@@ -827,6 +827,9 @@ fn confirmed_remove_reads_the_config_again() {
             .stderr(child_err)
             .spawn()
             .unwrap();
+        // `cmd` still owns our copies of the child's end. Linux only ends the
+        // reads below once every copy is closed.
+        drop(cmd);
 
         let mut shown = Vec::new();
         let mut buf = [0u8; 256];
