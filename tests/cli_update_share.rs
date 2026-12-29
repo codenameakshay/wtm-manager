@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{stdout_str, TestRepo};
+use common::TestRepo;
 use predicates::prelude::*;
 
 #[cfg(unix)]
@@ -68,7 +68,7 @@ fn share_in_pipe_prints_both_install_lines_and_never_touches_clipboard() {
         .success()
         .stderr(predicate::str::is_empty());
 
-    let out = stdout_str(&assert);
+    let out = common::stdout_str(&assert);
     assert_eq!(out.trim_end_matches('\n'), wtm::commands::share::text());
     assert!(out.contains("wtm-installer.sh"));
     assert!(out.contains("wtm-installer.ps1"));
