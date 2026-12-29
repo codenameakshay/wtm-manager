@@ -435,7 +435,7 @@ base did not change the same files in between. Commits that exist nowhere else
 are kept without `--force`, as with `wtm prune`. `protected_branches` come from the local
 global config merged with each repository's `.worktree.toml` and
 `.worktree.local.toml` on the host. If a mistake in one of those files may
-hide them, `scan` warns and `prune` and `rm --with-branch` fail. Removal always goes through `git worktree remove` (git
+hide them, `scan` warns and `prune` and `rm` fail. Removal always goes through `git worktree remove` (git
 refuses a dirty worktree without `--force` and never deletes a directory
 it doesn't manage), followed by `git worktree prune`. A worktree the scan
 saw as missing is force-removed only if its directory is still gone. A
@@ -462,7 +462,7 @@ replaced wholesale by whichever layer last sets them, not merged):
 
 An entry wtm can't use is skipped with a `warning:` on stderr naming the file
 and line; stdout stays clean. `remove`, `prune`, `host prune` and
-`host rm --with-branch` exit 1 when that entry may have held
+`host rm` exit 1 when that entry may have held
 `protected_branches` (an unknown name counts), and `add` exits 1 when
 `path_template`, `default_base` or `[setup]` has an unreadable value.
 `editor` and `setup.commands` are always ignored in `.worktree.toml`, and in a
@@ -520,7 +520,7 @@ resolve.
 Layout: left pane lists all worktrees in the same order as `wtm list` (main
 first, then the most recent commit first) with each branch name shown once.
 `*` marks the worktree you are in, and uncommitted changes show as `[dirty]`,
-alongside short HEAD, ahead/behind, and merged/gone/missing markers. Right
+alongside short HEAD, ahead/behind, and new/merged/gone/missing markers. Right
 pane shows details for the selected worktree (upstream, path, HEAD, dirty
 files, recent commits).
 
@@ -540,6 +540,7 @@ Keybindings:
 | `y` | Copy worktree path |
 | `/` | Fuzzy filter |
 | `r` | Refresh status |
+| `f` | Fetch from the default remote |
 | `?` | Help overlay |
 | `q` / `Esc` | Quit |
 

@@ -10,8 +10,8 @@ does and why it's built the way it is.
 
 The app shares all of its git and worktree logic with the CLI and the
 TUI — `commands::add::create`/`create_streaming`, `commands::prune::{candidates,
-selection_candidates, execute}`, `commands::remove::remove_worktree`, and
-`commands::open::launch_editor` are the same functions every frontend calls.
+selection_candidates, execute}`, `commands::remove::remove`, and
+`commands::open::configured_editor` are the same functions every frontend calls.
 The app never talks to git directly and never rewrites `.worktree.toml` or
 `config.toml`; it only reads the same layered configuration the CLI does.
 

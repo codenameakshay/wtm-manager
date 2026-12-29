@@ -445,7 +445,7 @@ it creates a temp file, exports its path as `$WTM_CD_FILE`, runs the real
 `wtm` binary with your original arguments, and — only after a successful
 command — reads the byte-safe target and uses `cd --` to enter it. It then
 cleans the private temp file and preserves the command or `cd` exit status.
-`wtm switch`, `wtm add --cd`, and the
+`wtm switch`, `wtm add --cd`, `wtm remove` of the worktree you are in, and the
 TUI's `Enter` action all write to `$WTM_CD_FILE` when it's set; every other
 subcommand is unaffected. For zsh, bash, and fish, the wrapper also loads
 completions.
@@ -834,7 +834,7 @@ An entry wtm can't use is skipped with a warning that names the file and
 line, so a typo in a shared file doesn't stop the team. Two kinds of command
 stop instead of guessing:
 
-- `wtm remove`, `wtm prune`, `wtm host prune` and `wtm host rm --with-branch`
+- `wtm remove`, `wtm prune`, `wtm host prune` and `wtm host rm`
   stop when the skipped entry may have held `protected_branches`. A misspelled
   or unknown name counts.
 - `wtm add` stops when `path_template`, `default_base` or `[setup]` has a
