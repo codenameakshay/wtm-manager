@@ -438,3 +438,41 @@ fn active_line_with(text: &[u8], needle: &str) -> Option<usize> {
         })
         .map(|index| index + 1)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrappers_follow_rm_and_bypass_non_cd_commands() {
+        // zsh/bash and fish bypass lists must include upgrade, update, share
+        // and must NOT include remove or rm (so `wtm rm` from inside a
+        // worktree gets WTM_CD_FILE and moves the shell).
+        for (name, body, bypass_prefix) in [
+            ("posix", WRAPPER, "list|ls|path|"),
+            ("fish", FISH_WRAPPER, "list ls path "),
+        ] {
+            let line = body
+                .lines()
+                .find(|l| l.contains(bypass_prefix))
+                .unwrap_or_else(|| panic!("{name} bypass line missing"));
+            for cmd in ["upgrade", "update", "share"] {
+                assert!(line.contains(cmd), "{name} must bypass {cmd}: {line}");
+            }
+            for cmd in ["remove", "rm"] {
+                let tokens: Vec<&str> = line
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                    .collect();
+                assert!(
+                    !tokens.contains(&cmd),
+                    "{name} must not bypass {cmd}: {line}"
+                );
+            }
+        }
+
+        // Nushell must allow cd for remove/rm without --json, while passing
+        // stdout through for `rm --json` pipelines.
+        assert!(NUSHELL_WRAPPER.contains("if $_wtm_arg == '--json' { $_wtm_has_json = true }"));
+        assert!(NUSHELL_WRAPPER.contains("($_wtm_cmd in ['remove' 'rm']) and not $_wtm_has_json"));
+    }
+}

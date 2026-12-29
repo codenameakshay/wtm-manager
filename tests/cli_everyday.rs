@@ -207,15 +207,17 @@ print $env.PWD",
     );
     check_wrapper("nu", &["-n", "-c"], &script, &repo, &home);
 
-    // Non-cd add and --print-path must pass stdout into Nushell pipelines, and
-    // `add --cd` must still print its message and change folders.
+    // Non-cd add, --print-path, and `rm --json` must pass stdout into Nushell
+    // pipelines, and `add --cd` must still print its message and change folders.
     let pipe_script = format!(
         "source '{}'
 cd $env.OUTSIDE
 let created = (wtm -C $env.REPO add nu-json --json | from json)
 print $created.name
-let p = (wtm -C $env.REPO switch feat --print-path | str trim)
+let p = (wtm -C $env.REPO switch nu-json --print-path | str trim)
 print $p
+let removed = (wtm -C $env.REPO rm nu-json --json | from json)
+print $removed.ok
 wtm -C $env.REPO add nu-cd --cd
 print $env.PWD",
         file.display()
@@ -233,16 +235,17 @@ print $env.PWD",
     );
     assert!(out.status.success(), "{shown}");
     let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 4, "{shown}");
+    assert_eq!(lines.len(), 5, "{shown}");
     assert_eq!(lines[0], "nu-json", "{shown}");
     assert_eq!(
         canon(Path::new(lines[1])),
-        canon(&repo.base().join("dir with space").join("feat")),
+        canon(&repo.default_worktree_path("nu-json")),
         "{shown}"
     );
-    assert!(lines[2].contains("Created worktree 'nu-cd'"), "{shown}");
+    assert_eq!(lines[2], "true", "{shown}");
+    assert!(lines[3].contains("Created worktree 'nu-cd'"), "{shown}");
     assert_eq!(
-        canon(Path::new(lines[3])),
+        canon(Path::new(lines[4])),
         canon(&repo.default_worktree_path("nu-cd")),
         "{shown}"
     );

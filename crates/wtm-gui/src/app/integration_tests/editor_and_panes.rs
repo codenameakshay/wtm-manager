@@ -370,3 +370,26 @@ fn hidden_detail_panel_and_host_view_keep_sidebar_visible(cx: &mut TestAppContex
     cx.run_until_parked();
     assert_eq!(shown(&view, cx), (true, None));
 }
+
+#[gpui::test]
+fn switching_projects_while_opening_editor_does_not_prompt_for_old_repo(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let second = fx.sibling_repo("second");
+    let second_repo = data::open_repo(&second).unwrap();
+    clear_editor_variables();
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+
+    // Queue `open_with_editor` for the first repo, then switch active repo
+    // before its background lookup returns.
+    cx.simulate_keystrokes("enter");
+    view.update_in(cx, |app, _window, cx| {
+        app.begin_activate_repo(second_repo, cx)
+    });
+    cx.run_until_parked();
+
+    view.read_with(cx, |app, _| {
+        assert_eq!(app.active.as_ref().unwrap().path(), second);
+        assert!(app.editor_prompt.is_none());
+    });
+}

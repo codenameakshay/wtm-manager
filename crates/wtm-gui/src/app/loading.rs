@@ -306,11 +306,12 @@ impl WtmApp {
             }
 
             let repo_path = repo.path().to_path_buf();
-            let (config, (full, (default_base, remote_urls))) = cx
+            let (config, default_base_label, (full, (default_base, remote_urls))) = cx
                 .background_spawn(async move {
                     let repo = repo.reread_config();
+                    let label = data::default_base_label(&repo.ctx, &repo.config);
                     let listing = data::list_worktrees_refreshing_metadata(&repo);
-                    (repo.config, listing)
+                    (repo.config, label, listing)
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -319,6 +320,7 @@ impl WtmApp {
                     if let Some(active) = this.active.as_mut() {
                         if active.path() == repo_path {
                             active.default_base = default_base;
+                            active.default_base_label = default_base_label;
                             active.remote_urls = remote_urls;
                             let changed = active.config.problems != config.problems;
                             active.config = config;

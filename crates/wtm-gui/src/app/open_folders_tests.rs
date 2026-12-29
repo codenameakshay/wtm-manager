@@ -252,8 +252,17 @@ fn switching_project_closes_every_overlay_and_resets_repo_state(cx: &mut TestApp
 
         app.open_add_host_dialog(window, cx);
         assert!(app.host_dialog.is_some());
-        app.begin_activate_repo(repo_a, cx);
+        app.begin_activate_repo(repo_a.clone(), cx);
         assert!(app.host_dialog.is_none());
+
+        app.editor_prompt = Some(editor::EditorPrompt {
+            path: fx.root().to_path_buf(),
+            problem: None,
+        });
+        assert!(app.overlay_open());
+        app.begin_activate_repo(data::open_repo(&second).unwrap(), cx);
+        assert!(app.editor_prompt.is_none());
+        assert!(!app.overlay_open());
     });
 }
 

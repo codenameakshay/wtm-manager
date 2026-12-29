@@ -12,7 +12,7 @@ use crate::editors::{self, Choice, Editor};
 /// The "choose an editor" dialog, mutually exclusive with the other overlays.
 pub(super) struct EditorPrompt {
     /// The worktree to open once an editor is chosen.
-    path: PathBuf,
+    pub(super) path: PathBuf,
     /// Why the editor that is set was not used.
     pub(super) problem: Option<String>,
 }
@@ -41,6 +41,7 @@ impl WtmApp {
         let Some(repo) = self.active.clone() else {
             return;
         };
+        let repo_path = repo.path().to_path_buf();
         // Enter repeats while it is held down.
         if !self.opening_in_editor.insert(path.clone()) {
             return;
@@ -86,7 +87,9 @@ impl WtmApp {
                         this.set_info(format!("opened in {editor}: {}", path.display()), cx);
                     }
                     Ok(Choice::Ask(problem)) => {
-                        this.ask_for_editor(path, problem, chosen, window, cx)
+                        if this.active.as_ref().is_some_and(|r| r.path() == repo_path) {
+                            this.ask_for_editor(path, problem, chosen, window, cx);
+                        }
                     }
                     Err(e) => this.set_error(format!("open failed: {e}"), cx),
                 }
