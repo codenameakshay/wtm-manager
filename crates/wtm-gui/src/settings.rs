@@ -91,6 +91,7 @@ impl ConfigPathsStatus {
 /// Render the settings sheet: the scrim plus the card. Mirrors the treatment
 /// `crate::app`'s dialog renderers give the create/remove/prune dialogs —
 /// same backdrop, same card, same "click outside or Escape to dismiss".
+#[allow(clippy::too_many_arguments)]
 pub fn render(
     prefs: &Prefs,
     repo: Option<&OpenRepo>,
