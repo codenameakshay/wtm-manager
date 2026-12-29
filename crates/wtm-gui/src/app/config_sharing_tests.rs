@@ -70,6 +70,35 @@ fn removing_stops_until_the_protected_branches_can_be_read(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn a_confirmed_removal_reads_the_config_again(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let release = fx.add_worktree("release");
+    let file = fx.root().join(".worktree.toml");
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+
+    view.update_in(cx, |app, _window, _cx| {
+        let row = app.rows.iter().find(|r| r.path == release).unwrap().clone();
+        let repo = app.active.clone().unwrap();
+        let confirmed = data::selection_candidates(&repo, vec![row]);
+        assert_eq!(confirmed.len(), 1);
+
+        std::fs::write(&file, HIDES_PROTECTED).unwrap();
+        let report = data::run_prune(&repo, &confirmed, true, &|_| {});
+        assert_eq!(report.removed, 0);
+        assert!(report.failures[0].contains(".worktree.toml"));
+
+        std::fs::write(&file, "[prune]\nprotected_branches = [\"release\"]\n").unwrap();
+        assert_eq!(data::run_prune(&repo, &confirmed, true, &|_| {}).removed, 0);
+        assert!(release.is_dir());
+
+        std::fs::write(&file, "").unwrap();
+        assert_eq!(data::run_prune(&repo, &confirmed, true, &|_| {}).removed, 1);
+    });
+    assert!(!release.is_dir());
+}
+
+#[gpui::test]
 fn a_host_repository_with_a_broken_config_is_listed_but_not_cleaned(cx: &mut TestAppContext) {
     let fx = Fixture::new();
     let release = fx.add_worktree("release");

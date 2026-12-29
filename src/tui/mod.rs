@@ -341,6 +341,16 @@ fn run_effect(
             Ok(Some(msg))
         }
         Effect::Prune { candidates, force } => {
+            let candidates = match prune::still_allowed(&config::load(ctx), candidates) {
+                Ok(candidates) => candidates,
+                Err(e) => {
+                    return Ok(Some(Msg::ActionOutcome {
+                        text: e.to_string(),
+                        error: true,
+                        refresh: false,
+                    }))
+                }
+            };
             let report = prune::execute(ctx, &candidates, force, false, &|_| {});
             let mut text = format!("pruned {} worktree(s)", report.removed);
             if !report.skipped.is_empty() {

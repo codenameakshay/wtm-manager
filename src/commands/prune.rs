@@ -279,6 +279,26 @@ pub fn exclude_cwd(candidates: Vec<PruneCandidate>) -> (Vec<PruneCandidate>, Vec
         .partition(|c| !super::remove::contains_cwd(&c.info.path))
 }
 
+/// The candidates that `config` still lets [`execute`] remove. A confirmation
+/// can stay open while the config changes, so read the config again and call
+/// this just before deleting.
+pub fn still_allowed(
+    config: &Config,
+    candidates: Vec<PruneCandidate>,
+) -> Result<Vec<PruneCandidate>> {
+    config.require_protected_branches()?;
+    let protected = &config.prune.protected_branches;
+    Ok(candidates
+        .into_iter()
+        .filter(|c| {
+            !c.info
+                .branch
+                .as_ref()
+                .is_some_and(|b| protected.contains(b))
+        })
+        .collect())
+}
+
 /// Remove every candidate (skipping dirty ones unless `force`, exactly like
 /// `remove`), delete branches where flagged, and finish by pruning the
 /// worktree registry. `announce` prints the CLI's per-item stdout lines
@@ -454,6 +474,30 @@ mod tests {
             reasons: vec!["prunable"],
             delete_branch: false,
         }
+    }
+
+    #[test]
+    fn still_allowed_follows_a_config_that_changed_after_the_selection() {
+        let picked = || {
+            vec![
+                candidate("/x/feat".into(), "feat"),
+                candidate("/x/release".into(), "release"),
+            ]
+        };
+        let mut config = Config::default();
+        assert_eq!(still_allowed(&config, picked()).unwrap().len(), 2);
+
+        config.prune.protected_branches = vec!["release".to_string()];
+        let kept = still_allowed(&config, picked()).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].info.name, "feat");
+
+        let unknown = crate::config::load_with_repo_files(
+            std::path::Path::new("/x"),
+            Some("[prune]\nprotected_branch = [\"release\"]\n"),
+            None,
+        );
+        assert!(still_allowed(&unknown, picked()).is_err());
     }
 
     #[test]

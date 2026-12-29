@@ -451,14 +451,22 @@ pub fn selection_candidates(
     prune::selection_candidates(rows, &repo.config.prune.protected_branches)
 }
 
-/// Execute a prune over already-confirmed candidates.
+/// Execute a prune over already-confirmed candidates. The config is read
+/// again first: it may have changed while the confirmation was open.
 pub fn run_prune(
     repo: &OpenRepo,
     candidates: &[prune::PruneCandidate],
     force: bool,
     progress: &(dyn Fn(usize) + Sync),
 ) -> prune::PruneReport {
-    prune::execute(&repo.ctx, candidates, force, false, progress)
+    match prune::still_allowed(&config::load(&repo.ctx), candidates.to_vec()) {
+        Ok(candidates) => prune::execute(&repo.ctx, &candidates, force, false, progress),
+        Err(e) => prune::PruneReport {
+            removed: 0,
+            skipped: Vec::new(),
+            failures: vec![e.to_string()],
+        },
+    }
 }
 
 /// Open a worktree in the configured editor (config `editor` > `$VISUAL` >
