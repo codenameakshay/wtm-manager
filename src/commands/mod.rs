@@ -118,6 +118,46 @@ pub(crate) fn resolve_target(
     }
 }
 
+/// Whether a person is there to answer a question. Agents and CI can run wtm
+/// in a real terminal too, and would wait for an answer forever.
+fn can_ask() -> bool {
+    const UNATTENDED: &[&str] = &[
+        "CI",
+        "AGENT",
+        "AI_AGENT",
+        "CLAUDECODE",
+        "CODEX_THREAD_ID",
+        "CODEX_SANDBOX",
+        "CURSOR_AGENT",
+        "GEMINI_CLI",
+        "OPENCODE",
+    ];
+    std::io::stdin().is_terminal()
+        && std::io::stderr().is_terminal()
+        && std::env::var_os("TERM").is_none_or(|term| term != "dumb")
+        && UNATTENDED
+            .iter()
+            .all(|name| std::env::var_os(name).is_none_or(|value| value.is_empty()))
+}
+
+/// Ask a yes/no question on stderr; Enter means no.
+fn confirm(question: &str) -> Result<()> {
+    let answer = {
+        let _guard = StdoutToStderrGuard::new()?;
+        inquire::Confirm::new(question).with_default(false).prompt()
+    };
+    match answer {
+        Ok(true) => Ok(()),
+        Ok(false)
+        | Err(inquire::InquireError::OperationCanceled)
+        | Err(inquire::InquireError::OperationInterrupted) => {
+            eprintln!("nothing was removed");
+            Err(Error::Cancelled)
+        }
+        Err(e) => Err(Error::Other(format!("could not ask: {e}"))),
+    }
+}
+
 /// Interactive picker over worktree display names.
 ///
 /// Allowed only when BOTH stdin and stderr are terminals; stdout is

@@ -85,9 +85,12 @@ fn prune_of_64_worktrees_stays_under_budget() {
     )
     .expect("list fixture worktrees");
 
-    // Every fixture worktree is branched straight from main's tip with no
-    // commit of its own, so all of them are merged candidates.
-    let candidates = wtm::commands::prune::candidates(&items, &[], true, false, false, false);
+    // The fixture's branches have no commits of their own, so prune would
+    // leave them alone. Pick them as a user would, and take the branches too.
+    let mut candidates = wtm::commands::prune::selection_candidates(items, &[]);
+    for candidate in &mut candidates {
+        candidate.delete_branch = true;
+    }
     assert_eq!(candidates.len(), WORKTREE_COUNT);
 
     let start = Instant::now();

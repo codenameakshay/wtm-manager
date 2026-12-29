@@ -93,7 +93,9 @@ An array of objects, one per worktree:
     "ahead": 2,
     "behind": 0,
     "upstream_gone": false,
-    "merged": false
+    "merged": false,
+    "new": false,
+    "unique_commits": null
   }
 }
 ```
@@ -106,6 +108,13 @@ An array of objects, one per worktree:
 - `status` is `null` entirely when `--no-status`/`--fast` was passed.
 - `ahead`/`behind` are `null` when there is no upstream.
 - `dirty_count` is `0` whenever `dirty` is `false`.
+- `merged` means the branch's own work is in the base: by a merge, a
+  fast-forward, or a squash or rebase merge (recognized by content).
+- `new` means the branch has no commits of its own yet. It is never `merged`,
+  and `prune` keeps it.
+- `unique_commits` counts commits that no other branch, remote-tracking branch
+  or tag has and whose content is not in the base. It is only counted for
+  worktrees whose upstream is gone or whose HEAD is detached, else `null`.
 
 ### `wtm remove <name>` (alias: `rm`)
 
@@ -116,12 +125,17 @@ stdin/stderr TTYs — never rely on this from an agent).
 
 | Flag | Description |
 |---|---|
-| `--force` | Remove even with uncommitted changes. |
+| `--force` | Remove even if that loses uncommitted changes or commits that exist nowhere else. |
 | `--with-branch` | Also delete the branch after removal (refused for protected branches). |
-| `--json` | Print one object (`ok`, `action`, `name`, `path`, `branch_deleted`). |
+| `-y`, `--yes` | Don't ask when `<name>` is not the worktree's full name. |
+| `--json` | Print one object (`ok`, `action`, `name`, `path`, `branch_deleted`, `deleted_commit`). |
 
-Refuses to remove the main worktree or the worktree containing the current
-directory. A worktree whose directory is already gone is safely dropped
+Refuses to remove the main worktree. Without `--force` it also refuses, before
+touching anything, when commits would be lost: with `--with-branch`, or on a
+detached HEAD. The text output has the command that restores a deleted branch.
+The worktree containing the current directory is refused too, unless the shell
+wrapper is active: then the shell moves to the main worktree. A question is only
+asked at an interactive terminal, never with `--json`. A worktree whose directory is already gone is safely dropped
 from the registry.
 
 ### `wtm switch <name>` (aliases: `cd`, `sw`)
@@ -139,12 +153,18 @@ git-prunable entries (always), plus opt-in merged/upstream-gone branches.
 
 | Flag | Description |
 |---|---|
-| `--merged` | Include worktrees whose branch is merged into the resolved base. |
+| `--merged` | Include worktrees whose branch is merged into the resolved base, also by squash or rebase. New branches, without commits of their own, are kept. |
 | `--gone` | Include worktrees whose upstream branch was deleted remotely. |
 | `--detached` | Include linked worktrees whose HEAD is detached (no branch to delete). |
 | `--dry-run` | Print the plan and exit without changing anything. |
-| `--force` | Proceed even if a candidate worktree is dirty. |
-| `--json` | Print one object (`ok`, `action`, `removed`, `skipped`, `failures`, `candidates`). Dry-run sets `removed` to 0. |
+| `--force` | Proceed even if that loses uncommitted changes or commits that exist nowhere else. |
+| `-y`, `--yes` | Don't ask first. wtm only asks at an interactive terminal, never with `--json`. |
+| `--json` | Print one object (`ok`, `action`, `removed`, `skipped`, `failures`, `candidates`, `kept`, `deleted_branches`). Dry-run sets `removed` to 0. |
+
+`kept` lists worktrees left alone to protect work, as `{"name", "reason"}`:
+new branches (with `--merged`), and ones whose commits exist nowhere else.
+`deleted_branches` lists `{"branch", "commit"}`; `git branch <branch> <commit>`
+restores one.
 
 The main worktree and `protected_branches` are never candidates. Branches
 for merged/gone candidates are deleted as part of pruning; missing-directory
@@ -264,7 +284,9 @@ An array of repository objects:
           "ahead": null,
           "behind": null,
           "upstream_gone": false,
-          "merged": false
+          "merged": false,
+          "new": false,
+          "unique_commits": null
         },
         "size_bytes": 143360
       },
@@ -285,7 +307,9 @@ An array of repository objects:
           "ahead": null,
           "behind": null,
           "upstream_gone": false,
-          "merged": true
+          "merged": true,
+          "new": false,
+          "unique_commits": null
         },
         "size_bytes": 4096
       }
@@ -350,9 +374,11 @@ no Unix sockets), so each operation opens its own connection. Set `$WTM_SSH` to 
 home) up to 4 directory levels deep for `.git` directories, skipping
 `node_modules`, `.cache`, `.npm`, `.cargo`, `.rustup`, `.local`, `.venv`,
 and `.pub-cache`. A root given as a symlink is followed. Status follows the
-same rules as `wtm list`, with one difference: `default_base` is not read
+same rules as `wtm list`, with two differences: `default_base` is not read
 from the host, so merged is checked against `origin/HEAD`, `origin/main`,
-`origin/master`, then `HEAD`. `protected_branches` come from the local
+`origin/master`, then `HEAD`; and a squash merge is only recognized when the
+base did not change the same files in between. Commits that exist nowhere else
+are kept without `--force`, as with `wtm prune`. `protected_branches` come from the local
 global config merged with each repository's `.worktree.toml` and
 `.worktree.local.toml` on the host. A scan fails if one of those files
 does not parse. Removal always goes through `git worktree remove` (git
@@ -437,7 +463,7 @@ Keybindings:
 | `g` / `G` | Jump to first / last |
 | `Enter` | Switch to worktree (cd on exit, via shell wrapper) |
 | `n` | New worktree (branch + base form; runs setup automation) |
-| `d` | Remove selected worktree (confirm; force required if dirty) |
+| `d` | Remove selected worktree (confirm; force required if work would be lost) |
 | `Space` | Toggle multi-select |
 | `p` | Prune merged/gone/missing (or multi-selected rows) with confirm |
 | `o` | Open in configured editor |
@@ -459,8 +485,8 @@ directory. `wtm init <zsh|bash>` prints a shell function (installed via
 3. If the binary wrote a path into that file, `cd`s into it.
 4. Cleans up the temp file and preserves the binary's exit status.
 
-`wtm switch`, `wtm add --cd`, and the TUI's `Enter` action all write to
-`$WTM_CD_FILE` when it's set; without the wrapper installed, they just
+`wtm switch`, `wtm add --cd`, `wtm remove` of the worktree you are in, and the
+TUI's `Enter` action all write to `$WTM_CD_FILE` when it's set; without the wrapper installed, they just
 print the target path (plus, for `switch`, a hint to run `wtm init`). This
 replaced the old stdout-capture-based wrapper design — the new mechanism
 works uniformly for plain commands and for the full-screen TUI, which owns

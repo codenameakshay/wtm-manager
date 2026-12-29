@@ -34,8 +34,9 @@ parallel, and stay out of your way.
   parallel (`git2` + `rayon`, one repository open per worktree). Pass
   `--no-status`/`--fast` for near-instant enumeration when you don't need
   status at all.
-- **Safe by default.** Dirty worktrees refuse to be removed without
-  `--force`. Branches are never deleted unless you explicitly opt in.
+- **Safe by default.** Uncommitted changes, and commits that exist nowhere
+  else, are never deleted without `--force`. Branches are never deleted unless
+  you explicitly opt in, and their commit IDs are printed.
   Protected branches (`main`, `master`, `develop` by default) are never
   touched.
 
@@ -366,7 +367,7 @@ files, recent commits).
 | `g` / `G` | Jump to first / last |
 | `Enter` | Switch to worktree (cd on exit, via shell wrapper) |
 | `n` | New worktree (branch + base form; runs setup automation) |
-| `d` | Remove selected worktree (confirm; force required if dirty) |
+| `d` | Remove selected worktree (confirm; force required if work would be lost) |
 | `Space` | Toggle multi-select |
 | `p` | Prune merged/gone/missing (or multi-selected rows) with confirm |
 | `o` | Open in configured editor |
@@ -485,7 +486,8 @@ worktrees are shown, never treated as an error.
 Columns: `NAME` (branch, or registry name for detached/unnamed heads — main
 is marked), `PATH` (`~`-abbreviated), `HEAD` (short sha), `AHEAD/BEHIND`
 (`↑2 ↓1`, `-` with no upstream, `gone` when the upstream ref was deleted),
-and status badges (`dirty`, `merged`, `missing`, `locked`, `prunable`). The
+and status badges (`dirty`, `new`, `merged`, `missing`, `locked`,
+`prunable`). A `new` branch has no commits of its own yet. The
 status-derived columns are omitted entirely when status was skipped.
 
 ### `wtm remove <name>` (alias: `rm`)
@@ -497,12 +499,15 @@ shown (requires stdin and stderr to be TTYs).
 
 | Flag | Description |
 | --- | --- |
-| `--force` | Remove even if the worktree has uncommitted changes. |
+| `--force` | Remove even if that loses uncommitted changes or commits that exist nowhere else. |
 | `--with-branch` | Also delete the branch after removal (refused for protected branches). |
-| `--json` | Print one JSON object (`ok`, `action`, `name`, `path`, `branch_deleted`). |
+| `-y`, `--yes` | Don't ask when `<name>` is not the worktree's full name. |
+| `--json` | Print one JSON object (`ok`, `action`, `name`, `path`, `branch_deleted`, `deleted_commit`). |
 
-Refuses to remove the main worktree, and refuses to remove a worktree that
-contains your current directory. A worktree whose directory is already gone
+At a terminal, wtm asks first when `<name>` only matches part of the name.
+Refuses to remove the main worktree. If you are inside the worktree, the
+[shell setup](#shell-setup) moves you to the main worktree; without it, wtm
+refuses. A worktree whose directory is already gone
 from disk is safely dropped from the registry.
 
 ### `wtm switch <name>` (aliases: `cd`, `sw`)
@@ -524,12 +529,17 @@ whose directory is missing or that git considers prunable (always), plus
 
 | Flag | Description |
 | --- | --- |
-| `--merged` | Also include worktrees whose branch is merged into the resolved base. |
+| `--merged` | Also include worktrees whose branch is merged into the resolved base, also by squash or rebase. |
 | `--gone` | Also include worktrees whose upstream branch was deleted remotely. |
 | `--detached` | Also include linked worktrees whose HEAD is detached (no branch to delete). |
 | `--dry-run` | Print the plan and exit without changing anything. |
-| `--force` | Proceed even if a candidate worktree is dirty. |
-| `--json` | Print one JSON object (`ok`, `action`, `removed`, `skipped`, `failures`, `candidates`). Dry-run sets `removed` to 0. |
+| `--force` | Proceed even if that loses uncommitted changes or commits that exist nowhere else. |
+| `-y`, `--yes` | Don't ask first. Scripts and `--json` are never asked. |
+| `--json` | Print one JSON object (`ok`, `action`, `removed`, `skipped`, `failures`, `candidates`, `kept`, `deleted_branches`). Dry-run sets `removed` to 0. |
+
+A new branch, without commits of its own, is not merged and is kept. So is a
+worktree whose commits exist nowhere else. wtm says why it keeps one, and prints
+the command that restores each branch it deletes.
 
 The main worktree and any `protected_branches` are never candidates.
 Branches for merged/gone candidates are deleted as part of pruning (that's
@@ -735,7 +745,8 @@ wtm runs on Windows as a CLI, a TUI and the desktop app. A few things differ:
 
 - `wtm remove`/`wtm prune` refuse to touch a worktree with uncommitted
   changes (dirty: modified, staged, or untracked files) unless `--force` is
-  given.
+  given. The same goes for commits that no other branch, remote-tracking branch
+  or tag has, unless the same change is already in the base (a squash merge).
 - Branches are **never** deleted as a side effect. `wtm remove` only deletes
   a branch with explicit `--with-branch`; `wtm prune` only deletes branches
   for candidates it's specifically cleaning up (`--merged`/`--gone`), never
@@ -743,7 +754,8 @@ wtm runs on Windows as a CLI, a TUI and the desktop app. A few things differ:
 - `protected_branches` (default `main`, `master`, `develop`) are never
   deleted and never selected as prune candidates, regardless of flags.
 - The main worktree can never be removed or pruned.
-- Removing the worktree that contains your current directory is refused.
+- Removing the worktree that contains your current directory is refused, unless
+  the shell setup can move you to the main worktree.
 - Explicit/default base refs must resolve to commits; a typo never silently
   changes merged detection or creates a branch from an unintended `HEAD`.
 - Setup copy paths cannot escape the main worktree, traverse through

@@ -707,6 +707,8 @@ impl WtmApp {
         if let Some(Dialog::Remove(state)) = &mut self.dialog {
             if state.branch_protected.is_none() && state.target.branch.is_some() {
                 state.delete_branch = !state.delete_branch;
+                state.loses_commits = false;
+                state.error = None;
             }
         }
         cx.notify();
@@ -731,35 +733,13 @@ impl WtmApp {
         };
         self.pause_watch_for_removal();
         cx.spawn(async move |this, cx| {
-            let remove_result = cx
-                .background_spawn({
-                    let repo = repo.clone();
-                    let info = info.clone();
-                    async move { data::remove_worktree(&repo, &info, force) }
+            let result = cx
+                .background_spawn(async move {
+                    data::remove_worktree(&repo, &info, force, delete_branch)
                 })
                 .await;
-
-            let branch_name = info.branch.clone();
-            let branch_result = if remove_result.is_ok() && delete_branch {
-                if let Some(branch) = branch_name.clone() {
-                    Some(
-                        cx.background_spawn({
-                            let repo = repo.clone();
-                            async move { data::delete_branch(&repo, &branch) }
-                        })
-                        .await,
-                    )
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            this.update(cx, |this, cx| {
-                this.finish_remove_dialog(remove_result, branch_result, branch_name, cx);
-            })
-            .ok();
+            this.update(cx, |this, cx| this.finish_remove_dialog(result, cx))
+                .ok();
         })
         .detach();
     }
@@ -769,40 +749,27 @@ impl WtmApp {
     /// hide and not a success to overstate.
     fn finish_remove_dialog(
         &mut self,
-        remove_result: Result<(), String>,
-        branch_result: Option<Result<(), String>>,
-        branch_name: Option<String>,
+        result: Result<Removed, wtm::error::Error>,
         cx: &mut Context<Self>,
     ) {
         self.resume_watch_after_removal(cx);
-        match remove_result {
-            Ok(()) => {
+        match result {
+            Ok(removed) => {
                 self.dialog = None;
-                let (message, is_error) = match branch_result {
-                    None => ("worktree removed".to_string(), false),
-                    Some(Ok(())) => (
-                        format!(
-                            "worktree removed and branch '{}' deleted",
-                            branch_name.unwrap_or_default()
-                        ),
-                        false,
-                    ),
-                    Some(Err(e)) => (
-                        format!("worktree removed, but branch delete failed: {e}"),
-                        true,
-                    ),
-                };
-                if is_error {
-                    self.set_error(message, cx);
-                } else {
-                    self.set_info(message, cx);
+                match removed.branch {
+                    None => self.set_info("worktree removed".to_string(), cx),
+                    Some(Ok(branch)) => {
+                        self.set_info(format!("worktree removed and branch deleted: {branch}"), cx)
+                    }
+                    Some(Err(e)) => self.set_error(e.to_string(), cx),
                 }
                 self.reload(cx);
             }
             Err(e) => {
                 if let Some(Dialog::Remove(state)) = &mut self.dialog {
                     state.busy = false;
-                    state.error = Some(e);
+                    state.loses_commits |= matches!(e, wtm::error::Error::OnlyCopy { .. });
+                    state.error = Some(e.to_string());
                 }
             }
         }
@@ -857,7 +824,7 @@ impl WtmApp {
         let Some(Dialog::Prune(state)) = &mut self.dialog else {
             return;
         };
-        if state.busy || state.candidates.is_empty() {
+        if state.busy || state.going() == 0 {
             return;
         }
         state.busy = true;
@@ -948,6 +915,12 @@ impl WtmApp {
         )];
         if !report.skipped.is_empty() {
             parts.push(format!("skipped (dirty): {}", report.skipped.join(", ")));
+        }
+        for kept in &report.kept {
+            parts.push(format!("kept {}: {}", kept.name, kept.reason));
+        }
+        for branch in &report.deleted_branches {
+            parts.push(format!("deleted branch {branch}"));
         }
         let has_failures = !report.failures.is_empty();
         if has_failures {

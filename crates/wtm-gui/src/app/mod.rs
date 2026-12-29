@@ -12,6 +12,8 @@
 //! every submodule calls them.
 
 mod chrome;
+#[cfg(test)]
+mod cleanup_tests;
 mod commands;
 mod dialog_actions;
 mod dialog_forms;
@@ -36,6 +38,7 @@ use gpui::{
     UniformListScrollHandle, Window, WindowAppearance,
 };
 use wtm::commands::prune::{PruneCandidate, PruneReport};
+use wtm::commands::remove::Removed;
 use wtm::model::WorktreeInfo;
 use wtm::registry::{self, RepoEntry};
 use wtm::remote::{self, Host};

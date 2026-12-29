@@ -436,21 +436,21 @@ impl WtmApp {
             ));
         } else {
             if dirty {
-                body = body
-                    .child(uncommitted_changes_warning(
-                        "This worktree has uncommitted changes.",
-                        theme,
-                    ))
-                    .child(
-                        dialogs::render_toggle(
-                            "remove-force",
-                            "Force (discard uncommitted changes)",
-                            state.force,
-                            false,
-                            theme,
-                        )
+                body = body.child(uncommitted_changes_warning(
+                    "This worktree has uncommitted changes.",
+                    theme,
+                ));
+            }
+            if state.needs_force() {
+                let label = if state.loses_commits {
+                    "Force (delete commits that exist nowhere else)"
+                } else {
+                    "Force (discard uncommitted changes)"
+                };
+                body = body.child(
+                    dialogs::render_toggle("remove-force", label, state.force, false, theme)
                         .on_click(cx.listener(|this, _, _window, cx| this.toggle_remove_force(cx))),
-                    );
+                );
             }
 
             let branch_toggle_disabled =
@@ -562,7 +562,7 @@ impl WtmApp {
             .child(
                 dialogs::render_toggle(
                     "prune-force",
-                    "Force (include worktrees with uncommitted changes)",
+                    "Force (lose uncommitted changes and unpushed commits)",
                     state.force,
                     false,
                     theme,
@@ -586,16 +586,15 @@ impl WtmApp {
                         state
                             .candidates
                             .iter()
-                            .map(|c| dialogs::render_candidate_row(c, theme).into_any_element())
+                            .map(|c| {
+                                dialogs::render_candidate_row(c, state.force, theme)
+                                    .into_any_element()
+                            })
                             .collect()
                     }),
             )
             .when(!state.candidates.is_empty(), |this| {
-                this.child(destructive_count_line(
-                    state.candidates.len(),
-                    "prune",
-                    theme,
-                ))
+                this.child(destructive_count_line(state.going(), "prune", theme))
             })
             .when(state.busy, |this| {
                 this.child(progress_line(state.done, state.candidates.len(), theme))
@@ -610,7 +609,7 @@ impl WtmApp {
                         .on_click(cx.listener(|this, _, window, cx| this.close_dialog(window, cx))),
                 );
                 let confirm = ui::button("prune-confirm", "Prune", ButtonVariant::Danger, theme);
-                let confirm = if !state.candidates.is_empty() && !state.busy {
+                let confirm = if state.going() > 0 && !state.busy {
                     confirm
                         .on_click(cx.listener(|this, _, _window, cx| this.confirm_prune_dialog(cx)))
                         .into_any_element()
@@ -649,10 +648,8 @@ impl WtmApp {
             return div().into_any_element();
         };
         let count = state.candidates.len();
-        let has_dirty = state
-            .candidates
-            .iter()
-            .any(|c| !c.info.is_missing && c.info.status.as_ref().is_some_and(|s| s.dirty));
+        let going = dialogs::going(&state.candidates, state.force);
+        let any_at_risk = state.candidates.iter().any(|c| c.kept_because().is_some());
 
         let mut body = div()
             .flex()
@@ -670,16 +667,16 @@ impl WtmApp {
                     )),
             );
 
-        if has_dirty {
+        if any_at_risk {
             body = body
                 .child(uncommitted_changes_warning(
-                    "Some selected worktrees have uncommitted changes.",
+                    "Some selected worktrees have work that would be lost.",
                     theme,
                 ))
                 .child(
                     dialogs::render_toggle(
                         "bulk-remove-force",
-                        "Force (discard uncommitted changes)",
+                        "Force (lose uncommitted changes and unpushed commits)",
                         state.force,
                         false,
                         theme,
@@ -700,12 +697,9 @@ impl WtmApp {
                 .gap(px(SPACE_4))
                 .max_h(px(220.0))
                 .overflow_y_scroll()
-                .children(
-                    state
-                        .candidates
-                        .iter()
-                        .map(|c| dialogs::render_candidate_row(c, theme).into_any_element()),
-                ),
+                .children(state.candidates.iter().map(|c| {
+                    dialogs::render_candidate_row(c, state.force, theme).into_any_element()
+                })),
         );
 
         if let Some(error) = &state.error {
@@ -715,7 +709,7 @@ impl WtmApp {
         // The count restated in words directly above the action bar — the
         // last thing seen before committing to the destructive action, not
         // just the intro line above the list.
-        body = body.child(destructive_count_line(count, "remove", theme));
+        body = body.child(destructive_count_line(going, "remove", theme));
         if state.busy {
             body = body.child(progress_line(state.done, count, theme));
         }

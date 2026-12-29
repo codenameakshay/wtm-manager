@@ -304,7 +304,8 @@ fn run_effect(
             }))
         }
         Effect::Remove { info, force } => {
-            let msg = if remove::contains_cwd(&info.path) {
+            let inside = remove::contains_cwd(&info.path);
+            let msg = if inside && crate::cdfile::cd_file().is_none() {
                 Msg::ActionOutcome {
                     text: format!(
                         "refusing to remove '{}': it contains the current directory (cd elsewhere first)",
@@ -314,7 +315,16 @@ fn run_effect(
                     refresh: false,
                 }
             } else {
-                match remove::remove_worktree(ctx, &info, force, true) {
+                let removed = remove::remove_worktree(ctx, &info, force, true).and_then(|()| {
+                    // The shell setup moves the user to the main worktree when
+                    // the TUI exits.
+                    if inside {
+                        std::env::set_current_dir(&ctx.main_root)?;
+                        crate::cdfile::request(&ctx.main_root)?;
+                    }
+                    Ok(())
+                });
+                match removed {
                     Ok(()) => Msg::ActionOutcome {
                         text: format!("removed worktree '{}'", info.display_name()),
                         error: false,
@@ -334,6 +344,12 @@ fn run_effect(
             let mut text = format!("pruned {} worktree(s)", report.removed);
             if !report.skipped.is_empty() {
                 text.push_str(&format!("; skipped (dirty): {}", report.skipped.join(", ")));
+            }
+            for kept in &report.kept {
+                text.push_str(&format!("; kept {}: {}", kept.name, kept.reason));
+            }
+            for branch in &report.deleted_branches {
+                text.push_str(&format!("; deleted branch {branch}"));
             }
             if !report.failures.is_empty() {
                 text.push_str(&format!("; failed: {}", report.failures.join("; ")));

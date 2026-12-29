@@ -219,6 +219,15 @@ impl TestRepo {
         self.git(worktree, &["commit", "-m", &format!("add {name}")]);
     }
 
+    /// Commit on the branch checked out at `worktree` and merge it into `main`.
+    /// Without a commit of its own a branch is new, not merged.
+    pub fn commit_and_merge(&self, worktree: &Path) {
+        let branch = self.git(worktree, &["branch", "--show-current"]);
+        let branch = branch.trim();
+        self.commit_file_in(worktree, &format!("{branch}.txt"), "work\n");
+        self.git(self.root(), &["merge", "--no-ff", "-m", "merge", branch]);
+    }
+
     /// Raw `git worktree add -b <branch> <path>` — deliberately NOT via wtm,
     /// to exercise registry-based detection.
     pub fn add_worktree_raw(&self, branch: &str, path: &Path) {

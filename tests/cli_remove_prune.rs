@@ -166,10 +166,7 @@ fn prune_refuses_the_worktree_that_contains_cwd() {
     repo.wtm().args(["add", "standing-in"]).assert().success();
     let wt = canon(&repo.default_worktree_path("standing-in"));
 
-    repo.git(
-        repo.root(),
-        &["merge", "--no-ff", "-m", "merge standing-in", "standing-in"],
-    );
+    repo.commit_and_merge(&wt);
 
     repo.wtm_in(&wt)
         .args(["prune", "--merged"])
@@ -273,6 +270,8 @@ fn prune_continues_after_candidate_failure() {
     let locked = canon(&repo.default_worktree_path("locked-merged"));
     let later = canon(&repo.default_worktree_path("later-merged"));
 
+    repo.commit_and_merge(&locked);
+    repo.commit_and_merge(&later);
     repo.git(repo.root(), &["worktree", "lock", locked.to_str().unwrap()]);
 
     repo.wtm()

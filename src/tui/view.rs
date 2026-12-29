@@ -43,11 +43,7 @@ pub(crate) fn draw(f: &mut Frame, app: &App) {
         Overlay::ConfirmRemove { info, force, dirty } => {
             draw_confirm_remove(f, info, *force, *dirty)
         }
-        Overlay::ConfirmPrune {
-            candidates,
-            force,
-            unsafe_count,
-        } => draw_confirm_prune(f, candidates, *force, *unsafe_count),
+        Overlay::ConfirmPrune { candidates, force } => draw_confirm_prune(f, candidates, *force),
         Overlay::Create {
             branch,
             base,
@@ -128,6 +124,9 @@ fn row_line(info: &WorktreeInfo, marked: bool) -> Line<'static> {
         if status.merged {
             spans.push(Span::styled("[merged] ", Style::new().fg(Color::Green)));
         }
+        if status.new {
+            spans.push(Span::styled("[new] ", Style::new().fg(Color::Green)));
+        }
         if status.upstream_gone {
             spans.push(Span::styled("[gone] ", Style::new().fg(Color::Magenta)));
         }
@@ -173,6 +172,9 @@ fn draw_details(f: &mut Frame, app: &App, area: Rect) {
             }
             if status.merged {
                 s.push_str("merged ");
+            }
+            if status.new {
+                s.push_str("new (no commits of its own yet) ");
             }
             if status.upstream_gone {
                 s.push_str("upstream gone ");
@@ -344,6 +346,13 @@ fn draw_confirm_remove(f: &mut Frame, info: &WorktreeInfo, force: bool, dirty: b
             Style::new().fg(Color::Red),
         ));
     }
+    let commits = info.status.as_ref().and_then(|s| s.unique_commits);
+    if let Some(commits) = commits.filter(|n| *n > 0 && info.branch.is_none()) {
+        lines.push(Line::styled(
+            format!("{commits} commit(s) here exist nowhere else"),
+            Style::new().fg(Color::Red),
+        ));
+    }
     lines.push(Line::from(format!(
         "force: [{}]",
         if force { "x" } else { " " }
@@ -368,14 +377,19 @@ fn draw_confirm_prune(
     f: &mut Frame,
     candidates: &[crate::commands::prune::PruneCandidate],
     force: bool,
-    unsafe_count: usize,
 ) {
-    let mut lines = vec![Line::from(format!(
-        "Prune {} worktree(s)?",
-        candidates.len()
-    ))];
+    let kept: Vec<Option<String>> = candidates.iter().map(|c| c.kept_because()).collect();
+    let going = kept.iter().filter(|kept| force || kept.is_none()).count();
+    let mut lines = vec![Line::from(format!("Prune {going} worktree(s)?"))];
     lines.push(Line::raw(""));
-    for c in candidates {
+    for (c, reason) in candidates.iter().zip(&kept) {
+        if let (Some(reason), false) = (reason, force) {
+            lines.push(Line::styled(
+                format!("  {} is kept: {reason}", c.info.display_name()),
+                Style::new().fg(Color::DarkGray),
+            ));
+            continue;
+        }
         lines.push(Line::from(vec![
             Span::raw(format!("  {} ", c.info.display_name())),
             Span::styled(
@@ -391,13 +405,15 @@ fn draw_confirm_prune(
                 Style::new().fg(Color::Red),
             ),
         ]));
+        if let Some(reason) = reason {
+            lines.push(Line::styled(
+                format!("    will be lost: {reason}"),
+                Style::new().fg(Color::Red),
+            ));
+        }
     }
-    if unsafe_count > 0 {
+    if kept.iter().any(Option::is_some) {
         lines.push(Line::raw(""));
-        lines.push(Line::styled(
-            format!("{unsafe_count} worktree(s) have changes or unavailable status"),
-            Style::new().fg(Color::Red),
-        ));
         lines.push(Line::from(format!(
             "force: [{}]",
             if force { "x" } else { " " }
@@ -514,6 +530,8 @@ mod tests {
                 behind: Some(1),
                 upstream_gone: false,
                 merged: name.contains("done"),
+                new: false,
+                unique_commits: None,
             }),
         }
     }

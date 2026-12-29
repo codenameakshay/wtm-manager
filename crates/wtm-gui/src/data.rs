@@ -15,7 +15,6 @@ use std::thread;
 
 use wtm::commands::{add, open, prune, remove};
 use wtm::config::{self, Config};
-use wtm::gitcmd;
 use wtm::model::{WorktreeInfo, WorktreeStatus};
 use wtm::repo::{self, RepoContext};
 use wtm::setup::SetupEvent;
@@ -239,24 +238,25 @@ pub fn refresh_worktree_status(repo: &OpenRepo, row: &WorktreeInfo) -> Option<Wo
             .map(|c| c.id());
     }
 
-    let merged = if row.is_main {
-        false
-    } else if let Some(prev) = &row.status {
-        // Working-tree dirty changes do not change commit ancestry; if a
-        // previous status already computed `merged`, reuse it unless HEAD
-        // tip actually changed.
-        let head_unchanged = row
-            .head
-            .as_deref()
-            .zip(tip)
-            .is_some_and(|(h, oid)| oid.to_string().starts_with(h));
-        if head_unchanged {
-            prev.merged
-        } else {
-            compute_merged_for_tip(repo, &wt_repo, row.branch.as_deref(), tip)
+    // Editing files does not change what is merged. Judge again only when the
+    // tip or its upstream did.
+    let same_commit = row
+        .head
+        .as_deref()
+        .zip(tip)
+        .is_some_and(|(head, oid)| oid.to_string().starts_with(head));
+    let previous = row
+        .status
+        .as_ref()
+        .filter(|prev| same_commit && prev.upstream_gone == upstream_gone);
+    let (merged, new, unique_commits) = match (previous, tip) {
+        (Some(prev), _) => (prev.merged, prev.new, prev.unique_commits),
+        (None, Some(tip)) => {
+            let base = repo.default_base.as_deref();
+            let verdict = worktree::judge_one(&repo.ctx, row, tip, upstream_gone, base);
+            (verdict.merged, verdict.new, verdict.unique_commits)
         }
-    } else {
-        compute_merged_for_tip(repo, &wt_repo, row.branch.as_deref(), tip)
+        (None, None) => (false, false, None),
     };
 
     Some(WorktreeStatus {
@@ -266,56 +266,9 @@ pub fn refresh_worktree_status(repo: &OpenRepo, row: &WorktreeInfo) -> Option<Wo
         behind,
         upstream_gone,
         merged,
+        new,
+        unique_commits,
     })
-}
-
-fn compute_merged_for_tip(
-    repo: &OpenRepo,
-    wt_repo: &git2::Repository,
-    branch: Option<&str>,
-    tip: Option<git2::Oid>,
-) -> bool {
-    let Some(tip_oid) = tip else {
-        return false;
-    };
-    let Ok(main_repo) = repo.ctx.open_main() else {
-        return false;
-    };
-    let (base_oid, base_names) = if let Some(spec) = repo.default_base.as_deref() {
-        let Ok((oid, reference)) = worktree::resolve_base_commit(&main_repo, spec) else {
-            return false;
-        };
-        let mut names = vec![spec.to_string()];
-        if let Some(short) = reference.as_ref().and_then(|r| r.shorthand().ok()) {
-            if short != spec {
-                names.push(short.to_string());
-            }
-        }
-        (oid, names)
-    } else {
-        let Ok(head) = main_repo.head() else {
-            return false;
-        };
-        let Some(oid) = head.peel_to_commit().ok().map(|c| c.id()) else {
-            return false;
-        };
-        let mut names = Vec::new();
-        if head.is_branch() {
-            if let Ok(short) = head.shorthand() {
-                names.push(short.to_string());
-            }
-        }
-        (oid, names)
-    };
-
-    let is_base_itself = branch.is_some_and(|name| base_names.iter().any(|n| n == name));
-    if is_base_itself {
-        return false;
-    }
-    tip_oid == base_oid
-        || wt_repo
-            .graph_descendant_of(base_oid, tip_oid)
-            .unwrap_or(false)
 }
 
 /// Detail-pane data (recent commits, upstream, dirty count) for one worktree.
@@ -397,11 +350,29 @@ pub fn create_worktree_streaming(
     add::create_streaming(&repo.ctx, &repo.config, &request, sink).map_err(|e| e.to_string())
 }
 
-/// Remove a worktree through the safety-checked core (main worktree and
-/// dirty checks still apply). The GUI does not apply the CLI/TUI cwd
-/// guard: this process's working directory is not the user's shell.
-pub fn remove_worktree(repo: &OpenRepo, info: &WorktreeInfo, force: bool) -> Result<(), String> {
-    remove::remove_worktree(&repo.ctx, info, force, true).map_err(|e| e.to_string())
+/// Remove a worktree, and its branch when `with_branch`, through the
+/// safety-checked core: the main worktree, protected branches, uncommitted
+/// changes and commits that exist nowhere else are all refused there or here.
+/// The GUI does not apply the CLI/TUI cwd guard: this process's working
+/// directory is not the user's shell.
+pub fn remove_worktree(
+    repo: &OpenRepo,
+    info: &WorktreeInfo,
+    force: bool,
+    with_branch: bool,
+) -> Result<remove::Removed, wtm::error::Error> {
+    let protected = &repo.config.prune.protected_branches;
+    if let Some(branch) = info.branch.as_ref().filter(|_| with_branch) {
+        if protected.contains(branch) {
+            return Err(wtm::error::Error::ProtectedBranch(branch.clone()));
+        }
+    }
+    let options = remove::RemoveOptions {
+        force,
+        with_branch,
+        quiet: true,
+    };
+    remove::remove(&repo.ctx, &info.clone().into(), &options)
 }
 
 /// Which worktrees `prune` would sweep, given the repo's protected branches.
@@ -1035,23 +1006,6 @@ pub fn list_branches(repo: &OpenRepo) -> Result<Vec<BranchInfo>, String> {
     .filter_map(|info| info.branch)
     .collect();
     list_create_dialog_refs(repo, &checked_out, None).map(|r| r.branches)
-}
-
-/// Delete a local branch, refusing the repo's protected branches (mirrors
-/// `wtm prune`'s and `wtm rm --with-branch`'s safety rule).
-pub fn delete_branch(repo: &OpenRepo, branch: &str) -> Result<(), String> {
-    if repo
-        .config
-        .prune
-        .protected_branches
-        .iter()
-        .any(|p| p == branch)
-    {
-        return Err(format!(
-            "branch '{branch}' is protected and will not be touched"
-        ));
-    }
-    gitcmd::branch_delete(&repo.ctx.main_root, &[branch]).map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------

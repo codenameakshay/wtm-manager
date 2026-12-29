@@ -112,7 +112,6 @@ pub(crate) enum Overlay {
     ConfirmPrune {
         candidates: Vec<PruneCandidate>,
         force: bool,
-        unsafe_count: usize,
     },
     Create {
         branch: String,
@@ -370,11 +369,7 @@ impl App {
                 }
                 _ => Vec::new(),
             },
-            Overlay::ConfirmPrune {
-                candidates,
-                force,
-                unsafe_count,
-            } => match key.code {
+            Overlay::ConfirmPrune { candidates, force } => match key.code {
                 KeyCode::Esc | KeyCode::Char('n') => {
                     self.overlay = Overlay::None;
                     Vec::new()
@@ -384,11 +379,11 @@ impl App {
                     Vec::new()
                 }
                 KeyCode::Enter | KeyCode::Char('y') => {
-                    if *unsafe_count > 0 && !*force {
+                    if !*force && candidates.iter().all(|c| c.kept_because().is_some()) {
                         self.message = Some(Message {
-                            text: format!(
-                                "{unsafe_count} selected worktree(s) may be dirty — press f to toggle force"
-                            ),
+                            text:
+                                "every worktree here has work that would be lost — press f to force"
+                                    .to_string(),
                             error: true,
                         });
                         return Vec::new();
@@ -608,21 +603,9 @@ impl App {
                         error: false,
                     });
                 } else {
-                    let unsafe_count = candidates
-                        .iter()
-                        .filter(|candidate| {
-                            !candidate.info.is_missing
-                                && candidate
-                                    .info
-                                    .status
-                                    .as_ref()
-                                    .is_none_or(|status| status.dirty)
-                        })
-                        .count();
                     self.overlay = Overlay::ConfirmPrune {
                         candidates,
                         force: false,
-                        unsafe_count,
                     };
                 }
                 Vec::new()
@@ -778,6 +761,8 @@ mod tests {
             behind: Some(0),
             upstream_gone: false,
             merged,
+            new: false,
+            unique_commits: None,
         });
         i
     }
@@ -1217,15 +1202,10 @@ mod tests {
 
         app.status_loading = false;
         app.update(key(KeyCode::Char('p')));
-        let Overlay::ConfirmPrune {
-            unsafe_count,
-            force,
-            ..
-        } = &app.overlay
-        else {
+        let Overlay::ConfirmPrune { candidates, force } = &app.overlay else {
             panic!("expected prune confirmation");
         };
-        assert_eq!(*unsafe_count, 1);
+        assert!(candidates[0].kept_because().is_some());
         assert!(!force);
         assert!(app.update(key(KeyCode::Enter)).is_empty());
         app.update(key(KeyCode::Char('f')));

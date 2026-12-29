@@ -1816,6 +1816,8 @@ mod tests {
                 behind: None,
                 upstream_gone: false,
                 merged: false,
+                new: false,
+                unique_commits: None,
             }),
         }
     }

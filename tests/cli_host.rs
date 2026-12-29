@@ -264,6 +264,38 @@ fn host_rm_removes_worktree_and_branch() {
 }
 
 #[test]
+fn host_rm_with_branch_refuses_the_only_copy_of_a_commit() {
+    let repo = TestRepo::new();
+    let ssh = common::write_fake_ssh(repo.base());
+    wtm_posix(&repo).args(["add", "wip"]).assert().success();
+    let path = repo.default_worktree_path("wip");
+    repo.commit_file_in(&path, "wip.txt", "wip\n");
+    host_add(&repo, &ssh, "ubuntu@example.com", &[repo.base()]).success();
+    let rm = |flags: &[&str]| {
+        wtm_posix(&repo)
+            .env("WTM_SSH", &ssh)
+            .args(["host", "rm", "vps"])
+            .arg(posix(&path))
+            .arg("--with-branch")
+            .args(flags)
+            .assert()
+    };
+
+    rm(&[])
+        .failure()
+        .stderr(predicate::str::contains("exist nowhere else"));
+    // A repo config sends the request down another path on the host.
+    repo.write_repo_config("[prune]\nprotected_branches = [\"main\"]\n");
+    rm(&[])
+        .failure()
+        .stderr(predicate::str::contains("exist nowhere else"));
+    assert!(path.is_dir() && repo.branch_exists("wip"));
+
+    rm(&["--force"]).success();
+    assert!(!path.exists() && !repo.branch_exists("wip"));
+}
+
+#[test]
 fn host_rm_refuses_dirty_without_force() {
     let repo = TestRepo::new();
     let ssh = common::write_fake_ssh(repo.base());
@@ -409,6 +441,7 @@ fn host_prune_merged_dry_run_then_prune() {
         .success();
     let path_a = repo.default_worktree_path("feature-a");
     let path_b = repo.default_worktree_path("feature-b");
+    repo.commit_and_merge(&path_a);
     repo.commit_file_in(&path_b, "b.txt", "b");
 
     host_add(&repo, &ssh, "ubuntu@example.com", &[repo.base()]).success();
@@ -453,6 +486,8 @@ fn host_prune_respects_repo_protected_branches() {
     wtm_posix(&repo).args(["add", "drop"]).assert().success();
     let keep_path = repo.default_worktree_path("keep");
     let drop_path = repo.default_worktree_path("drop");
+    repo.commit_and_merge(&keep_path);
+    repo.commit_and_merge(&drop_path);
 
     repo.write_repo_config("[prune]\nprotected_branches = [\"main\", \"keep\"]\n");
 
@@ -677,6 +712,7 @@ fn host_prune_in_repo_scans_only_that_repo() {
         .assert()
         .success();
     let merged_path = repo.default_worktree_path("merged-br");
+    repo.commit_and_merge(&merged_path);
 
     // Another repo under the same host root has broken config; `--in` must ignore it.
     let other = repo.base().join("other-repo");
@@ -764,6 +800,10 @@ fn host_prune_multi_repo_batches_removal_into_one_ssh_round_trip() {
                 wip.to_str().unwrap(),
             ],
         );
+        for (path, branch) in [(&m1, format!("m1-{i}")), (&m2, format!("m2-{i}"))] {
+            repo.commit_file_in(path, &format!("{branch}.txt"), "work\n");
+            repo.git(&r, &["merge", "--no-ff", "-m", "merge", &branch]);
+        }
         repo.commit_file_in(&wip, "wip.txt", "wip\n");
         merged_paths.push(m1);
         merged_paths.push(m2);
@@ -855,6 +895,7 @@ fn host_prune_fails_cleanly_without_deleting_worktrees_when_remote_mktemp_fails(
         .assert()
         .success();
     let wt_path = repo.default_worktree_path("merged-safe");
+    repo.commit_and_merge(&wt_path);
     host_add(&repo, &ssh, "ubuntu@example.com", &[repo.base()]).success();
 
     let assert = wtm_posix(&repo)

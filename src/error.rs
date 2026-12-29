@@ -25,6 +25,13 @@ pub enum Error {
     #[error("worktree '{name}' at {path} has uncommitted changes (use --force to override)")]
     Dirty { name: String, path: PathBuf },
 
+    #[error("'{name}' has {commits} commit(s) that exist nowhere else (latest: {tip}); push them, or use --force to delete them")]
+    OnlyCopy {
+        name: String,
+        commits: usize,
+        tip: String,
+    },
+
     #[error("branch '{0}' is protected and will not be touched")]
     ProtectedBranch(String),
 

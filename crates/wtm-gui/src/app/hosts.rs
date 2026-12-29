@@ -408,98 +408,6 @@ fn remove_paths_optimistically(repos: &mut [RemoteRepo], removed: &HashSet<PathB
     remote::sort_by_size(repos);
 }
 
-/// Build a single batched POSIX shell script removing worktrees across one or
-/// more repositories in ONE SSH round trip, preserving every safety check
-/// (HEAD-verified branch delete, conditional `--force` for missing dirs, and
-/// `git worktree prune` per touched repo).
-fn batch_remove_script(items: &[(&Path, &PruneCandidate)], force: bool) -> String {
-    let mut args = vec![sh_quote(if force { "--force" } else { "" })];
-    let mut unique_repos: Vec<&Path> = Vec::new();
-    for (repo_path, cand) in items {
-        if !unique_repos.contains(repo_path) {
-            unique_repos.push(*repo_path);
-        }
-        let branch = if cand.delete_branch {
-            cand.info.branch.as_deref().unwrap_or("")
-        } else {
-            ""
-        };
-        args.push(sh_quote(&repo_path.to_string_lossy()));
-        args.push(sh_quote(&cand.info.path.to_string_lossy()));
-        args.push(sh_quote(branch));
-        args.push(sh_quote(if cand.info.is_missing { "1" } else { "0" }));
-        args.push(sh_quote(cand.info.head.as_deref().unwrap_or("")));
-    }
-
-    let prune_cmds: String = unique_repos
-        .iter()
-        .map(|repo| {
-            format!(
-                "git -C {} worktree prune >/dev/null 2>&1\n",
-                sh_quote(&repo.to_string_lossy())
-            )
-        })
-        .collect();
-
-    format!(
-        "echo\n\
-LC_ALL=C\n\
-GIT_OPTIONAL_LOCKS=0\n\
-export LC_ALL GIT_OPTIONAL_LOCKS\n\
-command -v git >/dev/null 2>&1 || {{ echo \"git is not installed on this host\" >&2; exit 1; }}\n\
-oneline() {{ printf '%s' \"$1\" | tr '\\t\\n' '  '; }}\n\
-set -- {args}\n\
-flag=$1; shift 1\n\
-cd / || exit 1\n\
-while [ $# -ge 5 ]; do\n\
-  repo=$1; path=$2; branch=$3; missing=$4; head=$5; shift 5\n\
-  f=$flag\n\
-  if [ \"$missing\" = 1 ] && [ ! -e \"$path\" ]; then f=--force; fi\n\
-  if out=$(git -C \"$repo\" worktree remove $f -- \"$path\" 2>&1); then\n\
-    note=\n\
-    if [ -n \"$branch\" ]; then\n\
-      tip=$(git -C \"$repo\" rev-parse -q --verify \"refs/heads/$branch\" 2>/dev/null)\n\
-      case $tip in\n\
-        \"$head\"?*) same=$head ;;\n\
-        *) same= ;;\n\
-      esac\n\
-      if [ -z \"$same\" ]; then\n\
-        note=\"worktree removed, but branch $branch was kept: it changed since the scan\"\n\
-      elif ! out=$(git -C \"$repo\" branch -D -- \"$branch\" 2>&1); then\n\
-        note=\"worktree removed, but branch $branch was kept: $out\"\n\
-      fi\n\
-    fi\n\
-    printf 'OK\\t%s\\t%s\\n' \"$(oneline \"$note\")\" \"$path\"\n\
-  else\n\
-    printf 'ERR\\t%s\\t%s\\n' \"$(oneline \"$out\")\" \"$path\"\n\
-  fi\n\
-done\n\
-{prune_cmds}\
-exit 0\n",
-        args = args.join(" ")
-    )
-}
-
-fn parse_batch_remove(output: &str) -> Vec<RemoveOutcome> {
-    output
-        .lines()
-        .filter_map(|line| {
-            let mut f = line.splitn(3, '\t');
-            let removed = match f.next()? {
-                "OK" => true,
-                "ERR" => false,
-                _ => return None,
-            };
-            let message = f.next()?.trim();
-            Some(RemoveOutcome {
-                path: PathBuf::from(f.next()?),
-                removed,
-                message: (!message.is_empty()).then(|| message.to_string()),
-            })
-        })
-        .collect()
-}
-
 /// A rescan's unsized pass would otherwise re-sort every repository by path
 /// while sizes are being probed; keep the previous sizes until fresh ones land.
 fn carry_sizes(repos: &mut [RemoteRepo], previous: &[RemoteRepo]) {
@@ -555,16 +463,25 @@ fn remove_groups(host: &Host, groups: &[RemovalGroup], force: bool) -> HostRemov
         return report;
     }
 
-    let script_items: Vec<(&Path, &PruneCandidate)> =
-        linked_items.iter().map(|(r, c, _)| (*r, *c)).collect();
-    let output = match run_ssh_script(host, &batch_remove_script(&script_items, force)) {
-        Ok(out) => out,
+    let batches: Vec<(&Path, Vec<PruneCandidate>)> = groups
+        .iter()
+        .map(|(repo, entries)| {
+            let linked = entries.iter().map(|(cand, _)| cand);
+            (
+                repo.as_path(),
+                linked.filter(|c| !c.info.is_main).cloned().collect(),
+            )
+        })
+        .collect();
+    let batches: Vec<(&Path, &[PruneCandidate])> =
+        batches.iter().map(|(r, c)| (*r, c.as_slice())).collect();
+    let reported: Vec<RemoveOutcome> = match remote::remove_worktrees_batch(host, &batches, force) {
+        Ok(outcomes) => outcomes.into_iter().flatten().collect(),
         Err(e) => {
-            report.failures.push(e);
+            report.failures.push(e.to_string());
             return report;
         }
     };
-    let reported = parse_batch_remove(&output);
 
     for (_, cand, size) in linked_items {
         let outcome = reported
@@ -1639,9 +1556,15 @@ impl WtmApp {
             .unwrap_or_default();
         let candidates = || state.groups.iter().flat_map(|(_, entries)| entries);
         let count = candidates().count();
-        let has_dirty = candidates()
-            .any(|(c, _)| !c.info.is_missing && c.info.status.as_ref().is_some_and(|s| s.dirty));
-        let freed: u64 = candidates().filter_map(|(_, size)| *size).sum();
+        let any_at_risk = candidates().any(|(c, _)| c.kept_because().is_some());
+        let force = state.force;
+        let going = candidates()
+            .filter(|(c, _)| force || c.kept_because().is_none())
+            .count();
+        let freed: u64 = candidates()
+            .filter(|(c, _)| force || c.kept_because().is_none())
+            .filter_map(|(_, size)| *size)
+            .sum();
 
         let (title, subtitle, confirm_label) = match state.kind {
             ConfirmKind::Remove => ("Remove Worktrees", format!("on {host_name}"), "Remove"),
@@ -1676,16 +1599,16 @@ impl WtmApp {
                     )),
             );
 
-        if has_dirty {
+        if any_at_risk {
             body = body
                 .child(uncommitted_changes_warning(
-                    "Some have uncommitted changes. Without Force, git keeps those.",
+                    "Some have work that would be lost. Without Force, those are kept.",
                     theme,
                 ))
                 .child(
                     dialogs::render_toggle(
                         "host-confirm-force",
-                        "Force (discard uncommitted changes)",
+                        "Force (lose uncommitted changes and unpushed commits)",
                         state.force,
                         false,
                         theme,
@@ -1713,7 +1636,7 @@ impl WtmApp {
                             .into_any_element(),
                     )
                     .chain(entries.iter().map(move |(c, _)| {
-                        dialogs::render_candidate_row(c, theme).into_any_element()
+                        dialogs::render_candidate_row(c, force, theme).into_any_element()
                     }))
                 })),
         );
@@ -1726,7 +1649,7 @@ impl WtmApp {
                     .child(format!("Frees about {}.", remote::format_size(freed))),
             );
         }
-        body = body.child(destructive_count_line(count, "remove", theme));
+        body = body.child(destructive_count_line(going, "remove", theme));
         if busy {
             body = body.child(
                 div()
@@ -1801,6 +1724,8 @@ mod tests {
                     behind: None,
                     upstream_gone: false,
                     merged: false,
+                    new: false,
+                    unique_commits: None,
                 }),
             },
             size_bytes,

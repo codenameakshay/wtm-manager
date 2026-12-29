@@ -123,6 +123,42 @@ fn remove_worktree_core(
     parallel_subdirs: bool,
     cleanup_empty_worktrees_dir: bool,
 ) -> Result<Option<JoinHandle<()>>> {
+    let reaper = remove_worktree_tree(
+        ctx,
+        target,
+        force,
+        dirty_already_checked,
+        async_reap,
+        parallel_subdirs,
+        cleanup_empty_worktrees_dir,
+    )?;
+    remove_empty_branch_dirs(target);
+    Ok(reaper)
+}
+
+/// The worktree of `feature/login` usually sits in a `feature` directory made
+/// just for it. Remove those directories once they are empty, and never the
+/// one that holds all worktrees.
+fn remove_empty_branch_dirs(target: &RemoveTarget<'_>) {
+    let name = Path::new(target.display_name);
+    if !target.path.ends_with(name) || target.path.exists() {
+        return;
+    }
+    if let Some(root) = target.path.ancestors().nth(name.components().count()) {
+        prune_empty_parents(target.path, root);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn remove_worktree_tree(
+    ctx: &RepoContext,
+    target: &RemoveTarget<'_>,
+    force: bool,
+    dirty_already_checked: bool,
+    async_reap: bool,
+    parallel_subdirs: bool,
+    cleanup_empty_worktrees_dir: bool,
+) -> Result<Option<JoinHandle<()>>> {
     if crate::platform::is_foreign_path(target.path) {
         return Err(Error::Other(format!(
             "cannot remove worktree '{}': it was {} ({}); remove it there",
@@ -341,18 +377,6 @@ enum PathState {
     Missing,
 }
 
-/// Delete a single local branch natively (with `gitcmd` fallback when hooks or
-/// reftable require it).
-pub(crate) fn delete_branch_native(git_dir: &Path, main_root: &Path, branch: &str) -> Result<()> {
-    if let Some(failure) = delete_branches_native(git_dir, main_root, &[branch])
-        .into_iter()
-        .next()
-    {
-        return Err(failure.error);
-    }
-    Ok(())
-}
-
 /// Delete a batch of local branches through a single bare `git2::Repository`
 /// handle, attributing failures per branch and removing matching
 /// `[branch "<name>"]` sections from `<git_dir>/config`.
@@ -446,7 +470,14 @@ pub(crate) fn delete_branches_native(
 ///
 /// Respects locked entries and valid linked worktrees. Falls back to
 /// `gitcmd::worktree_prune` whenever `gc.worktreePruneExpire` is configured.
-pub(crate) fn worktree_prune_native(git_dir: &Path, main_root: &Path) -> Result<()> {
+///
+/// `keep` names entries that must stay although their directory is gone,
+/// because they hold the only copy of some commits.
+pub(crate) fn worktree_prune_native(
+    git_dir: &Path,
+    main_root: &Path,
+    keep: &HashSet<String>,
+) -> Result<()> {
     let worktrees_dir = git_dir.join("worktrees");
     let entries = match fs::read_dir(&worktrees_dir) {
         Ok(rd) => rd,
@@ -454,7 +485,16 @@ pub(crate) fn worktree_prune_native(git_dir: &Path, main_root: &Path) -> Result<
         Err(_) => return gitcmd::worktree_prune(main_root),
     };
 
+    let must_stay = |entry: &fs::DirEntry| {
+        entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| keep.contains(name))
+    };
     let entry_is_foreign = |entry: &fs::DirEntry| {
+        if must_stay(entry) {
+            return true;
+        }
         let entry_path = entry.path();
         fs::read_to_string(entry_path.join("gitdir")).is_ok_and(|raw| {
             crate::repo::parse_worktree_gitdir(&entry_path, &raw)
@@ -481,7 +521,7 @@ pub(crate) fn worktree_prune_native(git_dir: &Path, main_root: &Path) -> Result<
     }
 
     // `git worktree prune` would drop unlocked entries that only another system
-    // can see, so track whether any exist during the single pass below instead
+    // can see, and the ones in `keep`, so track whether any exist during the single pass below instead
     // of re-reading every `gitdir` up front.
     let mut has_foreign = false;
 
@@ -498,6 +538,11 @@ pub(crate) fn worktree_prune_native(git_dir: &Path, main_root: &Path) -> Result<
         if !ft.is_dir() {
             // Non-directory files directly inside `.git/worktrees/` are pruned by git.
             to_prune.push((entry_path, false));
+            continue;
+        }
+
+        if must_stay(entry) {
+            has_foreign = true;
             continue;
         }
 
@@ -2196,7 +2241,7 @@ mod tests {
         fs::remove_dir_all(&wt_locked_missing).unwrap();
 
         let ctx = repo_ctx(&main);
-        worktree_prune_native(&ctx.git_dir, &ctx.main_root).unwrap();
+        worktree_prune_native(&ctx.git_dir, &ctx.main_root, &HashSet::new()).unwrap();
 
         assert!(main.join(".git/worktrees/wt-valid").is_dir());
         assert!(!main.join(".git/worktrees/wt-stale").exists());
@@ -2211,7 +2256,7 @@ mod tests {
             &["worktree", "unlock", wt_locked_missing.to_str().unwrap()],
         );
         fs::remove_dir_all(&wt_valid).unwrap();
-        worktree_prune_native(&ctx.git_dir, &ctx.main_root).unwrap();
+        worktree_prune_native(&ctx.git_dir, &ctx.main_root, &HashSet::new()).unwrap();
         assert!(
             !main.join(".git/worktrees").exists(),
             "empty .git/worktrees directory should be removed"
@@ -2587,7 +2632,7 @@ mod tests {
         fs::write(main.join(".git/worktrees/stray-file"), "junk\n").unwrap();
 
         let ctx = repo_ctx(&main);
-        worktree_prune_native(&ctx.git_dir, &ctx.main_root).unwrap();
+        worktree_prune_native(&ctx.git_dir, &ctx.main_root, &HashSet::new()).unwrap();
         assert!(
             admin.join("HEAD").is_file(),
             "foreign entry must survive even when to_prune is non-empty and pruneExpire is set"

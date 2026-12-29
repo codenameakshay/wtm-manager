@@ -5,11 +5,13 @@
 //! execution (`execute`) are shared with the TUI and GUI, which show the same
 //! would-prune list in a confirm modal before acting.
 
-use std::collections::HashSet;
+use serde::Serialize;
 
+use super::remove::DeletedBranch;
 use crate::cli::{GlobalArgs, PruneArgs};
 use crate::error::{Error, Result};
 use crate::gitfast::remove::{self as fast_remove, RemoveTarget};
+use crate::landing::Guard;
 use crate::model::WorktreeInfo;
 use crate::repo::RepoContext;
 use crate::worktree::{self, ListOptions};
@@ -26,13 +28,55 @@ pub struct PruneCandidate {
     pub delete_branch: bool,
 }
 
-/// What [`execute`] did: how many worktrees were removed, and which were
-/// skipped because they were dirty (and `force` was off).
+impl PruneCandidate {
+    /// Why pruning would leave this one alone without `force`, as far as the
+    /// listing knows. [`execute`] checks again before it deletes anything.
+    pub fn kept_because(&self) -> Option<String> {
+        if self.info.is_missing {
+            return None;
+        }
+        let Some(status) = &self.info.status else {
+            return Some("its status is unavailable".to_string());
+        };
+        if status.dirty {
+            return Some("uncommitted changes".to_string());
+        }
+        let loses_commits = self.delete_branch || self.info.branch.is_none();
+        match status.unique_commits {
+            Some(commits) if commits > 0 && loses_commits => Some(only_here(commits)),
+            None if loses_commits && !status.merged && !status.new => {
+                Some("its commits could not be checked".to_string())
+            }
+            _ => None,
+        }
+    }
+}
+
+fn only_here(commits: usize) -> String {
+    match commits {
+        1 => "1 commit exists nowhere else".to_string(),
+        n => format!("{n} commits exist nowhere else"),
+    }
+}
+
+/// A worktree that prune left alone to protect work, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Kept {
+    pub name: String,
+    pub reason: String,
+}
+
+/// What [`execute`] did.
+#[derive(Debug, Default)]
 pub struct PruneReport {
     /// How many worktrees were actually removed.
     pub removed: usize,
     /// Display names skipped because they were dirty and `force` was off.
     pub skipped: Vec<String>,
+    /// Left alone because removing them would lose commits (`force` was off).
+    pub kept: Vec<Kept>,
+    /// Every branch that was deleted, with the commit to restore it from.
+    pub deleted_branches: Vec<DeletedBranch>,
     /// One message per worktree that failed to prune, naming the worktree.
     pub failures: Vec<String>,
 }
@@ -75,46 +119,90 @@ pub fn run(args: &PruneArgs, global: &GlobalArgs) -> Result<()> {
         }
     }
 
-    let candidate_names: Vec<String> = candidates
-        .iter()
-        .map(|c| c.info.display_name().to_string())
-        .collect();
-
-    if args.json {
-        return run_json(&ctx, args, &candidates, candidate_names);
+    let mut kept: Vec<Kept> = Vec::new();
+    if args.merged {
+        kept.extend(
+            items
+                .iter()
+                .filter(|info| info.status.as_ref().is_some_and(|s| s.new))
+                .filter(|info| !candidates.iter().any(|c| c.info.path == info.path))
+                .map(|info| Kept {
+                    name: info.display_name().to_string(),
+                    reason: "new, it has no commits of its own yet".to_string(),
+                }),
+        );
+    }
+    let losses = losses(&ctx, &candidates);
+    let mut plan = Vec::with_capacity(candidates.len());
+    let mut notes = Vec::with_capacity(candidates.len());
+    for (candidate, loss) in candidates.into_iter().zip(losses) {
+        let note = match (loss.reason, args.force) {
+            (Some(reason), false) => {
+                kept.push(Kept {
+                    name: candidate.info.display_name().to_string(),
+                    reason,
+                });
+                continue;
+            }
+            (Some(reason), true) => format!(" (will be lost: {reason})"),
+            (None, _) => String::new(),
+        };
+        plan.push(candidate);
+        notes.push(note);
     }
 
-    if candidates.is_empty() {
+    if args.json {
+        return run_json(&ctx, args, &plan, kept);
+    }
+
+    if !global.quiet {
+        for Kept { name, reason } in &kept {
+            eprintln!("keeping '{name}': {reason}");
+        }
+    }
+
+    if plan.is_empty() {
         if !global.quiet {
             eprintln!("nothing to prune");
         }
         // Still tidy the worktree registry.
         if !args.dry_run {
-            fast_remove::worktree_prune_native(&ctx.git_dir, &ctx.main_root)?;
+            tidy_registry(&ctx)?;
         }
         return Ok(());
     }
 
+    let describe = |c: &PruneCandidate, note: &str| {
+        format!(
+            "  {} ({}) [{}]{}{note}",
+            c.info.display_name(),
+            c.info.path.display(),
+            c.reasons.join(", "),
+            if c.delete_branch {
+                " + delete branch"
+            } else {
+                ""
+            }
+        )
+    };
     if args.dry_run {
-        println!("Would prune {} worktree(s):", candidates.len());
-        for c in &candidates {
-            println!(
-                "  {} ({}) [{}]{}",
-                c.info.display_name(),
-                c.info.path.display(),
-                c.reasons.join(", "),
-                if c.delete_branch {
-                    " + delete branch"
-                } else {
-                    ""
-                }
-            );
+        println!("Would prune {} worktree(s):", plan.len());
+        for (candidate, note) in plan.iter().zip(&notes) {
+            println!("{}", describe(candidate, note));
         }
         println!("Would run `git worktree prune`.");
         return Ok(());
     }
 
-    let report = execute(&ctx, &candidates, args.force, true, &|_| {});
+    if !args.yes && super::can_ask() {
+        eprintln!("About to remove {} worktree(s):", plan.len());
+        for (candidate, note) in plan.iter().zip(&notes) {
+            eprintln!("{}", describe(candidate, note));
+        }
+        super::confirm("Remove them?")?;
+    }
+
+    let report = execute(&ctx, &plan, args.force, true, &|_| {});
     if !global.quiet {
         eprintln!("pruned {} worktree(s)", report.removed);
     }
@@ -131,35 +219,20 @@ pub fn run(args: &PruneArgs, global: &GlobalArgs) -> Result<()> {
 fn run_json(
     ctx: &RepoContext,
     args: &PruneArgs,
-    candidates: &[PruneCandidate],
-    candidate_names: Vec<String>,
+    plan: &[PruneCandidate],
+    mut kept: Vec<Kept>,
 ) -> Result<()> {
-    if args.dry_run {
-        crate::output::print_json(&serde_json::json!({
-            "ok": true,
-            "action": "prune",
-            "removed": 0,
-            "skipped": [],
-            "failures": [],
-            "candidates": candidate_names,
-        }));
-        return Ok(());
-    }
+    let candidate_names: Vec<&str> = plan.iter().map(|c| c.info.display_name()).collect();
+    let mut report = if args.dry_run {
+        PruneReport::default()
+    } else if plan.is_empty() {
+        tidy_registry(ctx)?;
+        PruneReport::default()
+    } else {
+        execute(ctx, plan, args.force, false, &|_| {})
+    };
+    kept.append(&mut report.kept);
 
-    if candidates.is_empty() {
-        fast_remove::worktree_prune_native(&ctx.git_dir, &ctx.main_root)?;
-        crate::output::print_json(&serde_json::json!({
-            "ok": true,
-            "action": "prune",
-            "removed": 0,
-            "skipped": [],
-            "failures": [],
-            "candidates": candidate_names,
-        }));
-        return Ok(());
-    }
-
-    let report = execute(ctx, candidates, args.force, false, &|_| {});
     let ok = report.failures.is_empty();
     crate::output::print_json(&serde_json::json!({
         "ok": ok,
@@ -168,6 +241,8 @@ fn run_json(
         "skipped": report.skipped,
         "failures": report.failures,
         "candidates": candidate_names,
+        "kept": kept,
+        "deleted_branches": report.deleted_branches,
     }));
     if !ok {
         return Err(Error::Other(format!(
@@ -177,6 +252,70 @@ fn run_json(
         )));
     }
     Ok(())
+}
+
+/// What removing a candidate would lose, read from the repository right now.
+#[derive(Debug, Clone, Default)]
+struct Loss {
+    /// `Some` when commits would be lost, or when that could not be checked.
+    reason: Option<String>,
+    /// The commit the candidate's branch is on, when it is to be deleted.
+    branch_tip: Option<git2::Oid>,
+}
+
+fn losses(ctx: &RepoContext, candidates: &[PruneCandidate]) -> Vec<Loss> {
+    let mut guard: Option<Guard> = None;
+    candidates
+        .iter()
+        .map(|c| {
+            let branch = c.info.branch.as_deref().filter(|_| c.delete_branch);
+            if branch.is_none() && c.info.branch.is_some() {
+                return Loss::default(); // The branch stays, and so do its commits.
+            }
+            let mut check = || -> Result<Loss> {
+                let guard = match &mut guard {
+                    Some(guard) => guard,
+                    None => guard.insert(Guard::open(ctx)?),
+                };
+                let tip = match branch {
+                    Some(branch) => guard.branch_tip(branch)?,
+                    None => guard.detached_tip(&c.info.name)?,
+                };
+                let commits = guard.commits_lost(tip, branch)?;
+                Ok(Loss {
+                    reason: (commits > 0)
+                        .then(|| format!("{} ({})", only_here(commits), guard.describe(tip))),
+                    branch_tip: branch.map(|_| tip),
+                })
+            };
+            check().unwrap_or_else(|error| Loss {
+                reason: Some(format!("could not check its commits: {error}")),
+                branch_tip: None,
+            })
+        })
+        .collect()
+}
+
+/// `git worktree prune`, except that it keeps the entry of a detached worktree
+/// whose folder is gone while that entry is all that still points at some
+/// commits.
+fn tidy_registry(ctx: &RepoContext) -> Result<()> {
+    let stale: Vec<PruneCandidate> = worktree::list(ctx, &ListOptions::default())?
+        .into_iter()
+        .filter(|info| info.branch.is_none() && (info.is_missing || info.is_prunable))
+        .map(|info| PruneCandidate {
+            info,
+            reasons: Vec::new(),
+            delete_branch: false,
+        })
+        .collect();
+    let keep = stale
+        .iter()
+        .zip(losses(ctx, &stale))
+        .filter(|(_, loss)| loss.reason.is_some())
+        .map(|(c, _)| c.info.name.clone())
+        .collect();
+    fast_remove::worktree_prune_native(&ctx.git_dir, &ctx.main_root, &keep)
 }
 
 /// Select prune candidates from a listing: never the main worktree, never a
@@ -218,7 +357,7 @@ pub fn candidates(
         if is_merged {
             reasons.push("merged");
         }
-        let is_gone = gone && status.is_some_and(|s| s.upstream_gone);
+        let is_gone = gone && status.is_some_and(|s| s.upstream_gone && !s.new);
         if is_gone {
             reasons.push("gone");
         }
@@ -278,8 +417,8 @@ pub fn exclude_cwd(candidates: Vec<PruneCandidate>) -> (Vec<PruneCandidate>, Vec
         .partition(|c| !super::remove::contains_cwd(&c.info.path))
 }
 
-/// Remove every candidate (skipping dirty ones unless `force`, exactly like
-/// `remove`), delete branches where flagged, and finish by pruning the
+/// Remove every candidate (skipping dirty ones, and ones whose removal would
+/// lose commits, unless `force`, exactly like `remove`), delete branches where flagged, and finish by pruning the
 /// worktree registry. `announce` prints the CLI's per-item stdout lines
 /// and skip warnings; the TUI, GUI, and `--json` mode pass false and report
 /// via the returned [`PruneReport`]. `progress` is called after each candidate
@@ -296,73 +435,77 @@ pub fn execute(
     announce: bool,
     progress: &(dyn Fn(usize) + Sync),
 ) -> PruneReport {
-    let done = std::sync::atomic::AtomicUsize::new(0);
-    let step = |candidate: &PruneCandidate| -> Outcome {
-        let outcome = remove_one(ctx, candidate, force, announce);
-        progress(done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1);
-        outcome
-    };
-    let mut outcomes: Vec<Outcome> = candidates.par_iter().map(step).collect();
+    let losses = losses(ctx, candidates);
+    let mut report = PruneReport::default();
+    let mut going: Vec<(&PruneCandidate, Option<git2::Oid>)> = Vec::new();
+    for (candidate, loss) in candidates.iter().zip(losses) {
+        match loss.reason {
+            Some(reason) if !force => {
+                let name = candidate.info.display_name().to_string();
+                if announce {
+                    eprintln!("keeping '{name}': {reason}");
+                }
+                report.kept.push(Kept { name, reason });
+            }
+            _ => going.push((candidate, loss.branch_tip)),
+        }
+    }
 
-    for (candidate, outcome) in candidates.iter().zip(outcomes.iter_mut()) {
+    let done = std::sync::atomic::AtomicUsize::new(report.kept.len());
+    let mut outcomes: Vec<Outcome> = going
+        .par_iter()
+        .map(|(candidate, _)| {
+            let outcome = remove_one(ctx, candidate, force, announce);
+            progress(done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1);
+            outcome
+        })
+        .collect();
+
+    for ((candidate, _), outcome) in going.iter().zip(outcomes.iter_mut()) {
         if matches!(outcome, Outcome::Failed(_)) {
             *outcome = remove_one(ctx, candidate, force, announce);
         }
     }
 
-    let mut removed = 0usize;
-    let mut skipped = Vec::new();
-    let mut failures = Vec::new();
-    let mut branches: Vec<&str> = Vec::new();
-    for (candidate, outcome) in candidates.iter().zip(outcomes) {
+    let mut branches: Vec<(&str, git2::Oid)> = Vec::new();
+    for ((candidate, tip), outcome) in going.into_iter().zip(outcomes) {
         match outcome {
             Outcome::Removed => {
-                removed += 1;
-                if candidate.delete_branch {
-                    branches.extend(candidate.info.branch.as_deref());
-                }
+                report.removed += 1;
+                branches.extend(candidate.info.branch.as_deref().zip(tip));
             }
-            Outcome::Skipped => skipped.push(candidate.info.display_name().to_string()),
+            Outcome::Skipped => report
+                .skipped
+                .push(candidate.info.display_name().to_string()),
             Outcome::Failed(failure) => {
                 if announce {
                     eprintln!("warning: failed to prune {failure}");
                 }
-                failures.push(failure);
+                report.failures.push(failure);
             }
         }
     }
 
-    let mut failed_branches: HashSet<String> = HashSet::new();
-    if !branches.is_empty() {
-        for f in fast_remove::delete_branches_native(&ctx.git_dir, &ctx.main_root, &branches) {
-            let failure = format!("delete branch '{}': {}", f.branch, f.error);
-            if announce {
-                eprintln!("warning: {failure}");
-            }
-            failed_branches.insert(f.branch);
-            failures.push(failure);
-        }
-    }
-    if announce {
-        for branch in &branches {
-            if !failed_branches.contains(*branch) {
-                println!("Deleted branch '{branch}'");
-            }
-        }
-    }
-
-    if let Err(error) = fast_remove::worktree_prune_native(&ctx.git_dir, &ctx.main_root) {
-        let failure = format!("final git worktree prune: {error}");
+    let mut fail = |failure: String| {
         if announce {
             eprintln!("warning: {failure}");
         }
-        failures.push(failure);
+        report.failures.push(failure);
+    };
+    let (deleted, failed) = super::remove::delete_branches_at(ctx, &branches);
+    for (branch, error) in failed {
+        fail(format!("delete branch '{branch}': {error}"));
     }
-    PruneReport {
-        removed,
-        skipped,
-        failures,
+    if let Err(error) = tidy_registry(ctx) {
+        fail(format!("final git worktree prune: {error}"));
     }
+    if announce {
+        for branch in &deleted {
+            println!("Deleted branch {branch}");
+        }
+    }
+    report.deleted_branches = deleted;
+    report
 }
 
 enum Outcome {
@@ -448,6 +591,8 @@ mod tests {
                     behind: None,
                     upstream_gone: false,
                     merged: false,
+                    new: false,
+                    unique_commits: None,
                 }),
             },
             reasons: vec!["prunable"],
@@ -527,6 +672,7 @@ mod tests {
 
         let mut paths = Vec::with_capacity(N);
         for i in 0..N {
+            crate::testgit::commit_file(&main, &format!("{i}.txt"));
             let path = temp.path().join(format!("wt{i}"));
             git(
                 &main,
@@ -539,6 +685,7 @@ mod tests {
                     "main",
                 ],
             );
+            crate::testgit::commit_and_merge(&main, &path, &format!("feat{i}.txt"));
             paths.push(path);
         }
 
@@ -550,8 +697,6 @@ mod tests {
             },
         )
         .unwrap();
-        // Every branch shares main's tip (no commit of its own), so all N
-        // are merged candidates.
         let cands = candidates(&items, &[], true, false, false, false);
         assert_eq!(cands.len(), N);
 

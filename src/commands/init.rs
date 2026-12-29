@@ -9,7 +9,7 @@ use crate::error::{Error, Result};
 ///
 /// Commands that never request a directory change bypass temp-file creation
 /// completely (zero `mktemp`/`rm` forks). Commands that can write
-/// `$WTM_CD_FILE` (`switch`, `add`, `tui`, bare `wtm`, or anything
+/// `$WTM_CD_FILE` (`switch`, `add`, `remove`, `tui`, bare `wtm`, or anything
 /// unrecognized) create a temp file, export its path as `$WTM_CD_FILE`, and
 /// `cd` into whatever path the binary wrote there via the shell's built-in
 /// `$(<file)` read (zero `cat` fork).
@@ -29,7 +29,7 @@ const WRAPPER: &str = r#"wtm() {
     esac
   done
   case "$_wtm_cmd" in
-    list|ls|path|remove|rm|prune|clean|fetch|host|config|open|app|gui|init|completions|help|-h|--help|-V|--version)
+    list|ls|path|prune|clean|fetch|host|config|open|app|gui|init|completions|help|-h|--help|-V|--version)
       command wtm "$@"
       return $?
       ;;
@@ -92,7 +92,7 @@ const POWERSHELL_WRAPPER: &str = r#"function wtm {
     if ($wtmArg -cin '-h', '--help', '-V', '--version' -or -not $wtmArg.StartsWith('-')) { $wtmCmd = $wtmArg }
     break
   }
-  if ($wtmCmd -cin 'list', 'ls', 'path', 'remove', 'rm', 'prune', 'clean', 'fetch', 'host', 'config', 'open', 'app', 'gui', 'init', 'completions', 'help', '-h', '--help', '-V', '--version') {
+  if ($wtmCmd -cin 'list', 'ls', 'path', 'prune', 'clean', 'fetch', 'host', 'config', 'open', 'app', 'gui', 'init', 'completions', 'help', '-h', '--help', '-V', '--version') {
     & $wtmExe @args
     return
   }
