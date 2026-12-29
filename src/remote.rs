@@ -426,6 +426,34 @@ pub(crate) struct TargetedRemove {
     pub message: Option<String>,
 }
 
+/// Re-read the protected branches for `repo_paths` on `host` (merging the
+/// local global config with each repository's `.worktree.toml` and
+/// `.worktree.local.toml` on the host) in one lightweight ssh round trip.
+/// Used before executing a confirmed removal so config changes made while
+/// the confirmation was open take effect.
+pub fn read_protected_branches(
+    host: &Host,
+    repo_paths: &[&Path],
+) -> Result<HashMap<PathBuf, std::result::Result<Vec<String>, String>>> {
+    if repo_paths.is_empty() {
+        return Ok(HashMap::new());
+    }
+    config::load_global().require_protected_branches()?;
+    let args: Vec<String> = repo_paths
+        .iter()
+        .map(|p| sh_quote(&p.to_string_lossy()))
+        .collect();
+    let script = format!(
+        "{SCRIPT_PRELUDE}set -- {}\nfor repo in \"$@\"; do\n  printf 'R\\t%s\\n' \"$repo\"\n  config_files \"$repo\"\ndone\n",
+        args.join(" ")
+    );
+    let output = run_script(host, &script)?;
+    Ok(resolve_scanned_repos(parse_scan(&output))
+        .into_iter()
+        .map(|repo| (repo.path, repo.protected_branches))
+        .collect())
+}
+
 /// Remove a single worktree at `path` on `host` without running a full-VPS
 /// scan. Probes `path` directly via `git rev-parse --git-common-dir
 /// --show-toplevel`, enforces main-worktree and `protected_branches` rules
@@ -443,9 +471,9 @@ pub(crate) fn remove_worktree_targeted(
             path.display()
         )));
     }
+    let config = config::load_global();
+    config.require_protected_branches()?;
     let global_protected = if with_branch {
-        let config = config::load_global();
-        config.require_protected_branches()?;
         config.prune.protected_branches
     } else {
         Vec::new()
@@ -557,9 +585,10 @@ fn remove_resolved_worktree(
             action: "remove".to_string(),
         });
     }
+    let protected = known_protected(protected_branches)?;
     let branch = worktree.info.branch.clone();
     if let Some(b) = branch.as_deref().filter(|_| with_branch) {
-        if known_protected(protected_branches)?.iter().any(|p| p == b) {
+        if protected.iter().any(|p| p == b) {
             return Err(Error::ProtectedBranch(b.to_string()));
         }
     }
@@ -1693,8 +1722,9 @@ fn remove_script(repo_path: &Path, targets: &[&PruneCandidate], force: bool) -> 
 /// - `MAIN` — target is the main worktree.
 /// - `PROTECTED<TAB>branch` — `--with-branch` requested on a globally protected
 ///   branch in a repo without `.worktree*.toml`.
-/// - `NEED_CONFIG` followed by `R`/`F`/`T`/`W` records — `--with-branch`
-///   requested in a repo that has `.worktree.toml` or `.worktree.local.toml`.
+/// - `NEED_CONFIG` followed by `R`/`F`/`T`/`W` records — the repo has
+///   `.worktree.toml` or `.worktree.local.toml`, so Rust must validate them
+///   before deleting anything.
 /// - `OK<TAB>note<TAB>branch<TAB>path` — removed in one round trip.
 /// - `ERR<TAB>message<TAB>branch<TAB>path` — `git worktree remove` failed.
 const TARGETED_RM_BODY: &str = r#"target=$1; flag=$2; with_branch=$3; shift 3
@@ -1752,16 +1782,16 @@ if [ "$f_main" = 1 ]; then
   printf 'MAIN\n'
   exit 0
 fi
+if [ -e "$repo/.worktree.toml" ] || [ -e "$repo/.worktree.local.toml" ]; then
+  printf 'NEED_CONFIG\n'
+  printf 'R\t%s\n' "$repo"
+  config_files "$repo"
+  if [ -n "$f_lockr" ]; then f_lockr=$(oneline "$f_lockr"); fi
+  printf 'W\t0\t0\t%s\t%s\t%s\t%s\t\t\t\t\t0\t0\t\t%s\t%s\n' \
+    "$f_locked" "$f_prunable" "$f_branch" "$f_head" "$f_lockr" "$f_wt"
+  exit 0
+fi
 if [ "$with_branch" = 1 ] && [ -n "$f_branch" ]; then
-  if [ -e "$repo/.worktree.toml" ] || [ -e "$repo/.worktree.local.toml" ]; then
-    printf 'NEED_CONFIG\n'
-    printf 'R\t%s\n' "$repo"
-    config_files "$repo"
-    if [ -n "$f_lockr" ]; then f_lockr=$(oneline "$f_lockr"); fi
-    printf 'W\t0\t0\t%s\t%s\t%s\t%s\t\t\t\t\t0\t0\t\t%s\t%s\n' \
-      "$f_locked" "$f_prunable" "$f_branch" "$f_head" "$f_lockr" "$f_wt"
-    exit 0
-  fi
   for p in "$@"; do
     if [ "$f_branch" = "$p" ]; then
       printf 'PROTECTED\t%s\n' "$f_branch"
@@ -2753,8 +2783,23 @@ mod tests {
         assert!(parsed[0].1.repo.is_some());
         assert_eq!(parsed[0].0.worktrees.len(), 1);
 
-        // Without --with-branch, removes in 1 RTT even when .worktree.toml exists
+        // Even without --with-branch, an existing .worktree.toml triggers
+        // NEED_CONFIG so Rust can verify protected branches are readable.
         fs::remove_dir_all(&subdir).unwrap();
+        let out = run_local(&targeted_rm_script(
+            &posix(&base.join("feat")),
+            false,
+            false,
+            &[],
+        ));
+        assert!(matches!(
+            parse_targeted_rm(&out),
+            TargetedRmReply::NeedConfig
+        ));
+        assert!(base.join("feat").exists());
+
+        // Without repo config files, removes in 1 RTT.
+        fs::remove_file(main.join(".worktree.toml")).unwrap();
         let out = run_local(&targeted_rm_script(
             &posix(&base.join("feat")),
             false,

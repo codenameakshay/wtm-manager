@@ -422,6 +422,54 @@ fn host_scan_lists_past_an_invalid_repo_config_but_prune_stops() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("nothing was deleted"));
+    wtm_posix(&repo)
+        .env("WTM_SSH", &ssh)
+        .args(["host", "rm", "vps"])
+        .arg(posix(&common::canon(&wt)))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("nothing was deleted"));
+    assert!(wt.is_dir());
+
+    // Also when the worktree directory is already missing on disk.
+    let vanished = repo.default_worktree_path("vanished");
+    repo.git(
+        repo.root(),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "vanished",
+            vanished.to_str().unwrap(),
+        ],
+    );
+    let vanished_canon = common::canon(&vanished);
+    fs::remove_dir_all(&vanished).unwrap();
+    wtm_posix(&repo)
+        .env("WTM_SSH", &ssh)
+        .args(["host", "rm", "vps"])
+        .arg(posix(&vanished_canon))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("nothing was deleted"));
+
+    // Also when the local global config hides protected branches (even in a
+    // repo with no `.worktree.toml`).
+    repo.write_repo_config("");
+    fs::remove_file(repo.root().join(".worktree.toml")).unwrap();
+    fs::write(
+        repo.base().join("wtm-config").join("config.toml"),
+        "[prune]\nprotected_branch = [\"feat\"]\n",
+    )
+    .unwrap();
+    wtm_posix(&repo)
+        .env("WTM_SSH", &ssh)
+        .args(["host", "rm", "vps"])
+        .arg(posix(&common::canon(&wt)))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("nothing was deleted"));
     assert!(wt.is_dir());
 }
 

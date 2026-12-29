@@ -40,18 +40,27 @@ impl std::fmt::Display for DeletedBranch {
     }
 }
 
-/// Remove a worktree (picked interactively when no name is given).
-pub fn run(args: &RemoveArgs, global: &GlobalArgs) -> Result<()> {
-    let (ctx, config) = super::prepare_checked(global, Config::require_protected_branches)?;
-    let target = super::resolve_target(&ctx, args.name.as_deref(), "remove")?;
-
-    // Validate branch deletion before removing the worktree. A protected
-    // branch must leave the entire worktree operation untouched.
-    if let Some(branch) = target.branch.as_deref().filter(|_| args.with_branch) {
+/// Enforce that the repo's protected branches can be read and, when deleting
+/// the branch too, that the target branch is not protected.
+fn check_protected(config: &Config, target: &LightWorktree, with_branch: bool) -> Result<()> {
+    config.require_protected_branches()?;
+    if let Some(branch) = target.branch.as_deref().filter(|_| with_branch) {
         if config.prune.protected_branches.iter().any(|p| p == branch) {
             return Err(Error::ProtectedBranch(branch.to_string()));
         }
     }
+    Ok(())
+}
+
+/// Remove a worktree (picked interactively when no name is given).
+pub fn run(args: &RemoveArgs, global: &GlobalArgs) -> Result<()> {
+    let (ctx, config) = super::prepare_checked(global, Config::require_protected_branches)?;
+    let mut prompted = args.name.is_none();
+    let target = super::resolve_target(&ctx, args.name.as_deref(), "remove")?;
+
+    // Validate branch deletion before removing the worktree. A protected
+    // branch must leave the entire worktree operation untouched.
+    check_protected(&config, &target, args.with_branch)?;
 
     let standing_inside = contains_cwd(&target.path) && !target.is_main;
     if standing_inside && crate::cdfile::cd_file().is_none() {
@@ -74,7 +83,14 @@ pub fn run(args: &RemoveArgs, global: &GlobalArgs) -> Result<()> {
                 "'{typed}' matches the worktree '{name}' ({}). Remove it?",
                 target.path.display()
             ))?;
+            prompted = true;
         }
+    }
+
+    // A picker or confirmation prompt can stay open while the config changes,
+    // so read the config again just before deleting.
+    if prompted {
+        check_protected(&crate::config::load(&ctx), &target, args.with_branch)?;
     }
 
     let quiet = global.quiet || args.json;

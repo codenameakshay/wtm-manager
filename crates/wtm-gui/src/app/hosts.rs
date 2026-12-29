@@ -320,21 +320,59 @@ fn with_sizes(
 }
 
 /// Remove every group's worktrees in ONE batched SSH call instead of 1 SSH
-/// call per repository.
+/// call per repository. Re-reads each repository's protected branches first so
+/// config changes made while the confirmation was open take effect.
 fn remove_groups(host: &Host, groups: &[RemovalGroup], force: bool) -> HostRemoveReport {
     let mut report = HostRemoveReport::default();
 
+    let repo_paths: Vec<&Path> = groups.iter().map(|(r, _)| r.as_path()).collect();
+    let fresh_protected = match remote::read_protected_branches(host, &repo_paths) {
+        Ok(map) => map,
+        Err(e) => {
+            report.failures.push(e.to_string());
+            return report;
+        }
+    };
+
     let mut linked_items: Vec<(&Path, &PruneCandidate, Option<u64>)> = Vec::new();
+    let mut batches: Vec<(&Path, Vec<PruneCandidate>)> = Vec::new();
     for (repo_path, entries) in groups {
+        let protected = match fresh_protected.get(repo_path) {
+            Some(Ok(protected)) => protected,
+            Some(Err(message)) => {
+                report.failures.push(message.clone());
+                continue;
+            }
+            None => {
+                report.failures.push(format!(
+                    "{}: could not verify protected branches on {}",
+                    repo_path.display(),
+                    host.name
+                ));
+                continue;
+            }
+        };
+        let mut repo_candidates = Vec::new();
         for (cand, size) in entries {
             if cand.info.is_main {
                 report.failures.push(format!(
                     "{}: cannot remove the main worktree",
                     cand.info.display_name()
                 ));
+            } else if cand
+                .info
+                .branch
+                .as_ref()
+                .is_some_and(|b| protected.contains(b))
+            {
+                continue;
             } else {
                 linked_items.push((repo_path.as_path(), cand, *size));
+                repo_candidates.push(cand.clone());
             }
+        }
+        if !repo_candidates.is_empty() {
+            batches.push((repo_path.as_path(), repo_candidates));
         }
     }
 
@@ -342,16 +380,6 @@ fn remove_groups(host: &Host, groups: &[RemovalGroup], force: bool) -> HostRemov
         return report;
     }
 
-    let batches: Vec<(&Path, Vec<PruneCandidate>)> = groups
-        .iter()
-        .map(|(repo, entries)| {
-            let linked = entries.iter().map(|(cand, _)| cand);
-            (
-                repo.as_path(),
-                linked.filter(|c| !c.info.is_main).cloned().collect(),
-            )
-        })
-        .collect();
     let batches: Vec<(&Path, &[PruneCandidate])> =
         batches.iter().map(|(r, c)| (*r, c.as_slice())).collect();
     let reported: Vec<RemoveOutcome> = match remote::remove_worktrees_batch(host, &batches, force) {

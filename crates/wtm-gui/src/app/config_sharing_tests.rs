@@ -132,6 +132,80 @@ fn a_host_repository_with_a_broken_config_is_listed_but_not_cleaned(cx: &mut Tes
 }
 
 #[gpui::test]
+fn a_confirmed_host_removal_reads_the_config_again(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let release = fx.add_merged_worktree("release");
+    let file = fx.root().join(".worktree.toml");
+    fx.fake_ssh(LOCAL_SSH);
+    let (view, cx) = open_app(cx, None);
+    view.update_in(cx, |app, _window, cx| app.select_host(fx.host(), cx));
+    cx.run_until_parked();
+
+    // Open Clean Up while config is valid, then break config before confirming.
+    view.update_in(cx, |app, window, cx| {
+        let path = shown_host(app).repos.as_ref().unwrap()[0].path.clone();
+        app.open_host_cleanup(&path, window, cx);
+        assert!(matches!(app.host_dialog, Some(HostDialog::Confirm(_))));
+        std::fs::write(&file, HIDES_PROTECTED).unwrap();
+        app.confirm_host_dialog(cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        release.is_dir() && fx.branch_exists("release"),
+        "a broken config must stop a confirmed host clean-up"
+    );
+    view.read_with(cx, |app, _| {
+        assert!(
+            status(app).contains("nothing was deleted"),
+            "{}",
+            status(app)
+        );
+    });
+
+    // Restore config, rescan, open Remove Selected, then protect `release`
+    // before confirming.
+    std::fs::write(&file, "").unwrap();
+    view.update_in(cx, |app, _window, cx| app.scan_host(cx));
+    cx.run_until_parked();
+    view.update_in(cx, |app, window, cx| {
+        let wt_path = shown_host(app).repos.as_ref().unwrap()[0]
+            .worktrees
+            .iter()
+            .find(|w| w.info.branch.as_deref() == Some("release"))
+            .unwrap()
+            .info
+            .path
+            .clone();
+        app.toggle_host_selection(wt_path, cx);
+        app.open_host_remove(window, cx);
+        assert!(matches!(app.host_dialog, Some(HostDialog::Confirm(_))));
+        std::fs::write(&file, "[prune]\nprotected_branches = [\"release\"]\n").unwrap();
+        app.confirm_host_dialog(cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        release.is_dir() && fx.branch_exists("release"),
+        "a newly protected branch must be skipped on confirmed host removal"
+    );
+}
+
+#[gpui::test]
+fn reloading_updates_the_default_base_label(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+
+    let file = fx.root().join(".worktree.toml");
+    std::fs::write(&file, "default_base = \"main\"\n").unwrap();
+    cx.simulate_keystrokes(&ui::keystroke("cmd-r"));
+    cx.run_until_parked();
+
+    view.read_with(cx, |app, _| {
+        assert_eq!(app.active.as_ref().unwrap().default_base_label, "main");
+    });
+}
+
+#[gpui::test]
 fn the_palette_copies_a_setup_for_a_teammate(cx: &mut TestAppContext) {
     let _fx = Fixture::new();
     let (view, cx) = open_app(cx, None);

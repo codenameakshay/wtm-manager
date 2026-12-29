@@ -759,6 +759,145 @@ fn deleting_stops_when_the_protected_branches_can_not_be_read() {
     assert!(!wt.exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn confirmed_remove_reads_the_config_again() {
+    use std::io::{Read, Write};
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+
+    let run_confirmed = |repo: &TestRepo, new_config: &str, args: &[&str]| -> (bool, String) {
+        let (mut main_fd, mut child_fd) = (0, 0);
+        let mut size = libc::winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: openpty fills both descriptors; each gets one owner below.
+        let (mut master, child_in, child_out, child_err) = unsafe {
+            let opened = libc::openpty(
+                &mut main_fd,
+                &mut child_fd,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &raw mut size,
+            );
+            assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
+            let in_fd = OwnedFd::from_raw_fd(child_fd);
+            let out_fd = in_fd.try_clone().unwrap();
+            let err_fd = in_fd.try_clone().unwrap();
+            (std::fs::File::from_raw_fd(main_fd), in_fd, out_fd, err_fd)
+        };
+
+        let mut cmd = repo.hermetic_command(env!("CARGO_BIN_EXE_wtm"));
+        for var in [
+            "CI",
+            "AGENT",
+            "AI_AGENT",
+            "CLAUDECODE",
+            "CODEX_THREAD_ID",
+            "CODEX_SANDBOX",
+            "CURSOR_AGENT",
+            "GEMINI_CLI",
+            "OPENCODE",
+        ] {
+            cmd.env_remove(var);
+        }
+        // Make the PTY slave this child's controlling terminal so crossterm's
+        // `/dev/tty` reads come from our master fd.
+        // SAFETY: `setsid` and `ioctl(TIOCSCTTY)` are async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd
+            .env("TERM", "xterm-256color")
+            .args(args)
+            .current_dir(repo.root())
+            .stdin(child_in)
+            .stdout(child_out)
+            .stderr(child_err)
+            .spawn()
+            .unwrap();
+
+        let mut shown = Vec::new();
+        let mut buf = [0u8; 256];
+        let mut replied = false;
+        loop {
+            let n = master.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            let chunk = &buf[..n];
+            shown.extend_from_slice(chunk);
+            if chunk.windows(4).any(|w| w == b"\x1b[6n") {
+                let _ = master.write_all(b"\x1b[1;1R");
+                let _ = master.flush();
+            }
+            if !replied && String::from_utf8_lossy(&shown).contains("Remove it?") {
+                // Modify the config while the confirmation prompt is open.
+                repo.write_repo_config(new_config);
+                master.write_all(b"y\r").unwrap();
+                master.flush().unwrap();
+                replied = true;
+            }
+        }
+        assert!(
+            replied,
+            "expected confirmation prompt, got: {}",
+            String::from_utf8_lossy(&shown)
+        );
+        let status = child.wait().unwrap();
+        (
+            status.success(),
+            String::from_utf8_lossy(&shown).into_owned(),
+        )
+    };
+
+    let repo = TestRepo::new();
+    repo.wtm().args(["add", "release"]).assert().success();
+    let wt = repo.default_worktree_path("release");
+    let release_exists = || {
+        repo.git(repo.root(), &["branch", "--list", "release"])
+            .contains("release")
+    };
+
+    // Case 1: config becomes unreadable while confirmation is open.
+    let (ok, output) = run_confirmed(
+        &repo,
+        "[prune]\nprotected_branch = [\"release\"]\n",
+        &["remove", "rel"],
+    );
+    assert!(!ok, "must fail on unreadable config:\n{output}");
+    assert!(
+        output.contains("nothing was deleted"),
+        "expected protected-branches error:\n{output}"
+    );
+    assert!(wt.is_dir() && release_exists());
+
+    // Reset to a valid config and protect `release` while confirmation is open.
+    repo.write_repo_config("");
+    let (ok, output) = run_confirmed(
+        &repo,
+        "[prune]\nprotected_branches = [\"release\"]\n",
+        &["remove", "rel", "--with-branch"],
+    );
+    assert!(!ok, "must refuse newly protected branch:\n{output}");
+    assert!(
+        output.contains("protected"),
+        "expected protected-branch refusal:\n{output}"
+    );
+    assert!(wt.is_dir() && release_exists());
+}
+
 #[test]
 fn creating_stops_when_the_place_for_it_can_not_be_read() {
     let repo = TestRepo::new();
