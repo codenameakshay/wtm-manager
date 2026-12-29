@@ -114,14 +114,26 @@ pub fn render_terminal_table(
     let main_label = |info: &WorktreeInfo| if info.is_main { " [main]" } else { "" };
     let paths: Vec<String> = items
         .iter()
-        .map(|info| abbreviate_path(&info.path, home.as_deref()))
+        .map(|info| one_line(&abbreviate_path(&info.path, home.as_deref())))
+        .collect();
+    let names: Vec<String> = items
+        .iter()
+        .map(|info| one_line(info.display_name()))
         .collect();
     let heads: Vec<Cell> = items
         .iter()
         .map(|info| Cell::new(info.head.as_deref().unwrap_or("-")))
         .collect();
-    let syncs: Vec<Cell> = items.iter().map(ahead_behind_cell).collect();
-    let statuses: Vec<Cell> = items.iter().map(status_cell).collect();
+    let syncs: Vec<Cell> = if with_status {
+        items.iter().map(ahead_behind_cell).collect()
+    } else {
+        Vec::new()
+    };
+    let statuses: Vec<Cell> = if with_status {
+        items.iter().map(status_cell).collect()
+    } else {
+        Vec::new()
+    };
 
     let widest = |header: &str, widths: &mut dyn Iterator<Item = usize>| {
         widths.fold(display_width(header), usize::max)
@@ -136,7 +148,8 @@ pub fn render_terminal_table(
         "  NAME",
         &mut items
             .iter()
-            .map(|i| 2 + display_width(i.display_name()) + main_label(i).len()),
+            .zip(&names)
+            .map(|(i, name)| 2 + display_width(name) + main_label(i).len()),
     );
     let path_width = widest("PATH", &mut paths.iter().map(|p| display_width(p)));
 
@@ -149,7 +162,7 @@ pub fn render_terminal_table(
         width.saturating_sub(taken)
     };
     let mut sync_header = "AHEAD/BEHIND";
-    if name_width + path_width > room(sync_header) {
+    if with_status && name_width + path_width > room(sync_header) {
         sync_header = "↑/↓";
     }
     let room = room(sync_header);
@@ -164,28 +177,62 @@ pub fn render_terminal_table(
     }
     table.set_header(header);
 
-    let columns = paths.iter().zip(heads).zip(syncs).zip(statuses);
-    for (info, (((path, head), sync), status)) in items.iter().zip(columns) {
+    let mut sync_iter = syncs.into_iter();
+    let mut status_iter = statuses.into_iter();
+    for (((info, raw_name), path), head) in items.iter().zip(&names).zip(&paths).zip(heads) {
         let is_current = current == Some(info.path.as_path());
         let label = main_label(info);
         let mut name = Cell::new(format!(
             "{}{}{label}",
             if is_current { "* " } else { "  " },
-            cut_end(
-                info.display_name(),
-                name_width.saturating_sub(2 + label.len())
-            ),
+            cut_end(raw_name, name_width.saturating_sub(2 + label.len())),
         ));
         if is_current {
             name = name.fg(Color::Green);
         }
         let mut row = vec![name, Cell::new(cut_start(path, path_width)), head];
         if with_status {
-            row.extend([sync, status]);
+            if let (Some(sync), Some(status)) = (sync_iter.next(), status_iter.next()) {
+                row.extend([sync, status]);
+            }
         }
         table.add_row(row);
     }
     table.to_string()
+}
+
+/// Keep a single-line terminal cell on one line even if a path contains newlines.
+fn one_line(text: &str) -> String {
+    if text.contains(['\n', '\r']) {
+        text.replace(['\r', '\n'], " ")
+    } else {
+        text.to_string()
+    }
+}
+
+/// Terminal column width for stdout. On Unix, queries `STDOUT_FILENO` directly
+/// before falling back to `crossterm::terminal::size()` (which prefers
+/// `/dev/tty` and can disagree when stdout is a distinct PTY).
+fn stdout_width() -> usize {
+    #[cfg(unix)]
+    {
+        let mut size = libc::winsize {
+            ws_row: 0,
+            ws_col: 0,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: `TIOCGWINSZ` writes into `size` for `STDOUT_FILENO`.
+        let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) };
+        if rc == 0 && size.ws_col > 0 {
+            return usize::from(size.ws_col);
+        }
+    }
+    crossterm::terminal::size()
+        .ok()
+        .map(|(columns, _)| usize::from(columns))
+        .filter(|&columns| columns > 0)
+        .unwrap_or(80)
 }
 
 /// Print [`render_terminal_table`] at the terminal's current width.
@@ -195,7 +242,7 @@ pub fn print_terminal_table(
     color: bool,
     with_status: bool,
 ) {
-    let width = crossterm::terminal::size().map_or(80, |(columns, _)| usize::from(columns));
+    let width = stdout_width();
     let rendered = render_terminal_table(items, current, width, color, with_status);
     let _ = writeln!(io::stdout().lock(), "{rendered}");
 }
@@ -207,6 +254,9 @@ pub(crate) fn display_width(text: &str) -> usize {
 
 /// `text` in at most `max` columns, with `…` in place of a cut end.
 pub(crate) fn cut_end(text: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
     if display_width(text) <= max {
         return text.to_string();
     }
@@ -220,12 +270,24 @@ pub(crate) fn cut_end(text: &str, max: usize) -> String {
 /// `path` in at most `max` columns, with `…` in place of a cut front. Cuts at
 /// a folder boundary when the last folder fits.
 pub(crate) fn cut_start(path: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
     if display_width(path) <= max {
         return path.to_string();
     }
     let mut kept = path;
     while !kept.is_empty() && display_width(kept) + 1 > max {
         kept = &kept[kept.chars().next().map_or(0, char::len_utf8)..];
+    }
+    // Drop orphaned leading combining marks so they do not attach to `…`.
+    while let Some(ch) = kept.chars().next() {
+        let mut buf = [0u8; 4];
+        if display_width(ch.encode_utf8(&mut buf)) == 0 {
+            kept = &kept[ch.len_utf8()..];
+        } else {
+            break;
+        }
     }
     if let Some(boundary) = kept.find(std::path::is_separator) {
         if boundary + 1 < kept.len() {
@@ -557,6 +619,47 @@ mod tests {
         assert_eq!(cut_end("feature/login", 8), "feature…");
         assert_eq!(cut_end("日本語ブランチ", 7), "日本語…");
         assert_eq!(cut_start("日本語ブランチ", 7), "…ランチ");
+        assert_eq!(cut_end("feature/login", 0), "");
+        assert_eq!(cut_start("/work/repo", 0), "");
+        // NFD combining accent must not attach to the ellipsis.
+        assert_eq!(cut_start("cafe\u{0301}bar", 4), "…bar");
+    }
+
+    #[test]
+    fn terminal_table_handles_edge_states_wide_chars_and_newlines() {
+        let mut locked = info(
+            "日本語ブランチ名がとても長い",
+            Some("日本語ブランチ名がとても長い"),
+            false,
+        );
+        locked.path = PathBuf::from("/work/日本語/dir\nwith-newline/wt");
+        locked.is_locked = true;
+        locked.status = Some(status(true, Some(1), Some(0), false, false));
+
+        let mut missing = info("lost", None, false);
+        missing.is_missing = true;
+        missing.head = None;
+
+        let mut foreign = info("wt-foreign", Some("wt-foreign"), false);
+        foreign.path = PathBuf::from(if cfg!(windows) {
+            "/home/me/wt-foreign"
+        } else {
+            "C:/Users/me/wt-foreign"
+        });
+        foreign.is_locked = true;
+        foreign.lock_reason = Some(crate::platform::FOREIGN_LOCK_REASON.to_string());
+
+        let items = vec![info("main", Some("main"), true), locked, missing, foreign];
+        for with_status in [true, false] {
+            let table = render_terminal_table(&items, None, 80, false, with_status);
+            assert_eq!(table.lines().count(), 5, "one line per worktree:\n{table}");
+            for line in table.lines() {
+                assert!(display_width(line) <= 80, "overflowed 80 cols:\n{table}");
+            }
+        }
+        // Empty list renders header without panicking.
+        let empty = render_terminal_table(&[], None, 80, false, true);
+        assert_eq!(empty.lines().count(), 1);
     }
 
     #[test]

@@ -110,7 +110,12 @@ pub(crate) fn resolve_target(
     command: &str,
 ) -> Result<LightWorktree> {
     match name {
-        Some(n) => worktree::find_light(ctx, n),
+        Some(n) => match worktree::find_light(ctx, n) {
+            Err(Error::BranchWithoutWorktree(branch)) if command == "remove" => Err(Error::Other(
+                format!("no worktree named '{branch}' was found; the branch exists, but has no worktree"),
+            )),
+            other => other,
+        },
         None => {
             let mut items = worktree::list(ctx, &ListOptions::default())?;
             worktree::sort_by_recent(&mut items);

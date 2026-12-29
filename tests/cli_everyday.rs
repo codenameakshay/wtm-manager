@@ -190,6 +190,108 @@ wtm path main",
         file.display()
     );
     check_wrapper("nu", &["-n", "-c"], &script, &repo, &home);
+
+    // Non-cd add and --print-path must pass stdout into Nushell pipelines, and
+    // `add --cd` must still print its message and change folders.
+    let pipe_script = format!(
+        "source '{}'
+cd $env.OUTSIDE
+let created = (wtm -C $env.REPO add nu-json --json | from json)
+print $created.name
+let p = (wtm -C $env.REPO switch feat --print-path | str trim)
+print $p
+wtm -C $env.REPO add nu-cd --cd
+print $env.PWD",
+        file.display()
+    );
+    let out = command_at(&repo, &home, "nu")
+        .args(["-n", "-c", &pipe_script])
+        .env("REPO", repo.root())
+        .env("OUTSIDE", repo.base())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let shown = format!(
+        "nu pipe:\n{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{shown}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 4, "{shown}");
+    assert_eq!(lines[0], "nu-json", "{shown}");
+    assert_eq!(
+        canon(Path::new(lines[1])),
+        canon(&repo.base().join("dir with space").join("feat")),
+        "{shown}"
+    );
+    assert!(lines[2].contains("Created worktree 'nu-cd'"), "{shown}");
+    assert_eq!(
+        canon(Path::new(lines[3])),
+        canon(&repo.default_worktree_path("nu-cd")),
+        "{shown}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn wrappers_handle_trailing_newlines_readonly_vars_and_rm_override() {
+    let repo = TestRepo::new();
+    let home = empty_home(&repo);
+    let trail = repo.base().join("dir-trailing-nl\n");
+    repo.wtm()
+        .args(["add", "nl-trail", "--path", trail.to_str().unwrap()])
+        .assert()
+        .success();
+    let outside = repo.base().join("outside");
+    fs::create_dir(&outside).unwrap();
+
+    for shell in ["zsh", "bash"] {
+        if !installed(shell) {
+            continue;
+        }
+        let script = r#"
+eval "$(command wtm init "$TARGET_SHELL")"
+readonly target="keep_target" cdfile="keep_cdfile"
+rm() { echo "USER_RM_CALLED" >&2; return 99; }
+builtin cd -- "$OUTSIDE" || exit 41
+wtm -C "$REPO" switch nl-trail || exit 42
+[ "$PWD" = "$EXPECTED" ] || exit 43
+[ "$target" = "keep_target" ] && [ "$cdfile" = "keep_cdfile" ] || exit 44
+"#;
+        let out = command_at(&repo, &home, shell)
+            .args(["-c", script])
+            .env("TARGET_SHELL", shell)
+            .env("REPO", repo.root())
+            .env("OUTSIDE", &outside)
+            .env("EXPECTED", canon(&trail))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{shell}: {stderr}");
+        assert!(!stderr.contains("USER_RM_CALLED"), "{shell}: {stderr}");
+    }
+
+    if installed("fish") {
+        let script = r#"
+command wtm init fish | source
+cd -- "$OUTSIDE" ; or exit 41
+wtm -C "$REPO" switch nl-trail ; or exit 42
+test "$PWD" = "$EXPECTED" ; or exit 43
+"#;
+        let out = command_at(&repo, &home, "fish")
+            .args(["-c", script])
+            .env("REPO", repo.root())
+            .env("OUTSIDE", &outside)
+            .env("EXPECTED", canon(&trail))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "fish: {}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
 
 #[test]
@@ -198,11 +300,15 @@ fn install_keeps_what_the_startup_file_already_has() {
     let home = empty_home(&repo);
     let rc = home.join(".zshrc");
 
-    fs::write(&rc, "# try: wtm init zsh\nexport A=1").unwrap();
+    fs::write(
+        &rc,
+        "# try: wtm init zsh\nexport A=1 # note about wtm init zsh",
+    )
+    .unwrap();
     install(&repo, &home, &["zsh"]);
     let text = fs::read_to_string(&rc).unwrap();
     assert!(
-        text.starts_with("# try: wtm init zsh\nexport A=1\n\n# wtm"),
+        text.starts_with("# try: wtm init zsh\nexport A=1 # note about wtm init zsh\n\n# wtm"),
         "{text}"
     );
     assert!(
@@ -250,6 +356,11 @@ fn install_picks_the_bash_file_that_new_terminals_read() {
     for (login, text, target) in [
         (".bash_profile", ". ~/.bashrc\n", ".bashrc"),
         (".bash_profile", "# . ~/.bashrc\n", ".bash_profile"),
+        (
+            ".bash_profile",
+            "export A=1 # see .bashrc\n",
+            ".bash_profile",
+        ),
         (".profile", "export A=1\n", ".profile"),
     ] {
         let repo = TestRepo::new();
@@ -278,12 +389,49 @@ fn install_says_what_to_do_when_it_cannot() {
     assert!(run(Some("/bin/tcsh"), &[]).contains("wtm init --install zsh"));
     assert!(run(None, &["nu"]).contains("wtm init nushell | save"));
 
+    // Unsupported shell gives its instructions even if HOME is empty.
+    let no_home_nu = command_at(&repo, &home, WTM)
+        .args(["init", "--install", "nu"])
+        .env("HOME", "")
+        .env_remove("USERPROFILE")
+        .output()
+        .unwrap();
+    assert!(!no_home_nu.status.success());
+    assert!(String::from_utf8_lossy(&no_home_nu.stderr).contains("wtm init nushell | save"));
+
     fs::create_dir(home.join(".zshrc")).unwrap();
     let stderr = run(None, &["zsh"]);
     assert!(
         stderr.contains("~") && stderr.contains("command wtm init zsh"),
         "{stderr}"
     );
+
+    // Read-only startup file: fails with manual instructions when not yet set
+    // up, and succeeds as a no-op when already set up.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let ro_home = repo.base().join("ro home");
+        fs::create_dir(&ro_home).unwrap();
+        let rc = ro_home.join(".zshrc");
+        fs::write(&rc, "export A=1\n").unwrap();
+        fs::set_permissions(&rc, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let err = command_at(&repo, &ro_home, WTM)
+            .args(["init", "--install", "zsh"])
+            .output()
+            .unwrap();
+        assert!(!err.status.success());
+        assert!(String::from_utf8_lossy(&err.stderr).contains("command wtm init zsh"));
+
+        fs::set_permissions(&rc, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&rc, "eval \"$(command wtm init zsh)\"\n").unwrap();
+        fs::set_permissions(&rc, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let ok = install(&repo, &ro_home, &["zsh"]);
+        assert!(ok.contains("Nothing to change"), "{ok}");
+        fs::set_permissions(&rc, fs::Permissions::from_mode(0o644)).unwrap();
+    }
 }
 
 #[test]
@@ -314,6 +462,14 @@ fn switch_to_a_branch_without_a_worktree_says_how_to_create_it() {
         .stderr(predicate::str::contains(
             "no worktree named 'team/lonely' was found, but the branch exists; create its worktree with `wtm add team/lonely --cd`",
         ));
+    repo.wtm()
+        .args(["remove", "team/lonely"])
+        .assert()
+        .code(1)
+        .stderr(
+            predicate::str::contains("has no worktree")
+                .and(predicate::str::contains("wtm add").not()),
+        );
     repo.wtm()
         .args(["switch", "nothing"])
         .assert()

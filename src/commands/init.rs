@@ -44,17 +44,17 @@ const WRAPPER: &str = r#"wtm() {
       return $?
       ;;
   esac
-  local cdfile
-  cdfile="$(mktemp -t wtm-cd.XXXXXX)" || return
-  WTM_CD_FILE="$cdfile" command wtm "$@"
+  local _wtm_cd_file
+  _wtm_cd_file="$(mktemp -t wtm-cd.XXXXXX)" || return
+  WTM_CD_FILE="$_wtm_cd_file" command wtm "$@"
   local _wtm_rc=$?
-  if [ "$_wtm_rc" -eq 0 ] && [ -s "$cdfile" ]; then
-    local target
-    target="$(<"$cdfile")"
-    target="${target%.}"
-    builtin cd -- "$target" || _wtm_rc=$?
+  if [ "$_wtm_rc" -eq 0 ] && [ -s "$_wtm_cd_file" ]; then
+    local _wtm_target
+    _wtm_target="$(<"$_wtm_cd_file")"
+    _wtm_target="${_wtm_target%.}"
+    builtin cd -- "$_wtm_target" || _wtm_rc=$?
   fi
-  rm -f "$cdfile"
+  command rm -f "$_wtm_cd_file"
   return "$_wtm_rc"
 }"#;
 
@@ -159,10 +159,14 @@ const FISH_WRAPPER: &str = r#"function wtm --description 'Git worktree manager'
   or return
   WTM_CD_FILE=$_wtm_cd_file command wtm $argv
   set -l _wtm_rc $status
-  if test $_wtm_rc -eq 0 -a -s "$_wtm_cd_file"
+  if test $_wtm_rc -eq 0; and test -s "$_wtm_cd_file"
     set -l _wtm_target (string collect <$_wtm_cd_file)
-    cd (string replace -r '\.\z' '' -- $_wtm_target | string collect)
-    or set _wtm_rc $status
+    set -l _wtm_len (math (string length -- $_wtm_target) - 1)
+    if test $_wtm_len -gt 0
+      read -l -n $_wtm_len -z _wtm_target <$_wtm_cd_file
+      cd -- $_wtm_target
+      or set _wtm_rc $status
+    end
   end
   command rm -f $_wtm_cd_file
   return $_wtm_rc
@@ -174,31 +178,44 @@ command wtm completions fish | source"#;
 
 /// The Nushell version of [`WRAPPER`]. It names the commands that may change
 /// folders, and starts another `nu` to pass on a failed command's exit code.
-const NUSHELL_WRAPPER: &str = r#"def --env --wrapped wtm [...args] {
-  mut cmd = ''
-  mut skip = false
-  for arg in ($args | each { into string }) {
-    if $skip { $skip = false; continue }
-    if $arg in ['-C' '--repo' '--color'] { $skip = true; continue }
-    if $arg in ['-v' '--verbose' '-q' '--quiet'] or $arg =~ '^(-C.|--repo=|--color=)' { continue }
-    $cmd = $arg
-    break
+const NUSHELL_WRAPPER: &str = r#"def --env --wrapped wtm [..._wtm_args] {
+  mut _wtm_cmd = ''
+  mut _wtm_skip = false
+  mut _wtm_has_cd = false
+  mut _wtm_bypass = false
+  for _wtm_arg in ($_wtm_args | each { into string }) {
+    if $_wtm_arg == '--' { break }
+    if $_wtm_cmd == '' {
+      if $_wtm_skip { $_wtm_skip = false; continue }
+      if $_wtm_arg in ['-C' '--repo' '--color'] { $_wtm_skip = true; continue }
+      if $_wtm_arg in ['-v' '--verbose' '-q' '--quiet'] or $_wtm_arg =~ '^(-C.|--repo=|--color=)' { continue }
+      $_wtm_cmd = $_wtm_arg
+    } else {
+      if $_wtm_arg == '--cd' { $_wtm_has_cd = true }
+      if $_wtm_arg in ['--print-path' '-h' '--help' '-V' '--version'] { $_wtm_bypass = true }
+    }
   }
-  if $cmd not-in ['' 'switch' 'cd' 'sw' 'add' 'new' 'create' 'tui' 'ui'] {
-    ^wtm ...$args
+  let _wtm_may_cd = (
+    (not $_wtm_bypass) and (
+      ($_wtm_cmd in ['' 'switch' 'cd' 'sw' 'tui' 'ui'])
+      or (($_wtm_cmd in ['add' 'new' 'create']) and $_wtm_has_cd)
+    )
+  )
+  if not $_wtm_may_cd {
+    ^wtm ...$_wtm_args
   } else {
-    let cd_file = (mktemp -t wtm-cd.XXXXXX)
-    mut done = false
+    let _wtm_cd_file = (mktemp -t wtm-cd.XXXXXX)
+    mut _wtm_done = false
     try {
-      with-env { WTM_CD_FILE: $cd_file } { ^wtm ...$args }
-      $done = true
+      with-env { WTM_CD_FILE: $_wtm_cd_file } { ^wtm ...$_wtm_args }
+      $_wtm_done = true
     } catch { }
-    let target = (open --raw $cd_file | into string)
-    rm -f $cd_file
-    if not $done {
+    let _wtm_target = (open --raw $_wtm_cd_file | into string)
+    rm -f $_wtm_cd_file
+    if not $_wtm_done {
       ^$nu.current-exe -n -c $'exit ($env.LAST_EXIT_CODE? | default 1)'
-    } else if $target != '' {
-      cd ($target | str replace -r '\.\z' '')
+    } else if $_wtm_target != '' {
+      cd ($_wtm_target | str replace -r '\.\z' '')
     }
   }
 }"#;
@@ -292,20 +309,8 @@ fn login_shell() -> Result<InitShell> {
 
 /// Add the setup line to the shell's startup file, once, and say what changed.
 fn install(shell: InitShell) -> Result<()> {
-    let home = crate::platform::home_env()
-        .filter(|home| !home.is_empty())
-        .map(PathBuf::from)
-        .ok_or_else(|| Error::Other("could not find your home folder: $HOME is not set".into()))?;
     let line = setup_line(shell);
-    let file = match shell {
-        InitShell::Zsh => env_dir("ZDOTDIR")
-            .unwrap_or_else(|| home.clone())
-            .join(".zshrc"),
-        InitShell::Bash => bash_startup_file(&home),
-        InitShell::Fish => env_dir("XDG_CONFIG_HOME")
-            .unwrap_or_else(|| home.join(".config"))
-            .join("fish")
-            .join("config.fish"),
+    match shell {
         InitShell::Nushell => {
             return Err(Error::Other(format!(
                 "--install does not support Nushell; run these in Nushell, then open a new \
@@ -319,6 +324,24 @@ fn install(shell: InitShell) -> Result<()> {
                  open a new terminal:\n  {line}"
             )));
         }
+        InitShell::Zsh | InitShell::Bash | InitShell::Fish => {}
+    }
+    let home = crate::platform::home_env()
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| Error::Other("could not find your home folder: $HOME is not set".into()))?;
+    let file = match shell {
+        InitShell::Zsh => env_dir("ZDOTDIR")
+            .unwrap_or_else(|| home.clone())
+            .join(".zshrc"),
+        InitShell::Bash => bash_startup_file(&home),
+        InitShell::Fish => env_dir("XDG_CONFIG_HOME")
+            .unwrap_or_else(|| home.join(".config"))
+            .join("fish")
+            .join("config.fish"),
+        InitShell::Nushell => unreachable!("handled above"),
+        #[cfg(windows)]
+        InitShell::PowerShell => unreachable!("handled above"),
     };
     let shown = abbreviate_path(&file, Some(&home));
     let failed = |e: std::io::Error| {
@@ -396,10 +419,51 @@ fn read_or_empty(file: &Path) -> std::io::Result<Vec<u8>> {
     }
 }
 
-/// The number of the first line that contains `needle` and is not a comment.
+/// The number of the first line whose active (non-comment) shell code contains `needle`.
 fn active_line_with(text: &[u8], needle: &str) -> Option<usize> {
     String::from_utf8_lossy(text)
         .lines()
-        .position(|line| !line.trim_start().starts_with('#') && line.contains(needle))
+        .position(|line| strip_shell_comment(line).contains(needle))
         .map(|index| index + 1)
+}
+
+/// The portion of a shell line before an unquoted `#` comment.
+fn strip_shell_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut prev: Option<char> = None;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            prev = Some(ch);
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else if in_double {
+            match ch {
+                '\\' => escaped = true,
+                '"' => in_double = false,
+                _ => {}
+            }
+        } else {
+            match ch {
+                '\\' => escaped = true,
+                '\'' => in_single = true,
+                '"' => in_double = true,
+                '#' if prev.is_none_or(|p| {
+                    p.is_whitespace() || matches!(p, ';' | '&' | '|' | '(' | ')')
+                }) =>
+                {
+                    return &line[..idx];
+                }
+                _ => {}
+            }
+        }
+        prev = Some(ch);
+    }
+    line
 }
