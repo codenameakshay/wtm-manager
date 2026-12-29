@@ -57,8 +57,8 @@ jobs:
         run: bash scripts/notarize-mac.sh target/bundle/WTM.app
 
       # Rosetta runs the Intel half, which the maintainer has no Mac to try on.
-      # gpui exits with 1 when the machine has no usable GPU. That says nothing
-      # about the app, so it is only a warning.
+      # Exit code 1 means that the runner has no Rosetta (`arch`) or no usable GPU
+      # (gpui). Neither is the app's fault, so it is only a warning.
       - name: Start the app on both chips
         run: |
           for arch in arm64 x86_64; do
@@ -73,7 +73,7 @@ jobs:
             code=0
             wait "$pid" || code=$?
             if [ "$code" -eq 1 ]; then
-              echo "::warning::could not test the $arch app: this machine has no usable GPU"
+              echo "::warning::could not start the $arch app: this runner has no Rosetta or no usable GPU"
             else
               echo "::error::the $arch app stopped with exit code $code"
               exit 1
