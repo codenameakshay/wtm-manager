@@ -51,8 +51,8 @@ header a:hover { text-decoration: underline; }
 .beat p { margin-top: 16px; max-width: 36ch; }
 .hero { justify-items: center; text-align: center; }
 .hero.on { pointer-events: auto; }
-.hero .go { visibility: hidden; transition: visibility .35s; }
-.hero.on .go { visibility: visible; pointer-events: auto; }
+.hero :is(.go, #intel-note) { visibility: hidden; transition: visibility .35s; }
+.hero.on :is(.go, #intel-note) { visibility: visible; pointer-events: auto; }
 .hero h1 { max-width: 9ch; font-size: clamp(46px, min(9.4vw, 17vh), 158px); }
 .hero p { max-width: 56ch; margin-top: 26px; font-size: 1.16em; font-weight: 500; }
 .hero .note { margin-top: 14px; font-size: .94em; font-weight: 400; }
@@ -150,9 +150,9 @@ footer :focus-visible { outline-color: var(--manila); }
   body { font-size: 15px; }
   header { height: 50px; }
   .story { margin-top: -50px; }
-  .hero { padding: 48px var(--gutter) 16px; }
+  .hero { padding: 54px var(--gutter) 16px; }
   .hero h1 { font-size: min(8vw, 13.5vh); }
-  .hero p { max-width: 34ch; margin-top: 8px; font-size: 1em; }
+  .hero p { max-width: 52ch; margin-top: 8px; font-size: 1em; }
   .hero .go { margin-top: 10px; }
   .button { min-height: 40px; }
   .hero .note { margin-top: 6px; font-size: .88em; }
@@ -165,7 +165,7 @@ footer :focus-visible { outline-color: var(--manila); }
 .no-webgl .pin { position: static; height: auto; overflow: visible; }
 .no-webgl .beat { position: static; opacity: 1; visibility: visible; transform: none; padding-block: 72px; }
 .no-webgl .hero { padding-block: 96px; pointer-events: auto; }
-.no-webgl .hero .go { visibility: visible; pointer-events: auto; }
+.no-webgl .hero :is(.go, #intel-note) { visibility: visible; pointer-events: auto; }
 .no-webgl .shot { display: block; min-height: 0; padding-block: 72px; }
 .no-webgl :is(.pile, .list, .shot > div) { width: min(100%, 1080px); margin-inline: auto; padding-inline: 0; }
 .no-webgl .shot > div { padding: 0; }

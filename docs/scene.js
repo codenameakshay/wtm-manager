@@ -125,7 +125,7 @@ await document.fonts?.load('500 40px "Special Gothic"').catch(() => {});
 const NEW = "feature/search", FINISHED = ["feature/login", "agent-7f3a", "fix/cache-headers"]; // the three in the Clean Up capture
 // The same 44, in the same order, as the list in media/app.webp.
 const names = ["main", "agent-7f3a", "agent/eval", "bump-sdk", "chore/deps", "cursor/40aba", "demo", "discovery-brief", "docs/readme", "drawer-fix", "feature/login", "feature/pay", "feature/search", "fix/cache-headers", "fix/crash", "fix/flaky", "fix/paths", "fix/typo", "hotfix", "old-demo", "old/experiment", "perf/list",
-  "redesign-plan", "redesign-prompt", "release/1.2", "revert-12", "review-467", "review-design", "spike/router", "task-20d8", "task-5ae1", "task-91c2", "task-c04d", "task-e77b", "temp", "test/ci", "try-again", "try-again-2", "ui/dark", "website", "wip", "wip-2", "wip-agent", "wip-6e73f"];
+  "redesign-plan", "redesign-prompt", "release/1.2", "revert-12", "review-467", "review-design", "spike/router", "task-20d8", "task-5ae1", "task-91c2", "task-c04d", "task-e77b", "temp", "test/ci", "try-again", "try-again-2", "ui/dark", "website", "wip", "wip-2", "wip-6e73f", "wip-agent"];
 
 const folders = names.map((name, i) => {
   const group = new THREE.Group(), hinge = new THREE.Group();
