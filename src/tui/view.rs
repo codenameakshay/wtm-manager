@@ -176,7 +176,7 @@ fn row_line(info: &WorktreeInfo, marked: bool, current: bool, width: usize) -> L
             tail.push(Span::styled("[merged] ", Style::new().fg(Color::Green)));
         }
         if status.new {
-            spans.push(Span::styled("[new] ", Style::new().fg(Color::Green)));
+            tail.push(Span::styled("[new] ", Style::new().fg(Color::Green)));
         }
         if status.upstream_gone {
             tail.push(Span::styled("[gone] ", Style::new().fg(Color::Magenta)));
@@ -633,14 +633,18 @@ mod tests {
         }
     }
 
-    fn app() -> App {
-        let mut app = App::new(
+    fn new_app() -> App {
+        App::new(
             DefaultBase {
                 name: "origin/main".to_string(),
                 last_fetch: Some(std::time::SystemTime::now()),
             },
             vec!["main".to_string()],
-        );
+        )
+    }
+
+    fn app() -> App {
+        let mut app = new_app();
         app.update(Msg::RowsLoaded {
             generation: 0,
             rows: vec![
@@ -754,8 +758,10 @@ mod tests {
             behind: Some(1),
             upstream_gone: false,
             merged: true,
+            new: false,
+            unique_commits: None,
         });
-        let mut app = App::new(None, vec!["main".to_string()]);
+        let mut app = new_app();
         app.update(Msg::RowsLoaded {
             generation: 0,
             rows: vec![info("main", true), long],
@@ -816,7 +822,7 @@ mod tests {
     fn detail_pane_cuts_long_path_from_the_front() {
         let mut long = info("billing", false);
         long.path = PathBuf::from("/very/deep/nested/directory/tree/project-worktrees/billing");
-        let mut app = App::new(None, vec!["main".to_string()]);
+        let mut app = new_app();
         app.update(Msg::RowsLoaded {
             generation: 0,
             rows: vec![long],

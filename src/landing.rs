@@ -731,8 +731,8 @@ pub(crate) struct Guard {
 impl Guard {
     pub(crate) fn open(ctx: &RepoContext) -> Result<Self> {
         // Without a base nothing counts as landed, which only keeps more.
-        let base = crate::config::load(&ctx.main_root)
-            .and_then(|config| crate::worktree::listing_base(ctx, config.default_base.as_deref()))
+        let config = crate::config::load(ctx);
+        let base = crate::worktree::listing_base(ctx, config.default_base.as_deref())
             .and_then(|spec| {
                 let repo = Repository::open_bare(&ctx.git_dir)?;
                 Ok(match spec {

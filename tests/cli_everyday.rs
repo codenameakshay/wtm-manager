@@ -108,7 +108,10 @@ fn check_wrapper(shell: &str, args: &[&str], script: &str, repo: &TestRepo, home
     assert!(out.status.success(), "{shown}");
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines.len(), 4, "{shown}");
-    assert!(feat_shown.ends_with(lines[0].trim_start_matches("/private")), "{shown}");
+    assert!(
+        feat_shown.ends_with(lines[0].trim_start_matches("/private")),
+        "{shown}"
+    );
     assert_eq!(lines[1], "failed with 1", "{shown}");
     assert_eq!(canon(Path::new(lines[2])), canon(repo.root()), "{shown}");
     // `wtm rm` from inside the worktree moves the shell to the main one.
@@ -484,7 +487,7 @@ fn switch_to_a_branch_without_a_worktree_says_how_to_create_it() {
 fn a_mistyped_command_never_suggests_a_delete_command() {
     let repo = TestRepo::new();
     for typo in [
-        "upgrade", "move", "prunee", "remov", "removee", "clen", "cleanup", "rmm",
+        "upgrad", "move", "prunee", "remov", "removee", "clen", "cleanup", "rmm",
     ] {
         let assert = repo.wtm().arg(typo).assert().code(2);
         let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();

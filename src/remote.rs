@@ -2225,7 +2225,7 @@ mod tests {
             assert_eq!(facts(host), facts(local), "{name}");
         }
 
-        let going = prune_candidates(repo, true, true, true);
+        let going = prune_candidates(repo, true, true, true).unwrap();
         let (kept, going): (Vec<_>, Vec<_>) =
             going.into_iter().partition(|c| c.kept_because().is_some());
         let names = |list: &[PruneCandidate]| {

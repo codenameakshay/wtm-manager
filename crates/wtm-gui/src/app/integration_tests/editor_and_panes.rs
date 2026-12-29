@@ -18,6 +18,12 @@ fn clear_editor_variables() {
     std::env::remove_var("EDITOR");
 }
 
+/// Set `editor` in the config on disk, which a reload reads again.
+fn set_config_editor(fx: &Fixture, command: &str) {
+    let file = fx.root().join(".worktree.local.toml");
+    std::fs::write(file, format!("editor = '''{command}'''\n")).unwrap();
+}
+
 #[gpui::test]
 fn first_open_in_editor_asks_then_opens_and_remembers(cx: &mut TestAppContext) {
     let fx = Fixture::new();
@@ -98,8 +104,8 @@ fn the_app_setting_wins_over_the_config_and_can_be_cleared(cx: &mut TestAppConte
     clear_editor_variables();
     let out = tempfile::tempdir().unwrap();
     let (from_config, from_app) = (out.path().join("config"), out.path().join("app"));
-    let mut repo = fx.open();
-    repo.config.editor = Some(recording_editor(&from_config));
+    set_config_editor(&fx, &recording_editor(&from_config));
+    let repo = fx.open();
     let prefs = Prefs {
         editor: Some(recording_editor(&from_app)),
         ..Prefs::default()
@@ -121,8 +127,8 @@ fn the_app_setting_wins_over_the_config_and_can_be_cleared(cx: &mut TestAppConte
 fn an_editor_that_cannot_start_leads_back_to_the_question(cx: &mut TestAppContext) {
     let fx = Fixture::new();
     clear_editor_variables();
-    let mut repo = fx.open();
-    repo.config.editor = Some("definitely-not-a-real-wtm-editor".to_string());
+    set_config_editor(&fx, "definitely-not-a-real-wtm-editor");
+    let repo = fx.open();
     let (view, cx) = open_app(cx, Some(repo));
     cx.run_until_parked();
     cx.simulate_keystrokes("enter");
