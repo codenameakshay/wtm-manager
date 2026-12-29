@@ -9,11 +9,10 @@
   drifts out of sync with the crate that actually gets built.
 
   There is deliberately no `CFBundleDocumentTypes` / `CFBundleTypeExtensions`
-  here: `wtm` (see `src/commands/app.rs`) launches the app with
-  `open -a WTM.app --args <repo-path>`, which hands the path to the process
-  as a plain argv[1] — it does not go through LaunchServices' "open this
-  file" document-opening machinery, so no document/UTI declarations are
-  needed for that to work.
+  here: `wtm` (see `src/commands/app.rs`) opens the app with
+  `open -a WTM.app <repo-path>`. macOS delivers the folder to an app named
+  that way whether or not it declares document types, and declaring folders
+  would offer wtm in Finder's "Open With" for every folder.
 -->
 <plist version="1.0">
 <dict>

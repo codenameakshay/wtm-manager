@@ -187,13 +187,6 @@ pub fn refresh_repo_metadata(repo: &OpenRepo) -> (Option<String>, RemoteUrlCache
     }
 }
 
-/// Resolve the repository containing the current working directory, if any.
-/// Used when the app is launched from a terminal inside a repo.
-pub fn open_repo_from_cwd() -> Option<OpenRepo> {
-    let cwd = std::env::current_dir().ok()?;
-    open_repo(&cwd).ok()
-}
-
 /// List worktrees for a repository.
 ///
 /// `with_status` drives the expensive part (dirty/ahead/behind/merged). Uses

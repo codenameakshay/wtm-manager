@@ -200,7 +200,7 @@ impl Fixture {
     /// `branch` — usable even after the directory has been deleted (e.g. to
     /// simulate a `rm -rf`'d worktree), unlike a path recovered via
     /// `canonicalize`.
-    fn worktree_path(&self, branch: &str) -> PathBuf {
+    pub(super) fn worktree_path(&self, branch: &str) -> PathBuf {
         self.base.join("repo-worktrees").join(branch)
     }
 
@@ -305,7 +305,7 @@ impl Fixture {
     /// one repository to exist. Deliberately does not touch
     /// `WTM_CONFIG_DIR` itself: the owning `Fixture` already holds that for
     /// the whole test, and `EnvGuard::set`'s lock is not reentrant.
-    fn sibling_repo(&self, name: &str) -> PathBuf {
+    pub(super) fn sibling_repo(&self, name: &str) -> PathBuf {
         let root = self.base.join(name);
         std::fs::create_dir_all(&root).unwrap();
         git(&root, &["init", "-b", "main"]);
@@ -316,7 +316,7 @@ impl Fixture {
     }
 
     /// A plain directory that is not a git repository at all.
-    fn non_repo_dir(&self, name: &str) -> PathBuf {
+    pub(super) fn non_repo_dir(&self, name: &str) -> PathBuf {
         let dir = self.base.join(name);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -468,7 +468,7 @@ pub(super) fn run_until<T: 'static>(
 /// unconditionally). Every test in this module that opens a window must
 /// call this first. Idempotent, so it is safe to call once per test with no
 /// matching "re-enable" — no other test module ever constructs a `WtmApp`.
-fn disable_watcher_for_tests() {
+pub(super) fn disable_watcher_for_tests() {
     crate::watcher::DISABLED_FOR_TESTS.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -1764,7 +1764,7 @@ fn with_status_reload_refreshes_dirty_count_for_an_unchanged_selection(cx: &mut 
 // 11. Add repository
 //
 // See this module's doc comment ("What could not be driven headlessly at
-// all") for why these call `finish_add_repository` directly rather than
+// all") for why these call `open_folders` directly rather than
 // `on_add_repository` + `cx.simulate_new_path_selection`: gpui 0.2.2's
 // `TestPlatform::prompt_for_paths` (the "choose a directory" picker
 // `AddRepository` calls) is `unimplemented!()`, unlike `prompt_for_new_path`
@@ -1779,8 +1779,8 @@ fn add_repository_resolves_and_activates_chosen_directory(cx: &mut TestAppContex
     let (view, cx) = open_app(cx, Some(repo));
     cx.run_until_parked();
 
-    view.update_in(cx, |app, _window, cx| {
-        app.finish_add_repository(second.clone(), cx)
+    view.update_in(cx, |app, window, cx| {
+        app.open_folders(vec![second.clone()], window, cx)
     });
     cx.run_until_parked();
 
@@ -1806,8 +1806,8 @@ fn add_repository_rejects_non_repository_directory_with_a_message(cx: &mut TestA
     let (view, cx) = open_app(cx, Some(repo.clone()));
     cx.run_until_parked();
 
-    view.update_in(cx, |app, _window, cx| {
-        app.finish_add_repository(not_a_repo.clone(), cx)
+    view.update_in(cx, |app, window, cx| {
+        app.open_folders(vec![not_a_repo.clone()], window, cx)
     });
     cx.run_until_parked();
 
@@ -1841,15 +1841,15 @@ fn selecting_a_repo_does_not_reorder_the_sidebar(cx: &mut TestAppContext) {
     let (view, cx) = open_app(cx, Some(fx.open()));
     cx.run_until_parked();
 
-    // Add both siblings; each `finish_add_repository` call activates (and
+    // Add both siblings; each `open_folders` call activates (and
     // so `remember`s) the repo it adds, leaving `zulu-repo` the most
     // recently opened of the three.
-    view.update_in(cx, |app, _window, cx| {
-        app.finish_add_repository(alpha.clone(), cx)
+    view.update_in(cx, |app, window, cx| {
+        app.open_folders(vec![alpha.clone()], window, cx)
     });
     cx.run_until_parked();
-    view.update_in(cx, |app, _window, cx| {
-        app.finish_add_repository(zulu.clone(), cx)
+    view.update_in(cx, |app, window, cx| {
+        app.open_folders(vec![zulu.clone()], window, cx)
     });
     cx.run_until_parked();
 

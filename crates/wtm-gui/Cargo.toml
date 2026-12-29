@@ -51,6 +51,14 @@ serde_json = "1.0.151"
 # span multiple `char`s per rendered glyph, so truncating by `.chars()` alone
 # can cut a glyph in half. Already resolved transitively (gpui pulls it in).
 unicode-segmentation = "1.13"
+# Reads the folder URLs macOS sends and builds the "Report a Problem" link.
+# Already resolved transitively (gpui pulls it in).
+url = "2.5"
+
+# Hands a later launch's folders from the listener thread to the window (see
+# `single_instance.rs`). Already resolved transitively (gpui pulls it in).
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+futures = "0.3"
 
 [dev-dependencies]
 tempfile = "3.27.0"

@@ -483,18 +483,33 @@ impl WtmApp {
 
         if self.active.is_none() {
             let theme = self.chrome_theme(cx);
-            let action = ui::button(
+            let choose = ui::button(
                 "empty-add-repository",
-                "Add Repository",
+                "Choose Folder…",
                 ButtonVariant::Primary,
                 &theme,
             )
             .on_click(cx.listener(|this, _, window, cx| {
                 this.on_add_repository(&AddRepository, window, cx);
-            }))
-            .into_any_element();
+            }));
+            let install = ui::button(
+                "empty-install-command",
+                "Install the Terminal Command",
+                ButtonVariant::Ghost,
+                &theme,
+            )
+            .on_click(|_, _, cx| menus::open_command_line_help(cx));
+            let action = div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(theme::SPACE_8))
+                .child(choose)
+                .child(install)
+                .into_any_element();
             return div()
                 .flex_1()
+                .flex()
                 .child(worktree_list::render_no_repo(action, cx))
                 .on_mouse_down(MouseButton::Right, empty_space_menu)
                 .into_any_element();
@@ -535,6 +550,7 @@ impl WtmApp {
             .into_any_element();
             return div()
                 .flex_1()
+                .flex()
                 .child(worktree_list::render_empty(action, cx))
                 .on_mouse_down(MouseButton::Right, empty_space_menu)
                 .into_any_element();
@@ -1719,19 +1735,7 @@ fn render_window_controls(theme: &Theme, cx: &mut Context<WtmApp>) -> impl IntoE
         .child(
             window_control_button("win-close", theme)
                 .child(ui::icon(icons::CLOSE, 12.0, theme.text_faint))
-                .on_click(cx.listener(|_this, _, window, cx| {
-                    // A client-side close button is not the OS-level close
-                    // gesture `main.rs`'s `on_window_should_close` is
-                    // registered against (that hook only fires for a
-                    // platform-originated close request), so calling
-                    // `remove_window` alone would skip it — and with it,
-                    // the window-frame save that hook exists to do. This
-                    // does that save by hand instead, reusing the exact
-                    // function the real close path calls.
-                    let view = cx.entity();
-                    crate::save_prefs_with_window_frame(&view, window, cx);
-                    window.remove_window();
-                })),
+                .on_click(cx.listener(|this, _, window, _| menus::close_window(this, window))),
         )
 }
 

@@ -37,19 +37,37 @@ forgets the registry entry; it never touches anything on disk. **Remove
 Missing from Sidebar** (command palette, or the empty-space context menu)
 forgets every greyed-out entry at once.
 
-**Adding a repository** — the `+` button next to the "Repositories" header,
-`⌘⇧O`, or (when the sidebar is empty) the "Add Repository…" row in its own
-empty state — opens a native folder picker. Choosing a directory resolves it
-to a git repository, adds it to the registry, and selects it, the same
-`activate_repo` path a sidebar click already takes; choosing something that
-isn't a git repository reports that in the footer instead of adding a
-useless entry. All three affordances funnel through the same handler, so
-there's no difference in behavior between them, only in how you reach it.
+**Adding a repository** — the sidebar's **Add Repository** row, `⌘⇧O`, the
+first screen's **Choose Folder…** button, and the menus open a native folder
+picker that takes one or more folders. You can also drop folders on the window.
 
-Opening the app from the Dock or Spotlight (no repository argument) falls
-back, in order: the current working directory's repository (rarely
-meaningful for a Dock launch), then the last repository that was open,
-recorded in `gui.json`.
+- A folder that is a repository, or is inside one, opens that repository.
+- In any other folder the app looks for repositories up to four levels down.
+  One repository opens. Several are listed, so you can pick the ones to add
+  together. Hidden folders, `node_modules`, `target`, `Library` and symlinks
+  are skipped, and so is the inside of a repository. The search runs in the
+  background and reads at most 20,000 folders; the list says so when that
+  limit cut it short.
+- A folder with no repository reports that in the footer.
+
+**One window.** Running `wtm` in another project, or opening the app again,
+brings the window that is already open to the front and switches it to that
+project. If the window was closed (on macOS the app keeps running), it opens
+again. A dialog that was open for the previous project closes. On macOS the
+folder arrives through `open -a WTM.app <folder>`. On Linux and Windows the
+second process hands its folder to the first over a loopback port, protected
+by a random token in `~/.config/wtm/gui-instance.json`, and exits
+(`single_instance.rs`).
+
+Opening the app without a folder falls back, in order: the current working
+directory's repository (rarely meaningful for a Dock launch), then the last
+repository that was open, recorded in `gui.json`.
+
+**The macOS menu bar** has every command with its shortcut. **About wtm**
+shows the version, and **Help** links to this guide, to the instructions for
+installing the terminal command, and to **Report a Problem…**, which opens a
+new GitHub issue with the version and system filled in. While no window is
+open, About, Settings, and Add Repository open one first.
 
 ## Worktree list, status, and live refresh
 
@@ -521,9 +539,8 @@ faking it:
 - **The native folder picker** behind "Add Repository". gpui 0.2.2's
   `TestPlatform` has no way to simulate the open/choose-existing dialog
   `cx.prompt_for_paths` calls — it's `unimplemented!()` and panics if
-  invoked. The resolve-and-activate logic that runs once a path comes back
-  is still tested directly; only the platform picker call itself is
-  untested.
+  invoked. What happens once folders come back is still tested directly,
+  from `open_folders`; only the picker call and the drop itself are untested.
 
 ## Platform support
 

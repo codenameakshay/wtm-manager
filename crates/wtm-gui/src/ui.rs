@@ -856,9 +856,7 @@ pub fn modal_footer(theme: &Theme) -> Div {
 // States
 // ---------------------------------------------------------------------------
 
-/// Centered, muted helper text for an empty state inside a panel — the
-/// "Run `wtm` inside a repository…" line's shape, generalized so other
-/// panels don't have to hand-roll it. A designed empty state (icon,
+/// Centered, muted helper text for an empty state inside a panel. A designed empty state (icon,
 /// headline, hint) should prefer [`empty_state`] instead.
 pub fn empty_hint(text: impl Into<SharedString>, theme: &Theme) -> impl IntoElement {
     div()

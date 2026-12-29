@@ -663,7 +663,7 @@ pub fn render_no_repo(action: AnyElement, cx: &App) -> impl IntoElement {
     ui::empty_state(
         icons::FOLDER_OPEN,
         "No repository open",
-        "Run `wtm` inside a git repository to add it here.",
+        "Choose the folder that holds your Git repositories, or drop it here.",
         Some(action),
         &theme,
     )

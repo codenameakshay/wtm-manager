@@ -11,6 +11,7 @@
 //! `overlay_open`, and `render_modal_backdrop` stay here because nearly
 //! every submodule calls them.
 
+mod add_repositories;
 mod chrome;
 #[cfg(test)]
 mod cleanup_tests;
@@ -24,6 +25,8 @@ mod hosts;
 mod integration_tests;
 mod layout;
 mod loading;
+#[cfg(test)]
+mod open_folders_tests;
 mod selection;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -57,6 +60,7 @@ use crate::dialogs::{
 };
 use crate::diff_view::{self, ChangesState};
 use crate::file_browser::{self, FileBrowserState, SelectedFileDiff};
+use crate::menus;
 use crate::motion;
 use crate::palette::{self, PaletteState};
 use crate::prefs::{self, Appearance, Prefs};
@@ -70,6 +74,8 @@ use crate::window_frame;
 use crate::worktree_list::{self, SortMode};
 use hosts::{CachedHostScan, HostDialog, HostView};
 use loading::DetailLruCache;
+
+pub(crate) use add_repositories::AddRepositoriesState;
 
 actions!(
     wtm,
@@ -107,10 +113,15 @@ actions!(
         OpenPalette,
         /// Focus the worktree-list filter field.
         FocusFilter,
-        /// Open a native folder picker and add the chosen repository to the
-        /// sidebar — the mouse-driven equivalent of running `wtm` inside it
-        /// from a terminal.
+        /// Open a native folder picker and add the repositories in the chosen
+        /// folders to the sidebar.
         AddRepository,
+        /// Open the Add Host form.
+        AddHost,
+        /// Forget sidebar repositories whose folder is gone.
+        RemoveMissingRepositories,
+        /// Open the selected worktree's branch on its remote host.
+        OpenOnRemote,
         /// Show the detail panel's Details tab.
         ShowDetailsTab,
         /// Show the detail panel's Files tab (the worktree file browser).
@@ -229,9 +240,9 @@ pub struct WtmApp {
     /// current listing.
     generation: u64,
     /// Dedicated staleness counter for async `open_repo` calls (`select_repo`,
-    /// `finish_add_repository`), kept separate from listing `generation` so a
-    /// failed open never orphans an in-flight listing for the active repo and
-    /// a watcher/⌘R reload never silently drops a pending repo click.
+    /// `open_folders`), kept separate from listing `generation` so a failed
+    /// open never orphans an in-flight listing for the active repo and a
+    /// watcher/⌘R reload never silently drops a pending repo click.
     open_generation: u64,
     loading: bool,
     focus_handle: FocusHandle,
@@ -371,10 +382,6 @@ pub struct WtmApp {
     /// Live GUI preferences, initialized from `prefs::load()` in `main.rs`
     /// and persisted by `save_prefs` on every meaningful change.
     prefs: Prefs,
-    /// Monotonic counter bumped on every `prefs` persistence request so an
-    /// older background `prefs::save` from startup/repo-switch never overwrites
-    /// a newer synchronous preference write.
-    prefs_save_gen: Arc<AtomicU64>,
     /// Terminal-app field in Settings. Empty means `$WTM_TERMINAL` / default.
     terminal_input: Entity<TextInput>,
     _terminal_sub: Subscription,
@@ -444,6 +451,20 @@ pub struct WtmApp {
 /// background persistence tasks and foreground mutations so rapid repo
 /// switches can never race on the shared `.json.tmp` sibling path.
 static PERSIST_LOCK: Mutex<()> = Mutex::new(());
+
+/// Process-wide monotonic counter bumped on every `prefs` persistence request
+/// (including `save_prefs_with_window_frame` on window close/quit), so a
+/// background `prefs::save` from an earlier repo switch — even from a window
+/// that has since been closed — never overwrites newer preferences on disk.
+static PREFS_SAVE_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Persist `prefs` synchronously under [`PERSIST_LOCK`], invalidating any
+/// older background `prefs::save` still waiting to run.
+pub(crate) fn save_prefs_sync(prefs: &Prefs) -> Result<(), String> {
+    PREFS_SAVE_GEN.fetch_add(1, Ordering::AcqRel);
+    let _guard = PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    prefs::save(prefs)
+}
 
 /// Monotonic per-path "forgotten" generation so a background
 /// `registry::remember` spawned before `forget_repo` / `forget_missing_repos`
@@ -602,7 +623,6 @@ impl WtmApp {
             settings_config_paths: settings::ConfigPathsStatus::default(),
             newer_version: None,
             prefs,
-            prefs_save_gen: Arc::new(AtomicU64::new(0)),
             terminal_input,
             _terminal_sub: terminal_sub,
             filter_input,
@@ -880,6 +900,25 @@ impl Render for WtmApp {
             .on_action(cx.listener(Self::on_run_command))
             .on_action(cx.listener(Self::on_focus_next))
             .on_action(cx.listener(Self::on_focus_prev))
+            .on_action(
+                cx.listener(|this, _: &AddHost, window, cx| this.open_add_host_dialog(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &RemoveMissingRepositories, _, cx| {
+                if !this.overlay_open() {
+                    this.forget_missing_repos(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenOnRemote, window, cx| {
+                this.open_remote_selected(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &menus::OpenInEditor, window, cx| {
+                this.on_open_selected(&OpenSelected, window, cx)
+            }))
+            .on_action(|_: &menus::Minimize, window, _| window.minimize_window())
+            .on_action(|_: &menus::Zoom, window, _| window.zoom_window())
+            .on_action(cx.listener(|this, _: &menus::CloseWindow, window, _| {
+                menus::close_window(this, window)
+            }))
             .size_full()
             .flex()
             .text_color(theme.text)
@@ -911,6 +950,7 @@ impl Render for WtmApp {
                     .child(self.render_footer(window, cx)),
             )
             .child(self.render_detail_panel(window, cx))
+            .child(self.render_drop_target(&theme, cx))
             // Rendered last and via `deferred` so it paints above the list
             // and sidebar regardless of source order, and is never clipped
             // by their `overflow_hidden`/scroll containers.

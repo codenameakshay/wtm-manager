@@ -49,6 +49,12 @@ impl WtmApp {
                 &theme,
                 cx,
             )),
+            Dialog::AddRepositories(state) => Some(Self::render_add_repositories_dialog(
+                state,
+                &self.dialog_safe_focus,
+                &theme,
+                cx,
+            )),
         }
     }
 
