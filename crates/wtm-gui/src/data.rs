@@ -675,6 +675,7 @@ fn on_path(name: &str) -> bool {
 /// here would block for as long as the user keeps the terminal open.
 pub fn open_in_terminal(path: &Path, app: Option<&str>) -> Result<(), String> {
     wtm::platform::ensure_local(path).map_err(|e| e.to_string())?;
+    let _ = wtm::shell_env::wait();
     #[cfg(target_os = "macos")]
     {
         let terminal = effective_terminal(app);
