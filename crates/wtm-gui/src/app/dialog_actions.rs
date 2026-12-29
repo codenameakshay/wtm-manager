@@ -206,12 +206,14 @@ impl WtmApp {
         // create dialog already makes for its own setup commands.
         let closed_run_command = self.run_command.take().is_some();
         let closed_host_dialog = self.host_dialog.take().is_some();
+        let closed_editor_prompt = self.editor_prompt.take().is_some();
         if closed_dialog
             || closed_settings
             || closed_palette
             || closed_bulk_remove
             || closed_run_command
             || closed_host_dialog
+            || closed_editor_prompt
         {
             window.focus(&self.focus_handle);
             cx.notify();
@@ -1079,7 +1081,7 @@ impl WtmApp {
             Ok(row_ix) => {
                 self.select(row_ix, cx);
                 if open_in_editor {
-                    self.open_row_in_editor(row_ix, cx);
+                    self.open_row_in_editor(row_ix, window, cx);
                 }
             }
             Err(cmd_id) => {

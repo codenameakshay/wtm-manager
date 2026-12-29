@@ -27,6 +27,7 @@ mod data;
 mod detail_panel;
 mod dialogs;
 mod diff_view;
+mod editors;
 mod file_browser;
 mod motion;
 mod palette;
@@ -255,6 +256,13 @@ fn save_prefs_with_window_frame(view: &gpui::Entity<WtmApp>, window: &gpui::Wind
 }
 
 fn main() {
+    // This process may be the one the login shell runs to report its
+    // environment, not the app.
+    if wtm::shell_env::print_if_requested() {
+        return;
+    }
+    wtm::shell_env::load_in_background();
+
     let requested_repo = std::env::args().nth(1).map(PathBuf::from);
     let prefs = prefs::load();
 
@@ -357,6 +365,7 @@ fn main() {
 
             cx.open_window(options, |window, cx| {
                 let view = cx.new(|cx| WtmApp::new(initial, prefs.clone(), window, cx));
+                view.update(cx, |app, cx| app.report_shell_env(cx));
 
                 // Ask the compositor to let the app draw its own frame
                 // (a title bar with no OS buttons, and — when granted —

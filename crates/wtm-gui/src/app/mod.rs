@@ -15,6 +15,7 @@ mod chrome;
 mod commands;
 mod dialog_actions;
 mod dialog_forms;
+mod editor;
 mod hosts;
 #[cfg(test)]
 mod integration_tests;
@@ -50,6 +51,7 @@ use crate::dialogs::{
     self, CreatePhase, CreateState, Dialog, ProgressState, PruneState, RemoveState, StreamMsg,
 };
 use crate::diff_view::{self, ChangesState};
+use crate::editors::Editor;
 use crate::file_browser::{self, FileBrowserState, SelectedFileDiff};
 use crate::motion;
 use crate::palette::{self, PaletteState};
@@ -62,6 +64,7 @@ use crate::ui::{self, ButtonVariant};
 use crate::watcher::{RepoWatcher, WatchEvent, WatchTarget};
 use crate::window_frame;
 use crate::worktree_list::{self, SortMode};
+use editor::EditorPrompt;
 use hosts::{CachedHostScan, HostDialog, HostView};
 use loading::DetailLruCache;
 
@@ -367,6 +370,14 @@ pub struct WtmApp {
     /// Terminal-app field in Settings. Empty means `$WTM_TERMINAL` / default.
     terminal_input: Entity<TextInput>,
     _terminal_sub: Subscription,
+    /// Editors found on this machine, for Settings and the editor dialog.
+    editors: Vec<Editor>,
+    /// Custom editor command field, shared by Settings and the editor dialog.
+    editor_input: Entity<TextInput>,
+    _editor_sub: Subscription,
+    /// The "choose an editor" dialog, mutually exclusive with `dialog` and
+    /// the other overlays.
+    editor_prompt: Option<EditorPrompt>,
     /// Type-to-filter field shown in the list header (⌘F focuses it,
     /// Escape while it has focus clears it — see its `Changed`/`Cancel`
     /// subscription wired in `new`). Always present rather than
@@ -529,6 +540,13 @@ impl WtmApp {
             }
         });
 
+        let editor_input = cx.new(|cx| TextInput::new("e.g. code --new-window", window, cx));
+        let editor_sub = cx.subscribe_in(&editor_input, window, {
+            move |app: &mut WtmApp, _input, event, window, cx| {
+                app.on_editor_input(event, window, cx)
+            }
+        });
+
         let mut this = Self {
             repos: sidebar_sorted(registry::load().entries()),
             missing_repos: HashSet::new(),
@@ -593,6 +611,10 @@ impl WtmApp {
             prefs_save_gen: Arc::new(AtomicU64::new(0)),
             terminal_input,
             _terminal_sub: terminal_sub,
+            editors: Vec::new(),
+            editor_input,
+            _editor_sub: editor_sub,
+            editor_prompt: None,
             filter_input,
             _filter_sub: filter_sub,
             multi_selected: BTreeSet::new(),
@@ -674,6 +696,7 @@ impl WtmApp {
             || self.bulk_remove.is_some()
             || self.run_command.is_some()
             || self.host_dialog.is_some()
+            || self.editor_prompt.is_some()
     }
 
     /// `Theme::of(cx)` for the background shell specifically — the
@@ -752,30 +775,14 @@ impl Render for WtmApp {
         let theme = Theme::of(cx);
 
         // Width-adaptive state, resolved once per render before anything
-        // below reads it — see `layout`'s module doc. Two things happen
-        // here, both driven purely by the current viewport width:
-        //
-        // 1. The detail panel's `narrow_override` (see that field's doc)
-        //    is dropped the instant the window is wide enough that it
-        //    isn't overriding anything — so a *future* narrowing
-        //    auto-collapses fresh rather than staying silently exempted by
-        //    a click from an earlier, unrelated narrow session.
-        // 2. The Files/Changes tabs' wide panel (`layout::wide_tabs_fit`)
-        //    has no user override at all (see `layout::WIDE_TABS_BREAKPOINT`'s
-        //    doc: below it, the list column the wide panel would leave
-        //    behind isn't just tight, it can go negative) — so if the
-        //    window has narrowed out from under an already-active
-        //    Files/Changes tab, this snaps back to Details before the tree
-        //    below ever builds, rather than painting a tab whose panel
-        //    doesn't fit for one frame and then yanking it back.
+        // below reads it — see `layout`'s module doc. The detail panel's
+        // `narrow_override` (see that field's doc) is dropped the instant the
+        // window is wide enough that it isn't overriding anything — so a
+        // *future* narrowing auto-collapses fresh rather than staying silently
+        // exempted by a click from an earlier, unrelated narrow session.
         let viewport_width = f32::from(window.viewport_size().width);
         self.detail_panel_narrow_override =
             layout::narrow_override_after_resize(viewport_width, self.detail_panel_narrow_override);
-        if !layout::wide_tabs_fit(viewport_width)
-            && matches!(self.detail_tab, DetailTab::Files | DetailTab::Changes)
-        {
-            self.detail_tab = DetailTab::Details;
-        }
 
         // The list is the window's subject, so it holds focus by default —
         // but only when no overlay is open. Gated on `overlay_open()`, not
@@ -800,6 +807,7 @@ impl Render for WtmApp {
                 &self.prefs,
                 self.active.as_ref(),
                 &self.settings_config_paths,
+                self.render_editor_setting(&theme, cx),
                 self.terminal_input.clone(),
                 &self.settings_scroll,
                 &theme,
@@ -813,6 +821,8 @@ impl Render for WtmApp {
             Some(self.render_run_command_dialog(&theme, cx))
         } else if self.host_dialog.is_some() {
             Some(self.render_host_dialog(&theme, cx))
+        } else if self.editor_prompt.is_some() {
+            Some(self.render_editor_prompt(&theme, cx))
         } else {
             self.render_dialog(cx)
         };
@@ -859,7 +869,7 @@ impl Render for WtmApp {
             // The root itself stays unpainted so the window's blurred backing
             // shows through the sidebar, the way a native source list does.
             // Only the content column gets an opaque surface.
-            .when(self.sidebar_visible, |this| {
+            .when(self.panes(window).sidebar, |this| {
                 this.child(self.render_sidebar(cx))
             })
             .child(
