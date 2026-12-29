@@ -60,9 +60,9 @@ pub enum Failure {
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Failure::Start => "it could not be started",
-            Failure::Timeout => "it took longer than 10 seconds",
-            Failure::NoOutput => "it exited early",
+            Failure::Start => "your shell did not start",
+            Failure::Timeout => "your shell took over 10 s",
+            Failure::NoOutput => "your shell exited early",
         })
     }
 }

@@ -229,13 +229,7 @@ impl WtmApp {
             let result = cx.background_spawn(async { wtm::shell_env::wait() }).await;
             if let Err(e) = result {
                 this.update(cx, |this, cx| {
-                    this.set_error(
-                        format!(
-                            "could not read your shell's settings ({e}); \
-                             commands may not find your tools"
-                        ),
-                        cx,
-                    )
+                    this.set_error(format!("{e}; tools may be missing"), cx)
                 })
                 .ok();
             }
