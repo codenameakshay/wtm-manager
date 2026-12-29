@@ -227,7 +227,7 @@ pub(crate) fn cut_start(path: &str, max: usize) -> String {
     while !kept.is_empty() && display_width(kept) + 1 > max {
         kept = &kept[kept.chars().next().map_or(0, char::len_utf8)..];
     }
-    if let Some(boundary) = kept.find(std::path::MAIN_SEPARATOR) {
+    if let Some(boundary) = kept.find(std::path::is_separator) {
         if boundary + 1 < kept.len() {
             kept = &kept[boundary..];
         }

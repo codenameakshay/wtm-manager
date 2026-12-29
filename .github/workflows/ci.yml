@@ -31,6 +31,11 @@ jobs:
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2
 
+      # tests/cli_everyday.rs skips a shell that is not installed.
+      - name: Install shells for the shell setup tests
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y fish zsh
+
       - name: Check formatting
         run: cargo fmt --all --check
 

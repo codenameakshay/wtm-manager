@@ -132,8 +132,10 @@ pub(crate) struct Message {
 
 /// The whole TUI model. Views are pure functions of this struct.
 pub(crate) struct App {
-    /// All worktrees, in listing order (main first).
+    /// All worktrees, in listing order (main first, then most recent).
     pub rows: Vec<WorktreeInfo>,
+    /// The worktree containing the directory `wtm tui` was launched from.
+    pub current: Option<PathBuf>,
     /// Indices into `rows` matching the current filter, in order.
     pub filtered: Vec<usize>,
     /// Cursor position within `filtered`.
@@ -166,6 +168,7 @@ impl App {
     pub fn new(default_base: Option<String>, protected: Vec<String>) -> Self {
         App {
             rows: Vec::new(),
+            current: None,
             filtered: Vec::new(),
             cursor: 0,
             marked: BTreeSet::new(),
@@ -258,8 +261,9 @@ impl App {
         }
     }
 
-    fn on_rows(&mut self, rows: Vec<WorktreeInfo>, with_status: bool) -> Vec<Effect> {
+    fn on_rows(&mut self, mut rows: Vec<WorktreeInfo>, with_status: bool) -> Vec<Effect> {
         let keep = self.selected_path();
+        crate::worktree::sort_by_recent(&mut rows);
         self.rows = rows;
         if with_status {
             self.status_loading = false;
@@ -997,11 +1001,11 @@ mod tests {
 
     #[test]
     fn prune_uses_marked_rows_and_confirms() {
-        let mut app = app_with(vec![
-            info("main", true),
-            with_status(info("feat-a", false), false, false),
-            with_status(info("done", false), false, true),
-        ]);
+        let mut feat = with_status(info("feat-a", false), false, false);
+        feat.head_time = Some(200);
+        let mut done = with_status(info("done", false), false, true);
+        done.head_time = Some(100);
+        let mut app = app_with(vec![info("main", true), feat, done]);
         // Mark feat-a (not merged, would never be auto-selected).
         app.update(key(KeyCode::Char('j')));
         app.update(key(KeyCode::Char(' ')));
@@ -1275,6 +1279,43 @@ mod tests {
             message.contains(crate::platform::FOREIGN_LOCK_REASON),
             "{message}"
         );
+    }
+
+    #[test]
+    fn rows_sort_by_recent_and_reload_keeps_cursor_on_same_path() {
+        let mut old = info("alpha", false);
+        old.head_time = Some(100);
+        let mut recent = info("zeta", false);
+        recent.head_time = Some(300);
+        let mut unknown = info("beta", false);
+        unknown.head_time = None;
+        let main = info("main", true);
+
+        let mut app = app_with(vec![
+            old.clone(),
+            unknown.clone(),
+            main.clone(),
+            recent.clone(),
+        ]);
+        let names: Vec<&str> = app.rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["main", "zeta", "alpha", "beta"]);
+
+        // Move to alpha (index 2).
+        app.update(key(KeyCode::Char('j')));
+        app.update(key(KeyCode::Char('j')));
+        assert_eq!(app.selected().unwrap().name, "alpha");
+
+        // Reload with alpha now more recent than zeta: cursor stays on alpha.
+        old.head_time = Some(400);
+        app.update(Msg::RowsLoaded {
+            generation: 0,
+            rows: vec![main, recent, unknown, old],
+            with_status: true,
+        });
+        let names: Vec<&str> = app.rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["main", "alpha", "zeta", "beta"]);
+        assert_eq!(app.cursor, 1);
+        assert_eq!(app.selected().unwrap().path, wt_path("alpha"));
     }
 
     #[test]

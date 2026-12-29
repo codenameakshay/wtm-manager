@@ -342,12 +342,19 @@ pub fn color_enabled(mode: ColorMode, is_tty: bool) -> bool;
 /// GUI's path display).
 pub fn abbreviate_path(path: &std::path::Path, home: Option<&std::path::Path>) -> String;
 
-/// Human table for `wtm list`. Columns: NAME (branch or registry name, main
-/// marked), PATH (with ~ abbreviation), HEAD, AHEAD/BEHIND ("↑2 ↓1", "-"
-/// when no upstream, "gone" when upstream_gone), STATUS badges
+/// Human table for `wtm list`. Columns: NAME (branch or registry name),
+/// PATH (with ~ abbreviation), HEAD, AHEAD/BEHIND ("↑2 ↓1", "-" when no
+/// upstream, "gone" when upstream_gone), STATUS badges
 /// (dirty/merged/missing/locked/prunable, colored when enabled). When status
-/// was skipped, omit the status-derived columns.
+/// was skipped, omit the status-derived columns. For pipes and files, where
+/// the layout must stay stable: `*` marks main.
 pub fn render_table(items: &[WorktreeInfo], color: bool, with_status: bool) -> String;
+
+/// The same table for a terminal `width` columns wide: `*` marks `current`,
+/// `[main]` labels main, and each worktree stays on one line (the path is cut
+/// at the front, then the name at the end). `wtm list` sorts these rows with
+/// `worktree::sort_by_recent`.
+pub fn render_terminal_table(items: &[WorktreeInfo], current: Option<&Path>, width: usize, color: bool, with_status: bool) -> String;
 
 /// `--json`: serde_json pretty array of WorktreeInfo, stable field names as
 /// declared in model.rs.
@@ -388,8 +395,8 @@ pub enum Command {
     Path(PathArgs),
     App,                 // alias: gui; open the desktop app
     Tui,                 // alias: ui; the full-screen interactive TUI
-    Init(InitArgs),      // shell: zsh|bash; fish is completions-only
-    Completions(CompletionsArgs),  // zsh|bash|fish
+    Init(InitArgs),      // --install [shell]; shell: zsh|bash|fish|nushell (nu); powershell on Windows
+    Completions(CompletionsArgs),  // zsh|bash|fish (powershell on Windows)
     Config(ConfigArgs),  // subcommands: path, init
 }
 ```
@@ -452,9 +459,12 @@ Key behaviors:
   after informing the user via stderr note; still safe. --with-branch ⇒
   branch_delete after successful removal, but refuse for protected branches.
   `--json` prints `{ok,action,name,path,branch_deleted}`.
-- switch: resolve worktree; with --print-path (hidden flag) print ONLY the
+- switch: resolve worktree; if the name matches an existing local branch
+  without a worktree, fail with Error::BranchWithoutWorktree, which names the
+  `wtm add` command.
+  With --print-path (hidden flag) print ONLY the
   path to stdout (ALL other UI, including the picker, must go to stderr);
-  without it print the path plus a hint (stderr) about `wtm init zsh`.
+  without it print the path plus a hint (stderr) about `wtm init`.
 - prune: candidates = missing/prunable entries (always) + merged (only with
   --merged) + upstream_gone (only with --gone) + detached HEAD (only with
   --detached; no branch delete; locked detached trees are skipped). Skip main worktree and any
@@ -489,10 +499,19 @@ Key behaviors:
   if name is omitted, discover the nearest Git worktree directly without
   paying for a full registry listing. An explicit `-C` instead scopes
   containment to that repository's registry.
-- init: print the shell function + `eval` of completions for zsh or bash to
-  stdout. Fish has no wrapper: `init fish` returns an error pointing at
-  `wtm completions fish`.
-- completions: clap_complete::generate to stdout (zsh, bash, fish).
+- init: print the shell wrapper to stdout for zsh, bash, fish, or nushell
+  (alias `nu`), and powershell on Windows. Includes completions for zsh, bash,
+  and fish; nushell provides folder switching only. With `--install [SHELL]`
+  (defaulting to `$SHELL`), append the startup line for zsh
+  (`$ZDOTDIR/.zshrc` or `~/.zshrc`), bash (`~/.bashrc`, or on macOS the first
+  existing `~/.bash_profile`, `~/.bash_login`, or `~/.profile`, or a new
+  `~/.bash_profile`, unless it already loads `.bashrc`), or fish
+  (`$XDG_CONFIG_HOME/fish/config.fish` or `~/.config/fish/config.fish`). Skip
+  if the file already has a `wtm init` line, never edit existing lines, and
+  print the file and exact lines added. For nushell and powershell, print the
+  manual steps instead.
+- completions: clap_complete::generate to stdout (zsh, bash, fish, and
+  powershell on Windows).
 - config path: print global path and (if in a repo) repo-level paths with
   existence markers. config init: scaffold_repo_config.
 
@@ -507,17 +526,20 @@ Key behaviors:
   contains only the path.
 - Use inquire::Select with the worktree display names, fuzzy filter enabled.
 
-### Shell wrapper (`wtm init zsh|bash` output; identical for both plus
-completions differ)
+### Shell wrapper (`wtm init <shell>` output)
+
+The zsh and bash version. The fish and Nushell versions do the same. Never name
+a wrapper variable `status`: it is read-only in zsh and special in fish.
+
 ```sh
 wtm() {
   local cdfile; cdfile="$(mktemp -t wtm-cd.XXXXXX)" || return
-  WTM_CD_FILE="$cdfile" command wtm "$@"; local status=$?
-  if [ "$status" -eq 0 ] && [ -s "$cdfile" ]; then
+  WTM_CD_FILE="$cdfile" command wtm "$@"; local _wtm_rc=$?
+  if [ "$_wtm_rc" -eq 0 ] && [ -s "$cdfile" ]; then
     local target; target="$(cat "$cdfile")"; target="${target%.}"
-    builtin cd -- "$target" || status=$?
+    builtin cd -- "$target" || _wtm_rc=$?
   fi
-  rm -f "$cdfile"; return $status
+  rm -f "$cdfile"; return "$_wtm_rc"
 }
 ```
 The binary only accepts a private, regular, non-symlink file inside the
@@ -526,7 +548,10 @@ paths with newlines and non-UTF-8 bytes intact on Unix.
 zsh completions: `eval "$(command wtm completions zsh)"` needs compdef; emit
 the standard pattern (autoload -Uz compinit guard comment + source the
 completion script via a temp file or `eval`). bash: `eval "$(command wtm
-completions bash)"`.
+completions bash)"`. fish loads its wrapper and completions with
+`command wtm init fish | source`. nushell provides folder switching only;
+users save `wtm init nushell` to `wtm.nu` in the first
+`$nu.user-autoload-dirs` entry.
 
 ## src/main.rs — thin entrypoint
 

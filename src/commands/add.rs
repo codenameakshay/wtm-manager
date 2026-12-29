@@ -558,10 +558,7 @@ fn finish_cd(dest: &Path, req: &CreateRequest) -> Result<()> {
     if req.cd {
         let wrote = crate::cdfile::request(dest)?;
         if !wrote && !req.quiet {
-            eprintln!(
-                "hint: `--cd` needs the shell wrapper; add \
-                 `eval \"$(command wtm init zsh)\"` (or bash) to your shell rc"
-            );
+            eprintln!("{}", super::init::NO_WRAPPER_HINT);
         }
     }
     Ok(())

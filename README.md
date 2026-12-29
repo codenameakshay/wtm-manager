@@ -355,10 +355,12 @@ Status (dirty/ahead/behind/merged/upstream-gone) loads in the background,
 so the worktree list appears instantly and status badges fill in as they
 resolve.
 
-Layout: the left pane lists every worktree with status badges (branch,
-short HEAD, ahead/behind, dirty, merged/gone/missing markers); the right
-pane shows details for the selected worktree (upstream, path, HEAD, dirty
-files, recent commits).
+Layout: the left pane lists every worktree in the same order as `wtm list`
+(main first, then the most recent commit first) with each branch name shown
+once. `*` marks the worktree you are in, and uncommitted changes show as
+`[dirty]`, alongside short HEAD, ahead/behind, and merged/gone/missing
+markers. The right pane shows details for the selected worktree (upstream,
+path, HEAD, dirty files, recent commits).
 
 | Key | Action |
 | --- | --- |
@@ -381,9 +383,30 @@ files, recent commits).
 ## Shell setup
 
 `wtm` is a regular binary, and a child process can never change its parent
-shell's working directory. So that `wtm switch`, `wtm add --cd`, and the
-TUI's `Enter` action can actually `cd` you into a worktree, add an `eval` of
-`wtm init <shell>` to your shell rc file. This installs a small shell
+shell's working directory. For `wtm switch`, `wtm add --cd`, and the TUI's
+`Enter` action to `cd` you into a worktree, install the shell wrapper:
+
+```sh
+wtm init --install
+```
+
+Without a shell argument, `--install` uses the login shell in `$SHELL`. Pass
+`zsh`, `bash`, or `fish` to choose a shell explicitly. It adds the line to
+that shell's startup file, prints the file and exact lines added, skips files
+that already contain a `wtm init` line, and never edits existing lines. For
+Nushell and PowerShell, `--install` prints the manual steps instead. Open a
+new terminal afterwards.
+
+Startup files used by `--install`:
+
+- zsh: `$ZDOTDIR/.zshrc` or `~/.zshrc`
+- bash: `~/.bashrc`, except on macOS, where Terminal opens login shells.
+  There it uses the first existing file among `~/.bash_profile`,
+  `~/.bash_login`, and `~/.profile` (or a new `~/.bash_profile`), unless that
+  file already loads `.bashrc`.
+- fish: `$XDG_CONFIG_HOME/fish/config.fish` or `~/.config/fish/config.fish`
+
+This installs a small shell
 function named `wtm` that wraps the binary using a temp-file cd mechanism:
 it creates a temp file, exports its path as `$WTM_CD_FILE`, runs the real
 `wtm` binary with your original arguments, and — only after a successful
@@ -391,7 +414,8 @@ command — reads the byte-safe target and uses `cd --` to enter it. It then
 cleans the private temp file and preserves the command or `cd` exit status.
 `wtm switch`, `wtm add --cd`, and the
 TUI's `Enter` action all write to `$WTM_CD_FILE` when it's set; every other
-subcommand is unaffected. It also wires up completions.
+subcommand is unaffected. For zsh, bash, and fish, the wrapper also loads
+completions.
 
 <p align="center">
   <img src="assets/switch.gif" alt="wtm switch dropping you into a worktree via the shell wrapper" width="840">
@@ -401,16 +425,34 @@ This replaces the old stdout-capture-based wrapper: the temp-file mechanism
 works uniformly for plain commands *and* for the full-screen TUI, which owns
 the terminal and can't have its stdout captured that way.
 
-**zsh** (`~/.zshrc`):
+To set up the wrapper manually, add the line for your shell:
+
+**zsh** (`$ZDOTDIR/.zshrc` or `~/.zshrc`):
 
 ```sh
 eval "$(command wtm init zsh)"
 ```
 
-**bash** (`~/.bashrc`):
+**bash** (`~/.bashrc`, or your login profile on macOS):
 
 ```sh
 eval "$(command wtm init bash)"
+```
+
+**fish** (`$XDG_CONFIG_HOME/fish/config.fish` or `~/.config/fish/config.fish`):
+
+```fish
+command wtm init fish | source
+```
+
+The fish setup includes folder switching and completions.
+
+**Nushell** (folder switching only). Run these lines now, and again after each `wtm`
+update:
+
+```nu
+mkdir ($nu.user-autoload-dirs | first)
+wtm init nushell | save -f ($nu.user-autoload-dirs | first | path join wtm.nu)
 ```
 
 **Windows.** PowerShell (Windows PowerShell 5.1 or PowerShell 7) reads the
@@ -421,13 +463,6 @@ wtm init powershell | Out-String | Invoke-Expression
 ```
 
 Git Bash uses `~/.bashrc` with the bash line above.
-
-**fish** (completions only — there is no `wtm init fish` cd wrapper yet):
-
-```sh
-mkdir -p ~/.config/fish/completions
-wtm completions fish > ~/.config/fish/completions/wtm.fish
-```
 
 Open a new shell (or `source` your rc file) afterwards. Without this, `wtm
 switch`/`wtm add --cd`/the TUI's `Enter` still work, but only print the
@@ -474,7 +509,8 @@ commands yourself, or `wtm rm` it.
 ### `wtm list` (alias: `ls`)
 
 List every worktree in the repo's registry: the main worktree first, then
-every linked worktree, wherever it lives on disk. Missing (moved/deleted)
+every linked worktree, wherever it lives on disk. In a terminal, linked
+worktrees are sorted by most recent commit first. Missing (moved/deleted)
 worktrees are shown, never treated as an error.
 
 | Flag | Description |
@@ -482,11 +518,18 @@ worktrees are shown, never treated as an error.
 | `--json` | Emit a JSON array instead of a table. |
 | `--no-status`, `--fast` | Skip per-worktree status computation (dirty/ahead/behind/merged) for near-instant enumeration. |
 
-Columns: `NAME` (branch, or registry name for detached/unnamed heads — main
-is marked), `PATH` (`~`-abbreviated), `HEAD` (short sha), `AHEAD/BEHIND`
-(`↑2 ↓1`, `-` with no upstream, `gone` when the upstream ref was deleted),
-and status badges (`dirty`, `merged`, `missing`, `locked`, `prunable`). The
+Columns: `NAME` (branch, or registry name for detached/unnamed heads),
+`PATH` (`~`-abbreviated), `HEAD` (short sha), `AHEAD/BEHIND` (`↑2 ↓1`, `-`
+with no upstream, `gone` when the upstream ref was deleted), and status
+badges (`dirty`, `merged`, `missing`, `locked`, `prunable`). The
 status-derived columns are omitted entirely when status was skipped.
+
+In a terminal, `*` marks the worktree you are in and `[main]` labels the
+main worktree. Every worktree stays on one line: long paths are cut at the
+front with `…`, then long names at the end (`wtm path <name>` prints the
+full path). The `AHEAD/BEHIND` header becomes `↑/↓` when space is short.
+When output is piped, paths are never cut, rows keep the registry order, and
+`*` marks main. Scripts should use `--json`.
 
 ### `wtm remove <name>` (alias: `rm`)
 
@@ -508,7 +551,9 @@ from disk is safely dropped from the registry.
 ### `wtm switch <name>` (aliases: `cd`, `sw`)
 
 Resolve `<name>` (or show the picker) and print its path so the shell
-wrapper can `cd` there. Without the shell wrapper installed, this just
+wrapper can `cd` there. If `<name>` is a branch without a worktree, it says so
+and gives you the `wtm add` command that creates one. Without the shell
+wrapper installed, this just
 prints the path (plus a hint to set up `wtm init`) — see
 [Shell setup](#shell-setup).
 
@@ -581,11 +626,15 @@ Launch the full-screen interactive TUI — see [TUI](#tui) above. Bare `wtm`
 opens the app instead on a TTY, falling back to this when the app isn't
 installed; elsewhere it prints help.
 
-### `wtm init <shell>`
+### `wtm init [--install] [shell]`
 
-Print the shell integration snippet for `zsh` or `bash` (and, on Windows,
-`powershell`) — see [Shell setup](#shell-setup). Fish has no wrapper yet;
-`wtm init fish` exits with a pointer to `wtm completions fish`.
+Print the shell integration snippet for `zsh`, `bash`, `fish`, or `nushell`
+(alias `nu`), and `powershell` on Windows. See [Shell setup](#shell-setup).
+With `--install`, add the setup line for `zsh`, `bash`, or `fish` to the
+shell's startup file, using the login shell in `$SHELL` when `shell` is
+omitted. It prints the file and exact lines added, adds nothing if the file
+already has a `wtm init` line, and never edits existing lines. For `nushell`
+and `powershell`, `--install` prints the manual steps instead.
 
 ### `wtm completions <shell>`
 
@@ -817,8 +866,8 @@ Codex and other agents that read a repo-root `AGENTS.md` pick up
 something like "install and use the wtm worktree manager" just works. The
 skill's `skills/wtm/scripts/install.sh` also works standalone as an
 automated installer (git check, best-available install method, optional
-zsh/bash shell integration). On Windows, `skills/wtm/scripts/install.ps1`
-does the same for PowerShell. Fish users can run `wtm completions fish`.
+zsh/bash/fish shell integration). On Windows, `skills/wtm/scripts/install.ps1`
+does the same for PowerShell.
 
 ## License
 

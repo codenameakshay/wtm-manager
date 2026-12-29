@@ -571,16 +571,6 @@ fn completions_emit_shell_scripts() {
         .stdout(predicate::str::contains("complete"));
 }
 
-#[test]
-fn init_fish_has_no_wrapper_yet() {
-    let repo = TestRepo::new();
-    repo.wtm()
-        .args(["init", "fish"])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("completions fish"));
-}
-
 // ---------------------------------------------------------------------------
 // Repo config: path_template
 // ---------------------------------------------------------------------------

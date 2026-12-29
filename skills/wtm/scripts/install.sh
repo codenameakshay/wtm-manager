@@ -63,36 +63,41 @@ fi
 shell_name="$(basename "${SHELL:-}")"
 rc_file=""
 init_shell=""
+integration_line=""
 case "$shell_name" in
   zsh)
     rc_file="$HOME/.zshrc"
     init_shell="zsh"
+    integration_line="eval \"\$(command wtm init $init_shell)\""
     ;;
   bash)
     rc_file="$HOME/.bashrc"
     init_shell="bash"
+    integration_line="eval \"\$(command wtm init $init_shell)\""
     ;;
   fish)
-    echo "Fish has no wtm init wrapper yet. Completions only:"
-    echo '  mkdir -p ~/.config/fish/completions'
-    echo '  wtm completions fish > ~/.config/fish/completions/wtm.fish'
-    exit 0
+    if ! wtm init fish >/dev/null 2>&1; then
+      echo "This version of wtm has no fish setup yet. Save completions with:"
+      echo '  mkdir -p ~/.config/fish/completions'
+      echo '  wtm completions fish > ~/.config/fish/completions/wtm.fish'
+      exit 0
+    fi
+    rc_file="${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish"
+    init_shell="fish"
+    integration_line="command wtm init fish | source"
     ;;
   *)
     echo "Unrecognized \$SHELL ('${SHELL:-unset}'); skipping shell integration."
-    echo "To set it up manually, add one of these to your shell rc file:"
+    echo "To set it up manually, add one of these to your shell startup file:"
     # shellcheck disable=SC2016 # literal text shown to the user, not expanded here
     echo '  eval "$(command wtm init zsh)"   # zsh'
     # shellcheck disable=SC2016 # literal text shown to the user, not expanded here
     echo '  eval "$(command wtm init bash)"  # bash'
-    echo "Fish has no cd wrapper yet; save completions with:"
-    echo '  mkdir -p ~/.config/fish/completions'
-    echo '  wtm completions fish > ~/.config/fish/completions/wtm.fish'
+    echo '  command wtm init fish | source   # fish'
+    echo 'For Nushell, see README.md (Shell setup).'
     exit 0
     ;;
 esac
-
-integration_line="eval \"\$(command wtm init $init_shell)\""
 
 if [ -f "$rc_file" ] && grep -q 'wtm init' "$rc_file"; then
   echo "Shell integration already present in $rc_file; leaving it as-is."
@@ -117,6 +122,7 @@ else
 fi
 
 if [ "$do_install" -eq 1 ]; then
+  mkdir -p "$(dirname "$rc_file")"
   {
     echo ""
     echo "# wtm shell integration (cd-on-switch, completions)"

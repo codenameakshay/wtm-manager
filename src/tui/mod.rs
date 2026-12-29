@@ -101,6 +101,10 @@ pub fn run(global: &GlobalArgs) -> Result<()> {
         config.default_base.clone(),
         config.prune.protected_branches.clone(),
     );
+    app.current = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| worktree::containing_light(&ctx, &cwd).ok().flatten())
+        .map(|worktree| worktree.path);
     let mut pending = app.update(Msg::RowsLoaded {
         generation: 0,
         rows,
@@ -119,16 +123,7 @@ pub fn run(global: &GlobalArgs) -> Result<()> {
     if let Some(path) = result? {
         if !cdfile::request(&path)? {
             println!("{}", path.display());
-            #[cfg(windows)]
-            eprintln!(
-                "hint: add `wtm init powershell | Out-String | Invoke-Expression` to your \
-                 $PROFILE to cd automatically"
-            );
-            #[cfg(not(windows))]
-            eprintln!(
-                "hint: install the shell wrapper with `eval \"$(command wtm init zsh)\"` \
-                 (or bash) to cd automatically"
-            );
+            eprintln!("{}", crate::commands::init::NO_WRAPPER_HINT);
         }
     }
     Ok(())

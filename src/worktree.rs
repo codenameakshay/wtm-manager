@@ -680,9 +680,17 @@ pub fn find_light(ctx: &RepoContext, name: &str) -> Result<LightWorktree> {
     }
 }
 
+/// Compares names itself: on a case-insensitive disk, looking up `Feat` would
+/// also find `feat`.
 fn has_local_branch(ctx: &RepoContext, name: &str) -> bool {
-    ctx.open_main()
-        .is_ok_and(|repo| repo.find_branch(name, git2::BranchType::Local).is_ok())
+    ctx.open_main().is_ok_and(|repo| {
+        repo.branches(Some(git2::BranchType::Local))
+            .is_ok_and(|branches| {
+                branches
+                    .flatten()
+                    .any(|(branch, _)| branch.name().is_ok_and(|found| found == Some(name)))
+            })
+    })
 }
 
 /// Resolve `<name>` to a worktree: exact match on registry name, then branch

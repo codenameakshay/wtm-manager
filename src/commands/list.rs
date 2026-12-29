@@ -29,11 +29,10 @@ pub fn run(args: &ListArgs, global: &GlobalArgs) -> Result<()> {
     let color = output::use_color(global.color);
     if std::io::stdout().is_terminal() {
         worktree::sort_by_recent(&mut items);
-        let current = match std::env::current_dir() {
-            Ok(cwd) => worktree::containing_light(&ctx, &cwd)?,
-            Err(_) => None,
-        };
-        let current = current.as_ref().map(|w| w.path.as_path());
+        let current = std::env::current_dir()
+            .ok()
+            .and_then(|cwd| worktree::containing_light(&ctx, &cwd).ok().flatten());
+        let current = current.as_ref().map(|worktree| worktree.path.as_path());
         output::print_terminal_table(&items, current, color, with_status);
     } else {
         output::print_table(&items, color, with_status);
