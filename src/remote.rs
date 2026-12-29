@@ -257,10 +257,16 @@ fn resolve_scanned_repos(parsed: Vec<(RemoteRepo, RepoConfigText)>) -> Vec<Remot
                 files.repo.as_deref(),
                 files.local.as_deref(),
             );
-            repo.protected_branches = config
-                .require_protected_branches()
-                .map(|()| config.prune.protected_branches)
-                .map_err(|e| e.to_string());
+            repo.protected_branches = match files.unreadable {
+                Some(name) => Err(format!(
+                    "can't tell which branches are protected, so nothing was deleted. Fix this first:\n  {}: can't be read on the host",
+                    repo.path.join(name).display()
+                )),
+                None => config
+                    .require_protected_branches()
+                    .map(|()| config.prune.protected_branches)
+                    .map_err(|e| e.to_string()),
+            };
             repo
         })
         .collect()
@@ -850,11 +856,23 @@ tab=$(printf '\t')
 nl='
 '
 oneline() { printf '%s' "$1" | tr '\t\n' '  '; }
+config_files() {
+  for f in .worktree.toml .worktree.local.toml; do
+    [ -e "$1/$f" ] || continue
+    printf 'F\t%s\n' "$f"
+    if [ -f "$1/$f" ] && [ -r "$1/$f" ]; then
+      while IFS= read -r cline || [ -n "$cline" ]; do printf 'T\t%s\n' "$cline"; done < "$1/$f"
+    else
+      printf 'X\n'
+    fi
+  done
+}
 "#;
 
 /// Shared POSIX `sh` helpers for full-host and single-repo scans:
 /// - `R<TAB>path` starts a repository.
-/// - `F<TAB>name` / `T<TAB>line` capture `.worktree.toml` and `.worktree.local.toml`.
+/// - `F<TAB>name` / `T<TAB>line` capture `.worktree.toml` and `.worktree.local.toml`;
+///   `X` after an `F` says the file is there but can't be read.
 /// - `B<TAB>branch<TAB>short<TAB>ctime<TAB>upstream<TAB>track` comes from ONE
 ///   `git for-each-ref` per repo (eliminating per-worktree `log`/`for-each-ref`/`rev-list`).
 /// - `K<TAB>base_name` records the resolved base ref name for merged exclusion.
@@ -930,11 +948,7 @@ scan_one_repo() {
   rp=$(git -C "$repo" rev-parse --is-inside-work-tree --git-dir 2>/dev/null) || return 0
   [ "$rp" = "true${nl}.git" ] || return 0
   printf 'R\t%s\n' "$repo"
-  for f in .worktree.toml .worktree.local.toml; do
-    [ -f "$repo/$f" ] || continue
-    printf 'F\t%s\n' "$f"
-    while IFS= read -r line || [ -n "$line" ]; do printf 'T\t%s\n' "$line"; done < "$repo/$f"
-  done
+  config_files "$repo"
   ohead=; omain=; omaster=
   git -C "$repo" for-each-ref \
     --format='%(refname)%09%(objecttype)%09%(objectname)%09%(objectname:short)%09%(committerdate:unix)%09%(upstream)%09%(upstream:track,nobracket)' \
@@ -1038,11 +1052,7 @@ while IFS= read -r gitdir; do
   rp=$(git -C "$repo" rev-parse --is-inside-work-tree --git-dir 2>/dev/null) || continue
   [ "$rp" = "true${nl}.git" ] || continue
   printf 'R\t%s\n' "$repo"
-  for f in .worktree.toml .worktree.local.toml; do
-    [ -f "$repo/$f" ] || continue
-    printf 'F\t%s\n' "$f"
-    while IFS= read -r line || [ -n "$line" ]; do printf 'T\t%s\n' "$line"; done < "$repo/$f"
-  done
+  config_files "$repo"
   { git -C "$repo" worktree list --porcelain 2>/dev/null; echo; } > "$tmp/wt"
   main=1; reset
   while IFS= read -r line; do
@@ -1157,6 +1167,8 @@ fn parse_sizes_only(output: &str) -> Vec<(PathBuf, u64)> {
 struct RepoConfigText {
     repo: Option<String>,
     local: Option<String>,
+    /// A file that is there but can't be read, so its settings are unknown.
+    unreadable: Option<String>,
 }
 
 /// Per-branch metadata parsed from `B<TAB>` records emitted by the batched
@@ -1272,6 +1284,10 @@ fn parse_scan(output: &str) -> Vec<(RemoteRepo, RepoConfigText)> {
             let contents = target.get_or_insert_with(String::new);
             contents.push_str(text);
             contents.push('\n');
+        } else if line == "X" {
+            if let (Some((_, files, _)), Some(name)) = (repos.last_mut(), open_file) {
+                files.unreadable = Some(name.to_string());
+            }
         } else if let Some(record) = line.strip_prefix("B\t") {
             open_file = None;
             let Some((_, _, meta)) = repos.last_mut() else {
@@ -1577,14 +1593,10 @@ if [ "$f_main" = 1 ]; then
   exit 0
 fi
 if [ "$with_branch" = 1 ] && [ -n "$f_branch" ]; then
-  if [ -f "$repo/.worktree.toml" ] || [ -f "$repo/.worktree.local.toml" ]; then
+  if [ -e "$repo/.worktree.toml" ] || [ -e "$repo/.worktree.local.toml" ]; then
     printf 'NEED_CONFIG\n'
     printf 'R\t%s\n' "$repo"
-    for f in .worktree.toml .worktree.local.toml; do
-      [ -f "$repo/$f" ] || continue
-      printf 'F\t%s\n' "$f"
-      while IFS= read -r cline || [ -n "$cline" ]; do printf 'T\t%s\n' "$cline"; done < "$repo/$f"
-    done
+    config_files "$repo"
     if [ -n "$f_lockr" ]; then f_lockr=$(oneline "$f_lockr"); fi
     printf 'W\t0\t0\t%s\t%s\t%s\t%s\t\t\t\t\t0\t0\t\t%s\t%s\n' \
       "$f_locked" "$f_prunable" "$f_branch" "$f_head" "$f_lockr" "$f_wt"
@@ -2066,6 +2078,31 @@ mod tests {
         );
         assert_eq!(files.local, None);
         assert_eq!(parsed[0].0.worktrees.len(), 1);
+    }
+
+    #[test]
+    fn a_config_file_that_cannot_be_read_leaves_the_protected_branches_unknown() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = crate::platform::canonicalize(tmp.path()).unwrap();
+        let main = base.join("app");
+        init_repo(&main);
+        git(&main, &["worktree", "add", "-b", "feat", "../feat"]);
+        // A directory can't be read as a file, whoever runs the test.
+        fs::create_dir(main.join(".worktree.local.toml")).unwrap();
+
+        let root = posix(&base).to_string_lossy().into_owned();
+        for script in [
+            scan_script(std::slice::from_ref(&root), false),
+            scan_light_script(std::slice::from_ref(&root)),
+            targeted_rm_script(&posix(&base.join("feat")), false, true, &[]),
+        ] {
+            let repos = resolve_scanned_repos(parse_scan(&run_local(&script)));
+            assert_eq!(repos.len(), 1, "{script}");
+            let error = repos[0].protected_branches.as_ref().unwrap_err();
+            assert!(error.contains(".worktree.local.toml"), "{error}");
+            assert!(prune_candidates(&repos[0], true, true, true).is_err());
+        }
+        assert!(base.join("feat").exists());
     }
 
     #[test]
