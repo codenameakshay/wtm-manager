@@ -14,16 +14,10 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 available="$(cat)"
 
-# `<version>` in a promised name matches any version.
 promised="$(
 	cd "$root"
-	find README.md docs skills -type f \( -name '*.md' -o -name '*.html' -o -name '*.js' -o -name '*.sh' -o -name '*.ps1' \) \
-		-exec awk '1' {} + |
-		sed 's/<version>/__WTM_VERSION__/g' |
-		LC_ALL=C tr -cs 'A-Za-z0-9_.-' '\n' |
-		sed -e 's/\.*$//' -e 's/\.sha256$//' -e 's/__WTM_VERSION__/<version>/g' |
-		{ grep -xE '(WTM|wtm)-([A-Za-z0-9_.-]|<version>)+\.(zip|deb|dmg|msi|tar\.xz|sh|ps1)' || [ "$?" -eq 1 ]; } |
-		sort -u
+	find README.md docs skills -type f \( -name '*.md' -o -name '*.html' -o -name '*.js' -o -name '*.sh' -o -name '*.ps1' \) -exec cat {} + |
+		{ grep -oE '\b(WTM|wtm)-([A-Za-z0-9_.-]|<version>)+\.(zip|deb|dmg|msi|tar\.xz|sh|ps1)\b' || true; } | sort -u
 )"
 if [ -z "$promised" ]; then
 	echo "error: found no downloads in the docs, so there is nothing to check" >&2
@@ -31,44 +25,24 @@ if [ -z "$promised" ]; then
 fi
 
 missing=0
-matches() {
-	local pattern
-	pattern="$(sed -e 's/\./\\./g' -e 's/<version>/[0-9][0-9A-Za-z.-]*/g' <<<"$1")"
-	grep -xE -- "$pattern" <<<"$available"
+need() {
+	if grep -qxF -- "$1" <<<"$available"; then
+		echo "ok       $1"
+	else
+		echo "MISSING  $1"
+		missing=$((missing + 1))
+	fi
 }
 
 while IFS= read -r name; do
-	found="$(matches "$name" || true)"
-	if [ -n "$found" ]; then
-		echo "ok       $name"
-	else
-		echo "MISSING  $name"
-		missing=$((missing + 1))
-	fi
-	case "$name" in
+	# `<version>` in a promised name stands for any version.
+	pattern="$(sed -e 's/\./\\./g' -e 's/<version>/[0-9][0-9A-Za-z.-]*/' <<<"$name")"
+	file="$(grep -xE -m1 -- "$pattern" <<<"$available" || true)"
+	file="${file:-$name}"
+	need "$file"
+	case "$file" in
 	*.sh | *.ps1) ;;
-	*)
-		if [ -n "$found" ]; then
-			all_have_sha=true
-			while IFS= read -r file; do
-				if ! grep -qxF -- "$file.sha256" <<<"$available"; then
-					all_have_sha=false
-					break
-				fi
-			done <<<"$found"
-			if [ "$all_have_sha" = true ]; then
-				echo "ok       $name.sha256"
-			else
-				echo "MISSING  $name.sha256"
-				missing=$((missing + 1))
-			fi
-		elif matches "$name.sha256" >/dev/null 2>&1; then
-			echo "ok       $name.sha256"
-		else
-			echo "MISSING  $name.sha256"
-			missing=$((missing + 1))
-		fi
-		;;
+	*) need "$file.sha256" ;;
 	esac
 done <<<"$promised"
 

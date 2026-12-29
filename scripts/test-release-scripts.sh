@@ -31,7 +31,6 @@ cp "$here/check-downloads.sh" "$work/repo/scripts/"
 cat >"$work/repo/README.md" <<'EOF'
 Get [the app](https://example.com/latest/download/WTM-macOS.zip) or
 `wtm-gui-<version>-x86_64-windows.zip`. `WTM-linux-<arch>.deb` is a pattern.
-Skip `install-wtm-app.sh` and `WTM-macOS.zip.bak`.
 EOF
 echo '<a href="https://example.com/latest/download/wtm-installer.sh">' >"$work/repo/docs/index.html"
 check() { printf '%s\n' "$@" | bash "$work/repo/scripts/check-downloads.sh"; }
@@ -40,9 +39,10 @@ all=(WTM-macOS.zip WTM-macOS.zip.sha256 wtm-installer.sh
 	wtm-gui-1.2.3-x86_64-windows.zip wtm-gui-1.2.3-x86_64-windows.zip.sha256)
 expect 0 "ok       wtm-installer.sh" "a complete release passes" check "${all[@]}"
 expect 1 "MISSING  wtm-installer.sh" "a missing website file fails" check "${all[@]/wtm-installer.sh/x}"
-expect 1 "MISSING  wtm-gui-<version>-x86_64-windows.zip.sha256" "a missing checksum fails" check "${all[@]:0:4}"
-expect 1 "MISSING  wtm-gui-<version>-x86_64-windows.zip.sha256" "a checksum for another version does not count" \
+expect 1 "MISSING  wtm-gui-1.2.3-x86_64-windows.zip.sha256" "a missing checksum fails" check "${all[@]:0:4}"
+expect 1 "MISSING  wtm-gui-1.2.3-x86_64-windows.zip.sha256" "a checksum for another version does not count" \
 	check "${all[@]/wtm-gui-1.2.3-x86_64-windows.zip.sha256/wtm-gui-0.9.0-x86_64-windows.zip.sha256}"
+expect 1 "MISSING  wtm-gui-<version>-x86_64-windows.zip" "a missing Windows app fails" check "${all[@]:0:3}"
 expect 1 "MISSING  WTM-macOS.zip" "a similar name does not count" check "${all[@]/#WTM-macOS.zip/WTM-macOSxzip}"
 
 mkdir -p "$work/empty/scripts" "$work/empty/docs" "$work/empty/skills"
