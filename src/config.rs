@@ -510,16 +510,45 @@ impl<'a> LayerReader<'a> {
 /// uses the repository. Letter case is ignored, because the file system may
 /// ignore it too. An index that can't be read counts as "yes".
 fn local_config_is_committed(ctx: &RepoContext) -> bool {
-    let is_local_config =
-        |path: &[u8]| String::from_utf8_lossy(path).to_lowercase() == LOCAL_CONFIG_FILENAME;
     match load_index_with_hint(&ctx.git_dir.join("index"), None) {
         IndexLoad::Missing => false,
-        IndexLoad::Parsed(index) => index.entries.iter().any(|e| is_local_config(&e.path)),
+        IndexLoad::Parsed(index) => index.entries.iter().any(|e| names_local_config(&e.path)),
+        // libgit2 can't read every index git writes (a split one, for one).
         IndexLoad::Fallback => ctx
             .open_main()
-            .and_then(|repo| Ok(repo.index()?.iter().any(|e| is_local_config(&e.path))))
+            .and_then(|repo| Ok(repo.index()?.iter().any(|e| names_local_config(&e.path))))
+            .or_else(|_| {
+                tracked_dotfiles(ctx).map(|names| names.iter().any(|n| names_local_config(n)))
+            })
             .unwrap_or(true),
     }
+}
+
+/// Would the file system open `.worktree.local.toml` for this tracked path?
+/// Letter case is ignored, and so are the characters HFS+ ignores in a name.
+fn names_local_config(path: &[u8]) -> bool {
+    let hfs_ignores = |c: char| matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}');
+    String::from_utf8_lossy(path)
+        .to_lowercase()
+        .replace(hfs_ignores, "")
+        == LOCAL_CONFIG_FILENAME
+}
+
+/// Every tracked path in the main worktree's top folder that starts with a
+/// dot, as git itself lists them.
+fn tracked_dotfiles(ctx: &RepoContext) -> Result<Vec<Vec<u8>>> {
+    let listed = crate::gitcmd::run_capture(
+        &ctx.main_root,
+        &["ls-files", "-z", "--cached", "--", ":(top,glob).*"],
+    )?;
+    if !listed.status.success() {
+        return Err(Error::Config("git ls-files failed".to_string()));
+    }
+    Ok(listed
+        .stdout
+        .split(|b| *b == 0)
+        .map(<[u8]>::to_vec)
+        .collect())
 }
 
 /// List `.worktree.local.toml` in the repository's own `info/exclude`, which
@@ -965,7 +994,11 @@ protected_branches = ["main", "release"]
         let (_tmp, ctx) = repo();
         write(&ctx, "blob", "x");
         let blob = git(&ctx.main_root, &["hash-object", "-w", "blob"]);
-        for name in [".WorkTree.Local.TOML", ".wor\u{212a}tree.local.toml"] {
+        for name in [
+            ".WorkTree.Local.TOML",
+            ".wor\u{212a}tree.local.toml",
+            ".worktree\u{200c}.local.toml\u{feff}",
+        ] {
             let entry = format!("100644,{blob},{name}");
             git(
                 &ctx.main_root,
@@ -981,6 +1014,22 @@ protected_branches = ["main", "release"]
 
         std::fs::write(ctx.git_dir.join("index"), "garbage").unwrap();
         assert!(local_config_is_committed(&ctx), "unreadable index");
+    }
+
+    #[test]
+    fn a_split_index_still_tells_whether_the_local_config_is_committed() {
+        let (_tmp, ctx) = repo();
+        write(&ctx, LOCAL_CONFIG_FILENAME, "");
+        git(&ctx.main_root, &["add", "-f", LOCAL_CONFIG_FILENAME]);
+        git(&ctx.main_root, &["commit", "-q", "-m", "local"]);
+        git(&ctx.main_root, &["update-index", "--split-index"]);
+        assert!(local_config_is_committed(&ctx), "tracked");
+
+        git(
+            &ctx.main_root,
+            &["rm", "-q", "--cached", LOCAL_CONFIG_FILENAME],
+        );
+        assert!(!local_config_is_committed(&ctx), "your own file");
     }
 
     #[test]
