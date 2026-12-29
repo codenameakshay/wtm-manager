@@ -237,11 +237,8 @@ print $env.PWD",
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines.len(), 5, "{shown}");
     assert_eq!(lines[0], "nu-json", "{shown}");
-    assert_eq!(
-        canon(Path::new(lines[1])),
-        canon(&repo.default_worktree_path("nu-json")),
-        "{shown}"
-    );
+    // The script has removed this folder, so only its name can be compared.
+    assert!(Path::new(lines[1]).ends_with("nu-json"), "{shown}");
     assert_eq!(lines[2], "true", "{shown}");
     assert!(lines[3].contains("Created worktree 'nu-cd'"), "{shown}");
     assert_eq!(

@@ -213,6 +213,9 @@ const NUSHELL_WRAPPER: &str = r#"def --env --wrapped wtm [..._wtm_args] {
       with-env { WTM_CD_FILE: $_wtm_cd_file } { ^wtm ...$_wtm_args }
       $_wtm_done = true
     } catch { }
+    # `wtm rm` can remove the folder this shell is in, and then Nushell
+    # refuses to do anything until the next `cd`.
+    try { $env.PWD | path exists } catch { cd ($_wtm_cd_file | path dirname) }
     let _wtm_target = (open --raw $_wtm_cd_file | into string)
     rm -f $_wtm_cd_file
     if not $_wtm_done {

@@ -3714,8 +3714,8 @@ fn host_remove_batches_multiple_repos_into_single_ssh_call(cx: &mut TestAppConte
         .lines()
         .count();
     assert_eq!(
-        total_calls, 3,
-        "2-repo removal must use 1 batched SSH call (+ 2 for follow-up Pass 1/2), not 2 separate remove calls"
+        total_calls, 4,
+        "2-repo removal must use 1 call to read the protected branches again and 1 batched removal (+ 2 for follow-up Pass 1/2), not separate calls per repo"
     );
 }
 
