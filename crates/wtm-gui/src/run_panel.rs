@@ -18,7 +18,7 @@
 use gpui::prelude::*;
 use gpui::{
     div, px, uniform_list, AnyElement, Context, Entity, FocusHandle, Role, ScrollStrategy,
-    SharedString, Subscription, UniformListScrollHandle, Window,
+    Subscription, UniformListScrollHandle, Window,
 };
 
 use wtm::model::WorktreeInfo;
@@ -294,27 +294,20 @@ fn render_form(
                     .gap(px(SPACE_2))
                     .max_h(px(150.0))
                     .overflow_y_scroll()
-                    .children(suggestions.into_iter().map(|command| {
+                    .children(suggestions.into_iter().enumerate().map(|(ix, command)| {
                         let picked = command.to_string();
-                        ui::row(
-                            SharedString::from(format!("recent-command-{command}")),
-                            command.to_string(),
-                            false,
-                            theme,
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(TEXT_BASE))
-                                .text_color(theme.text)
-                                .child(command.to_string()),
-                        )
-                        .on_press(cx.listener(
-                            move |this, _, window, cx| {
+                        ui::row(("recent-command", ix), command.to_string(), false, theme)
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(TEXT_BASE))
+                                    .text_color(theme.text)
+                                    .child(command.to_string()),
+                            )
+                            .on_press(cx.listener(move |this, _, window, cx| {
                                 this.select_recent_command(picked.clone(), window, cx);
-                            },
-                        ))
+                            }))
                     })),
             )
         })

@@ -345,8 +345,26 @@ pub fn press_feedback(el: Stateful<Div>, theme: &Theme) -> Stateful<Div> {
 /// already chain `.opacity(0.4)`, and [`crate::dialogs::render_branch_row`]
 /// mutes its own text color directly — this function only owns the focus
 /// half and what screen readers say.
+#[track_caller]
 pub fn disabled(el: Stateful<Div>) -> Stateful<Div> {
-    a11y_node(el.tab_stop(false), Node::set_disabled)
+    #[cfg(debug_assertions)]
+    if let Some(role) = el.a11y_role() {
+        let mut node = Node::new(role);
+        el.write_a11y_info(&mut node);
+        assert!(
+            !node.supports_action(A11yAction::Click),
+            "a disabled control must not be pressable (role {role:?}, name {:?})",
+            node.label(),
+        );
+    }
+    a11y_node(el.tab_stop(false), |node| {
+        debug_assert!(
+            !node.supports_action(A11yAction::Click),
+            "a disabled control must not be pressable (name {:?})",
+            node.label(),
+        );
+        node.set_disabled();
+    })
 }
 
 // ---------------------------------------------------------------------------

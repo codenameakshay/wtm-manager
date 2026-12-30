@@ -505,7 +505,8 @@ fn render_commit_list(commits: &[CommitLine], theme: &Theme) -> impl IntoElement
         .children(
             commits
                 .iter()
-                .map(|commit| render_commit_row(commit, theme)),
+                .enumerate()
+                .map(|(ix, commit)| render_commit_row(ix, commit, theme)),
         )
 }
 
@@ -514,7 +515,7 @@ fn render_commit_list(commits: &[CommitLine], theme: &Theme) -> impl IntoElement
 /// a tooltip. `CommitLine` carries no author or timestamp (see the module
 /// doc comment), so those columns are intentionally absent rather than
 /// faked.
-fn render_commit_row(commit: &CommitLine, theme: &Theme) -> impl IntoElement {
+fn render_commit_row(ix: usize, commit: &CommitLine, theme: &Theme) -> impl IntoElement {
     let subject = if commit.summary.is_empty() {
         "(no message)".to_string()
     } else {
@@ -522,7 +523,7 @@ fn render_commit_row(commit: &CommitLine, theme: &Theme) -> impl IntoElement {
     };
     ui::reads_as(
         div(),
-        SharedString::from(format!("commit:{}", commit.id)),
+        ("commit", ix),
         format!("Commit {}: {subject}", commit.id),
     )
     .w_full()
@@ -543,13 +544,13 @@ fn render_commit_row(commit: &CommitLine, theme: &Theme) -> impl IntoElement {
             .child(commit.id.clone()),
     )
     .child(
-        // `.id(..)` (keyed on the commit's own sha, unique per row) so
-        // `.tooltip(..)` — `StatefulInteractiveElement`-only in gpui
-        // 0.2.2 — is available on this div. `truncate_tail` is the real
-        // truncation authority (see `LABEL_WIDTH`'s doc); the tooltip
-        // always carries the untruncated `subject` regardless.
+        // `.id(..)` keyed by row index (short shas can collide) so
+        // `.tooltip(..)` — `StatefulInteractiveElement`-only — is available
+        // on this div. `truncate_tail` is the real truncation authority (see
+        // `LABEL_WIDTH`'s doc); the tooltip always carries the untruncated
+        // `subject` regardless.
         div()
-            .id(SharedString::from(format!("commit-subject:{}", commit.id)))
+            .id(("commit-subject", ix))
             .flex_none()
             .w(px(COMMIT_SUBJECT_WIDTH))
             .truncate()

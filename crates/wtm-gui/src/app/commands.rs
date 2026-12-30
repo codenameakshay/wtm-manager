@@ -297,6 +297,9 @@ impl WtmApp {
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        if self.overlay_open() {
+            return;
+        }
         let Some(info) = self.rows.get(row_ix).cloned() else {
             return;
         };
@@ -423,6 +426,9 @@ impl WtmApp {
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        if self.overlay_open() {
+            return;
+        }
         // Right-clicking a repo row also opens it, for the same reason a
         // worktree row's right-click also selects it: the menu that appears
         // must describe whatever is now on screen, not whatever was on

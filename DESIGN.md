@@ -691,8 +691,8 @@ decides what to drop from a row first. Don't replace it with a plain
 `.truncate()` without looking at the real window at several widths.
 
 Because `.truncate()` now adds "…" too, never put it on a box with an
-*estimated* width: a proportional name a pixel wider than the estimate gets
-shortened. `worktree_list.rs` gives the branch name a maximum instead. The
+*estimated* width: text a pixel wider than the estimate gets shortened.
+`worktree_list.rs` gives the branch name and path a maximum instead. The
 old bugs, for reference (`detail_panel.rs`'s `LABEL_WIDTH` doc has the full
 trace):
 

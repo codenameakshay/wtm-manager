@@ -111,7 +111,8 @@ impl WtmApp {
         match state.name_note(cx) {
             NameNote::Empty => None,
             NameNote::Problem { why, fix } => Some(
-                row.child(ui::inline_error(why, theme))
+                row.id("create-name-note")
+                    .child(ui::inline_error(why, theme))
                     .when_some(fix, |this, name| {
                         this.child(
                             ui::button(
@@ -375,7 +376,7 @@ impl WtmApp {
                     .map(|(ix, &ref_ix)| {
                         let r = &state.base_refs[ref_ix];
                         let name = r.name.clone();
-                        dialogs::render_ref_row(r, ix == highlighted, theme)
+                        dialogs::render_ref_row(ref_ix, r, ix == highlighted, theme)
                             // Not a Tab stop: this list is arrow-key
                             // navigated (`on_create_dialog_key_down`'s
                             // Up/Down) and mouse-clickable, the same
@@ -706,9 +707,15 @@ impl WtmApp {
                         state
                             .candidates
                             .iter()
-                            .map(|c| {
-                                dialogs::render_candidate_row(c, state.force, theme)
-                                    .into_any_element()
+                            .enumerate()
+                            .map(|(ix, c)| {
+                                dialogs::render_candidate_row(
+                                    ("prune-candidate", ix),
+                                    c,
+                                    state.force,
+                                    theme,
+                                )
+                                .into_any_element()
                             })
                             .collect()
                     }),
@@ -816,8 +823,14 @@ impl WtmApp {
                 .gap(px(SPACE_4))
                 .max_h(px(220.0))
                 .overflow_y_scroll()
-                .children(state.candidates.iter().map(|c| {
-                    dialogs::render_candidate_row(c, state.force, theme).into_any_element()
+                .children(state.candidates.iter().enumerate().map(|(ix, c)| {
+                    dialogs::render_candidate_row(
+                        ("bulk-remove-candidate", ix),
+                        c,
+                        state.force,
+                        theme,
+                    )
+                    .into_any_element()
                 })),
         );
 

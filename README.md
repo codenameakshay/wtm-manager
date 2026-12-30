@@ -353,6 +353,9 @@ checked, but not yet with the screen readers themselves. See
 | `⌘F` | Filter Worktrees |
 | `⌘⇧O` | Add Repository |
 | `⌘E` | Run Command |
+| `⇥` | Focus Next Control |
+| `⇧⇥` | Focus Previous Control |
+| `⇧F10` | Show Context Menu |
 
 The same table is generated inside the app itself (Settings → Keyboard
 Shortcuts) from the same source, so it can't drift from what's actually

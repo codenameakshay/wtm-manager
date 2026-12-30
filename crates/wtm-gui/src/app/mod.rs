@@ -305,6 +305,9 @@ pub struct WtmApp {
     /// set `repository_stale` and the operation's completion reloads once.
     prune_in_flight: bool,
     _activation_sub: Subscription,
+    /// Reclaims focus onto the root list when the focused control disappears
+    /// from the tree (for example, hiding the sidebar or dismissing a banner).
+    _focus_lost_sub: Subscription,
     detail_panel_visible: bool,
     /// True once the user has explicitly reopened the detail panel
     /// (`commands::on_toggle_detail_panel`) while the window was too narrow
@@ -631,6 +634,12 @@ impl WtmApp {
             _activation_sub: cx.observe_window_activation(window, |app, window, cx| {
                 app.on_window_activation(window, cx)
             }),
+            _focus_lost_sub: cx.on_focus_lost(window, |app, window, cx| {
+                if !app.overlay_open() {
+                    window.focus(&app.focus_handle, cx);
+                    cx.notify();
+                }
+            }),
             detail_panel_visible: prefs.detail_panel_visible,
             detail_panel_narrow_override: false,
             details: None,
@@ -857,16 +866,19 @@ impl Render for WtmApp {
             layout::narrow_override_after_resize(viewport_width, self.detail_panel_narrow_override);
 
         // The list is the window's subject, so it holds focus by default —
-        // but only when no overlay is open. Gated on `overlay_open()`, not
-        // just `contains_focused`: that check resolves against the
-        // last-painted frame, which doesn't yet contain a focus
-        // handle an overlay just opened this render, so an unconditional
-        // reclaim would steal it back before the new frame (which does
-        // contain it) is ever committed. `close_dialog` and
-        // `submit_create_dialog` return focus to the root explicitly
-        // instead of leaning on this check to notice.
-        if !self.overlay_open() && !self.focus_handle.contains_focused(window, cx) {
-            window.focus(&self.focus_handle, cx);
+        // but only when no overlay is open. When an overlay closes without a
+        // window handle (async completion of Remove/Prune/BulkRemove/Host),
+        // `focus_before_overlay` waits here until the next render.
+        if !self.overlay_open() {
+            if let Some(target) = self.focus_before_overlay.take() {
+                if target.is_rendered(window) {
+                    window.focus(&target, cx);
+                } else {
+                    window.focus(&self.focus_handle, cx);
+                }
+            } else if !self.focus_handle.contains_focused(window, cx) {
+                window.focus(&self.focus_handle, cx);
+            }
         }
 
         // At most one of the dialog / settings / palette / bulk-remove

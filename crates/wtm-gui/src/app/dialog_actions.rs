@@ -169,10 +169,15 @@ impl WtmApp {
         window.focus(target, cx);
     }
 
-    /// Undo [`Self::focus_overlay`]. `render` moves the focus to the list when
-    /// the control is gone.
-    fn restore_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let target = self.focus_before_overlay.take();
+    /// Undo [`Self::focus_overlay`]. Moves focus back to the control that
+    /// opened the overlay if it is still rendered; otherwise returns to the
+    /// list. If that control unmounts on the next frame, `_focus_lost_sub`
+    /// reclaims focus for the list.
+    pub(super) fn restore_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self
+            .focus_before_overlay
+            .take()
+            .filter(|handle| handle.is_rendered(window));
         window.focus(target.as_ref().unwrap_or(&self.focus_handle), cx);
     }
 

@@ -516,7 +516,11 @@ pub fn render_row(
     let sha = info.head.as_deref();
     let layout = line2_layout(inner_width, &specs, sha, trailing.as_deref());
     let path_text = display_path(info, layout.path_max_chars);
-    let path_box_width = path_text.chars().count() as f32 * ui::CHAR_WIDTH_APPROX;
+    // Same reason as `name_max_width`: `CHAR_WIDTH_APPROX` is an estimate
+    // (and fallback glyphs like `…`, CJK, or emoji can be wider), so cap the
+    // path with `max_w` instead of a fixed `.w(...)` that would clip the tail
+    // `display_path` just preserved.
+    let path_max_width = layout.path_max_chars as f32 * ui::CHAR_WIDTH_APPROX;
 
     // A two-line card at `LIST_ROW_HEIGHT`: `ui::row` owns the radius and
     // the hover/selection wash; this function only lays out the two lines
@@ -587,8 +591,9 @@ pub fn render_row(
                         .child(
                             div()
                                 .flex_none()
-                                .w(px(path_box_width))
+                                .max_w(px(path_max_width))
                                 .truncate()
+                                .debug_selector(|| "worktree-path-text".to_string())
                                 .font_family(theme.font_mono)
                                 .text_color(theme.text_muted)
                                 .child(path_text),
@@ -988,5 +993,52 @@ mod sort_tests {
                 "main must sort first under {mode:?}"
             );
         }
+    }
+
+    #[gpui::test]
+    fn path_box_is_not_clipped_below_its_shaped_width(cx: &mut gpui::TestAppContext) {
+        struct RowHarness {
+            info: WorktreeInfo,
+        }
+
+        impl Render for RowHarness {
+            fn render(
+                &mut self,
+                _window: &mut gpui::Window,
+                cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let theme = Theme::of(cx);
+                div().w(px(600.0)).child(render_row(
+                    &self.info, 0, false, false, None, 600.0, &theme, cx,
+                ))
+            }
+        }
+
+        // Emoji glyphs measure wider than `CHAR_WIDTH_APPROX` (13.2px vs 7.2px
+        // in gpui's test text system). With `.w(chars * CHAR_WIDTH_APPROX)`,
+        // the path box is forced narrower than its shaped text and clipped;
+        // with `.max_w(path_max_chars * CHAR_WIDTH_APPROX)`, it takes the width
+        // the text actually needs.
+        let path = PathBuf::from("/tmp/🚀/🚀/🚀/🚀/🚀");
+        let char_estimate =
+            path.display().to_string().chars().count() as f32 * ui::CHAR_WIDTH_APPROX;
+        let mut info = wt("feat", false, Some(clean()));
+        info.path = path;
+
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            crate::theme::init(cx);
+            RowHarness { info }
+        });
+        cx.run_until_parked();
+
+        let bounds = cx
+            .debug_bounds("worktree-path-text")
+            .expect("path text bounds recorded");
+        assert!(
+            f32::from(bounds.size.width) > char_estimate + 10.0,
+            "path box width {} should grow past the char estimate {}",
+            f32::from(bounds.size.width),
+            char_estimate
+        );
     }
 }

@@ -310,6 +310,9 @@ fn main_window(cx: &App) -> Option<WindowHandle<WtmApp>> {
 /// Bring the window to the front, opening it again if it was closed, and open
 /// `folders` in it.
 pub(crate) fn show_window(folders: Vec<PathBuf>, cx: &mut App) {
+    if cx.has_global::<Quitting>() {
+        return;
+    }
     cx.activate(true);
     if main_window(cx).is_none() && !cx.has_global::<OpeningWindow>() {
         open_window(folders, cx);
@@ -331,6 +334,28 @@ type WindowUpdate = Box<dyn FnOnce(&mut WtmApp, &mut Window, &mut Context<WtmApp
 struct OpeningWindow(Vec<WindowUpdate>);
 
 impl Global for OpeningWindow {}
+
+/// Set once the app begins shutting down, so late folder requests do not open
+/// a new window and a cancelled `open_window` does not log an error.
+struct Quitting;
+
+impl Global for Quitting {}
+
+fn take_opening_window(cx: &mut App) -> Vec<WindowUpdate> {
+    if cx.has_global::<OpeningWindow>() {
+        cx.remove_global::<OpeningWindow>().0
+    } else {
+        Vec::new()
+    }
+}
+
+fn handle_open_window_error(err: anyhow::Error, cx: &mut App) {
+    take_opening_window(cx);
+    if !cx.has_global::<Quitting>() {
+        eprintln!("wtm: could not open the window: {err:#}");
+        cx.quit();
+    }
+}
 
 /// Run `f` on the window, or as soon as it has opened.
 fn update_window(
@@ -416,6 +441,8 @@ fn main() {
         menus::init(cx);
 
         cx.on_app_quit(|cx| {
+            cx.set_global(Quitting);
+            take_opening_window(cx);
             if let Some(window) = main_window(cx) {
                 let _ = window.update(cx, |app, window, _| {
                     save_prefs_with_window_frame(app, window)
@@ -634,7 +661,7 @@ fn open_window(folders: Vec<PathBuf>, cx: &mut App) {
             }
         });
 
-        let waiting = cx.remove_global::<OpeningWindow>().0;
+        let waiting = take_opening_window(cx);
         view.update(cx, |app, cx| {
             if !unresolved.is_empty() {
                 app.open_folders(unresolved, window, cx);
@@ -647,13 +674,14 @@ fn open_window(folders: Vec<PathBuf>, cx: &mut App) {
         view
     });
     cx.spawn(async move |cx| {
-        if let Err(e) = opening.await {
-            eprintln!("wtm: could not open the window: {e:#}");
-            cx.update(|cx| cx.quit());
-            return;
-        }
+        let opened = opening.await;
         #[cfg(target_os = "macos")]
-        macos_focus::window_opened();
+        if opened.is_ok() {
+            macos_focus::window_opened();
+        }
+        if let Err(e) = opened {
+            cx.update(|cx| handle_open_window_error(e, cx));
+        }
     })
     .detach();
 }
@@ -744,5 +772,27 @@ mod tests {
             "not a url".to_string(),
         ]);
         assert_eq!(requests.waiting, vec![PathBuf::from("/tmp/my project")]);
+    }
+
+    #[gpui::test]
+    fn open_window_error_clears_opening_window(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(OpeningWindow::default());
+            cx.set_global(Quitting);
+            handle_open_window_error(anyhow::anyhow!("app is quitting"), cx);
+            assert!(!cx.has_global::<OpeningWindow>());
+        });
+    }
+
+    #[gpui::test]
+    fn show_window_does_nothing_while_quitting(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            theme::init(cx);
+            cx.set_global(Quitting);
+            show_window(Vec::new(), cx);
+            assert!(!cx.has_global::<OpeningWindow>());
+        });
+        cx.run_until_parked();
+        assert!(cx.windows().is_empty());
     }
 }

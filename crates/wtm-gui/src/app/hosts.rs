@@ -625,6 +625,9 @@ impl WtmApp {
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        if self.overlay_open() {
+            return;
+        }
         let items = vec![
             MenuItem::action("rescan", "Rescan").icon(icons::REFRESH),
             MenuItem::action("copy-destination", "Copy Destination").icon(icons::COPY),
@@ -951,9 +954,18 @@ impl WtmApp {
                     .text_color(theme.text_ghost)
                     .child(ui::text("Hosts")),
             )
-            .children(self.hosts.iter().map(|host| {
-                self.render_host_row(host, shown == Some(host.name.as_str()), theme, cx)
-            }))
+            .child(
+                div()
+                    .id("hosts")
+                    .role(Role::ListBox)
+                    .aria_label("Hosts")
+                    .flex()
+                    .flex_col()
+                    .gap(px(theme::SPACE_2))
+                    .children(self.hosts.iter().map(|host| {
+                        self.render_host_row(host, shown == Some(host.name.as_str()), theme, cx)
+                    })),
+            )
             .child(
                 ui::action_row("add-host", icons::PLUS, "Add Host…", None, theme).on_press(
                     cx.listener(|this, _, window, cx| this.open_add_host_dialog(window, cx)),
@@ -1286,7 +1298,7 @@ impl WtmApp {
         .flex_1()
         .min_w_0();
         let row = if worktree.info.is_main {
-            row
+            ui::disabled(row)
         } else {
             let path = worktree.info.path.clone();
             row.on_press(cx.listener(move |this, _, _window, cx| {
@@ -1565,23 +1577,35 @@ impl WtmApp {
                 .gap(px(theme::SPACE_4))
                 .max_h(px(260.0))
                 .overflow_y_scroll()
-                .children(state.groups.iter().flat_map(move |(repo_path, entries)| {
-                    std::iter::once(
-                        div()
-                            .pt(px(theme::SPACE_4))
-                            .font_family(theme.font_mono)
-                            .text_size(px(ui::TEXT_XS))
-                            .text_color(theme.text_ghost)
-                            .id(SharedString::from(format!("group:{}", repo_path.display())))
-                            .role(Role::Label)
-                            .aria_value(ui::display_path(repo_path))
-                            .child(truncate_path_tail(&ui::display_path(repo_path), 56))
-                            .into_any_element(),
-                    )
-                    .chain(entries.iter().map(move |(c, _)| {
-                        dialogs::render_candidate_row(c, force, theme).into_any_element()
-                    }))
-                })),
+                .children(state.groups.iter().enumerate().flat_map(
+                    move |(group_ix, (repo_path, entries))| {
+                        std::iter::once(
+                            div()
+                                .pt(px(theme::SPACE_4))
+                                .font_family(theme.font_mono)
+                                .text_size(px(ui::TEXT_XS))
+                                .text_color(theme.text_ghost)
+                                .id(("host-confirm-group", group_ix))
+                                .role(Role::Label)
+                                .aria_value(ui::display_path(repo_path))
+                                .child(truncate_path_tail(&ui::display_path(repo_path), 56))
+                                .into_any_element(),
+                        )
+                        .chain(entries.iter().enumerate().map(
+                            move |(entry_ix, (c, _))| {
+                                dialogs::render_candidate_row(
+                                    SharedString::from(format!(
+                                        "host-candidate-{group_ix}-{entry_ix}"
+                                    )),
+                                    c,
+                                    force,
+                                    theme,
+                                )
+                                .into_any_element()
+                            },
+                        ))
+                    },
+                )),
         );
 
         if freed > 0 {

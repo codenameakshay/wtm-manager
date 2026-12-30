@@ -714,3 +714,361 @@ fn a_control_without_a_name_is_refused() {
 fn a_control_without_a_role_is_refused() {
     let _ = div().id("x").on_press(|_, _, _| {});
 }
+
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "a disabled control must not be pressable")]
+fn a_disabled_control_cannot_be_pressable() {
+    let _ = ui::disabled(
+        div()
+            .id("x")
+            .role(Role::Button)
+            .aria_label("Save")
+            .on_press(|_, _, _| {}),
+    );
+}
+
+#[gpui::test]
+fn add_repositories_confirm_leaves_tab_order_when_none_selected(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let code = fx.non_repo_dir("code");
+    fx.sibling_repo("code/alpha");
+    fx.sibling_repo("code/beta");
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+
+    view.update_in(cx, |app, window, cx| {
+        app.open_folders(vec![code], window, cx)
+    });
+    cx.run_until_parked();
+
+    // Unselect every repository via the "Select None" button so the confirm
+    // button becomes disabled.
+    while Tree::read(cx).focused() != "Button \"Select None\"" {
+        cx.simulate_keystrokes("tab");
+    }
+    press(cx, "space");
+    let tree = Tree::read(cx);
+    assert!(!tree.can_press("Button \"Add 0 Repositories\""));
+    let stops = walk(cx);
+    assert!(
+        !stops.iter().any(|s| s == "Button \"Add 0 Repositories\""),
+        "disabled confirm button must not stay in Tab order: {stops:#?}"
+    );
+}
+
+#[gpui::test]
+fn host_list_is_a_listbox_and_main_host_worktree_is_disabled(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    fx.fake_ssh(LOCAL_SSH);
+    let (view, cx) = open_app(cx, None);
+    view.update_in(cx, |app, _, cx| {
+        app.hosts = vec![fx.host()];
+        app.select_host(fx.host(), cx);
+    });
+    run_until(cx, &view, |app| {
+        app.host.as_ref().is_some_and(|h| h.sized && !h.scanning)
+    });
+
+    let tree = Tree::read(cx);
+    tree.assert_has("ListBox \"Hosts\"");
+    let main_row = tree
+        .all()
+        .into_iter()
+        .find(|n| n.starts_with("ListBoxOption \"main, main worktree,"))
+        .expect("main worktree row on host");
+    assert!(
+        !tree.can_press(&main_row),
+        "main host worktree row must not be pressable"
+    );
+    let stops = walk(cx);
+    assert!(
+        !stops.contains(&main_row),
+        "disabled main host worktree row must not be a Tab stop: {stops:#?}"
+    );
+}
+
+#[gpui::test]
+fn toolbar_fetch_is_disabled_while_fetching(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+
+    view.update_in(cx, |app, _, cx| {
+        app.fetching = true;
+        cx.notify();
+    });
+    let tree = Tree::read(cx);
+    assert!(!tree.can_press("Button \"Fetching…\""));
+    let stops = walk(cx);
+    assert!(
+        !stops.iter().any(|s| s == "Button \"Fetching…\""),
+        "Fetching… button must not be a Tab stop while disabled: {stops:#?}"
+    );
+}
+
+#[gpui::test]
+fn duplicate_diff_notes_do_not_collide(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let worktree = fx.worktree_path("feature-x");
+    std::fs::write(worktree.join("a.bin"), b"\x00\x01\x02").unwrap();
+    std::fs::write(worktree.join("b.bin"), b"\x00\x03\x04").unwrap();
+    git(&worktree, &["add", "a.bin", "b.bin"]);
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+    select(&view, cx, "feature-x");
+
+    cx.simulate_keystrokes(&ui::keystroke("cmd-3"));
+    cx.run_until_parked();
+    let tree = Tree::read(cx);
+    let binary_notes = tree
+        .all()
+        .into_iter()
+        .filter(|n| n == "Label \"Binary file, no preview\"")
+        .count();
+    assert_eq!(binary_notes, 2);
+}
+
+#[gpui::test]
+fn duplicate_a11y_ids_in_commits_refs_errors_candidates_and_recent_commands(
+    cx: &mut TestAppContext,
+) {
+    let fx = Fixture::new();
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+
+    // 1. Two commits with the same short id in Details.
+    view.update_in(cx, |app, _, cx| {
+        app.details = Some(wtm::worktree::WorktreeDetails {
+            upstream: None,
+            dirty_files: Vec::new(),
+            dirty_total: Some(0),
+            commits: vec![
+                wtm::worktree::CommitLine {
+                    id: "abc1234".into(),
+                    summary: "first".into(),
+                },
+                wtm::worktree::CommitLine {
+                    id: "abc1234".into(),
+                    summary: "second".into(),
+                },
+            ],
+        });
+        app.details_loaded = true;
+        cx.notify();
+    });
+    let tree = Tree::read(cx);
+    tree.assert_has("Label \"Commit abc1234: first\"");
+    tree.assert_has("Label \"Commit abc1234: second\"");
+
+    // 2. Duplicate ref names in the Create base picker + equal name-note & submit error.
+    cx.simulate_keystrokes(&ui::keystroke("cmd-n"));
+    cx.simulate_input("bad name");
+    view.update_in(cx, |app, _, cx| {
+        if let Some(Dialog::Create(state)) = app.dialog.as_mut() {
+            state.base_refs = vec![
+                data::RefInfo {
+                    name: "origin/main".into(),
+                    kind: data::RefKind::Local,
+                    subject: Some("local".into()),
+                    short_id: Some("1111111".into()),
+                },
+                data::RefInfo {
+                    name: "origin/main".into(),
+                    kind: data::RefKind::Remote {
+                        remote: "origin".into(),
+                    },
+                    subject: Some("remote".into()),
+                    short_id: Some("2222222".into()),
+                },
+            ];
+            state.base_picker_open = true;
+            state.error = Some("A branch name can't contain spaces.".into());
+            cx.notify();
+        }
+    });
+    let tree = Tree::read(cx);
+    let same_refs = tree
+        .all()
+        .into_iter()
+        .filter(|n| n.starts_with("ListBoxOption \"origin/main"))
+        .count();
+    assert_eq!(same_refs, 2);
+    cx.simulate_keystrokes("escape escape");
+
+    // 3. Duplicate candidate paths in Prune.
+    view.update_in(cx, |app, window, cx| {
+        let mut state = dialogs::PruneState::new();
+        let dup = wtm::commands::prune::PruneCandidate {
+            info: app.rows[0].clone(),
+            reasons: vec!["merged"],
+            delete_branch: false,
+        };
+        state.candidates = vec![dup.clone(), dup];
+        app.dialog = Some(Dialog::Prune(state));
+        app.focus_overlay(&app.dialog_safe_focus.clone(), window, cx);
+        cx.notify();
+    });
+    let _ = Tree::read(cx);
+    cx.simulate_keystrokes("escape");
+
+    // 4. Duplicate recent commands loaded from prefs in Run Command.
+    view.update_in(cx, |app, _, cx| {
+        let key = app.active.as_ref().unwrap().path().to_path_buf();
+        app.prefs
+            .recent_commands
+            .insert(key, vec!["cargo test".into(), "cargo test".into()]);
+        cx.notify();
+    });
+    cx.simulate_keystrokes(&ui::keystroke("cmd-e"));
+    let tree = Tree::read(cx);
+    let recents = tree
+        .all()
+        .into_iter()
+        .filter(|n| n == "ListBoxOption \"cargo test\"")
+        .count();
+    assert_eq!(recents, 2);
+    cx.simulate_keystrokes("escape");
+
+    // 5. Duplicate repo paths and candidate paths in Host confirm dialog.
+    view.update_in(cx, |app, window, cx| {
+        let dup = wtm::commands::prune::PruneCandidate {
+            info: app.rows[0].clone(),
+            reasons: vec!["merged"],
+            delete_branch: false,
+        };
+        let repo_path = fx.root().to_path_buf();
+        app.hosts = vec![fx.host()];
+        app.select_host(fx.host(), cx);
+        app.host_dialog = Some(hosts::HostDialog::Confirm(hosts::HostConfirmState {
+            kind: hosts::ConfirmKind::CleanUp,
+            groups: vec![
+                (
+                    repo_path.clone(),
+                    vec![(dup.clone(), None), (dup.clone(), None)],
+                ),
+                (repo_path, vec![(dup, None)]),
+            ],
+            force: false,
+        }));
+        app.focus_overlay(&app.dialog_safe_focus.clone(), window, cx);
+        cx.notify();
+    });
+    let _ = Tree::read(cx);
+}
+
+#[gpui::test]
+fn choosing_editor_and_async_dialog_completion_restore_focus(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+
+    // Move keyboard focus to a toolbar button.
+    cx.simulate_keystrokes("tab tab");
+    let before = Tree::read(cx).focused();
+    assert_eq!(before, "Button \"Search\"");
+
+    // Choosing an editor restores focus back to that control.
+    view.update_in(cx, |app, window, cx| {
+        app.editors = vec![Editor {
+            name: "True",
+            command: "true".into(),
+        }];
+        app.prefs.editor = None;
+        let path = app.rows[0].path.clone();
+        app.ask_for_editor(path, None, None, window, cx);
+    });
+    assert_eq!(Tree::read(cx).focused(), "Dialog \"Choose your editor\"");
+    view.update_in(cx, |app, window, cx| {
+        app.choose_editor("true".into(), window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(Tree::read(cx).focused(), before);
+
+    // Async dialog close (no `&mut Window`) restores focus on the next render.
+    cx.simulate_keystrokes(&ui::keystroke("cmd-shift-p"));
+    assert_eq!(Tree::read(cx).focused(), "Button \"Cancel\"");
+    view.update_in(cx, |app, _, cx| {
+        app.dialog = None;
+        cx.notify();
+    });
+    assert_eq!(Tree::read(cx).focused(), before);
+}
+
+#[gpui::test]
+fn vanished_focused_control_returns_focus_to_the_list(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+    select(&view, cx, "feature-x");
+
+    // 1. Dismissing a kept status banner while its Dismiss button has focus.
+    view.update_in(cx, |app, _, cx| {
+        app.set_error("Deleted branch x", cx);
+        app.status.as_mut().unwrap().keep = true;
+        cx.notify();
+    });
+    while Tree::read(cx).focused() != "Button \"Dismiss message\"" {
+        cx.simulate_keystrokes("tab");
+    }
+    press(cx, "space");
+    cx.run_until_parked();
+    assert!(
+        Tree::read(cx)
+            .focused()
+            .starts_with("ListBoxOption \"feature-x, "),
+        "focus must return to the list after Dismiss vanishes"
+    );
+
+    // 2. Hiding the sidebar while a sidebar control has focus.
+    while Tree::read(cx).focused() != "Button \"Settings\"" {
+        cx.simulate_keystrokes("tab");
+    }
+    cx.simulate_keystrokes(&ui::keystroke("cmd-b"));
+    cx.run_until_parked();
+    assert!(
+        Tree::read(cx)
+            .focused()
+            .starts_with("ListBoxOption \"feature-x, "),
+        "focus must return to the list after the sidebar hides"
+    );
+
+    // 3. Hiding the detail panel while a detail-panel tab has focus.
+    while Tree::read(cx).focused() != "Tab \"Details\" selected" {
+        cx.simulate_keystrokes("tab");
+    }
+    cx.simulate_keystrokes(&ui::keystroke("cmd-i"));
+    cx.run_until_parked();
+    assert!(
+        Tree::read(cx)
+            .focused()
+            .starts_with("ListBoxOption \"feature-x, "),
+        "focus must return to the list after the detail panel hides"
+    );
+}
+
+#[gpui::test]
+fn shift_f10_does_not_open_context_menu_over_a_dialog(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes(&ui::keystroke("cmd-,"));
+    assert_eq!(Tree::read(cx).focused(), "Dialog \"Settings\"");
+
+    cx.simulate_keystrokes("shift-f10");
+    cx.run_until_parked();
+    view.read_with(cx, |app, _| {
+        assert!(!app.context_menu.is_open());
+    });
+    assert_eq!(Tree::read(cx).focused(), "Dialog \"Settings\"");
+
+    // Direct openers are also ignored while an overlay is open.
+    view.update_in(cx, |app, _, cx| {
+        app.open_worktree_context_menu(0, KEYBOARD_MENU_POSITION, cx);
+        app.open_repo_context_menu(fx.root().to_path_buf(), KEYBOARD_MENU_POSITION, cx);
+    });
+    view.read_with(cx, |app, _| {
+        assert!(!app.context_menu.is_open());
+    });
+}

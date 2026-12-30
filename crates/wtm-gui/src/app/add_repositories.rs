@@ -510,10 +510,13 @@ impl WtmApp {
             },
             ButtonVariant::Primary,
             theme,
-        )
-        .track_focus(default_focus);
+        );
+        // Only attach `default_focus` when the button is enabled: gpui
+        // ignores `.tab_stop(false)` on any element that tracks an explicit
+        // `FocusHandle`, which would leave a disabled confirm button in the
+        // Tab order.
         let add = if selected > 0 {
-            add.on_press(
+            add.track_focus(default_focus).on_press(
                 cx.listener(|this, _, window, cx| this.confirm_add_repositories(window, cx)),
             )
         } else {

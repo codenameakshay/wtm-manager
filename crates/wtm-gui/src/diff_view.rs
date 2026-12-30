@@ -282,8 +282,10 @@ pub fn render_display_row(row_ix: usize, row: &DiffDisplayRow, theme: &Theme) ->
         } => render_file_header(row_ix, path, *status, *collapsed, *collapsible, theme)
             .role(Role::Heading)
             .into_any_element(),
-        DiffDisplayRow::TruncatedBanner => truncated_banner(theme).into_any_element(),
-        DiffDisplayRow::EmptyNote(text) => inline_empty_note(text, theme).into_any_element(),
+        DiffDisplayRow::TruncatedBanner => truncated_banner(row_id, theme).into_any_element(),
+        DiffDisplayRow::EmptyNote(text) => {
+            inline_empty_note(row_id, text, theme).into_any_element()
+        }
         DiffDisplayRow::HunkHeader {
             header,
             is_first,
@@ -409,8 +411,10 @@ pub fn render_file_header(
         .child(ui::pill(status_label(status), status_color(status, theme)))
 }
 
-fn truncated_banner(theme: &Theme) -> impl IntoElement {
-    div()
+fn truncated_banner(id: impl Into<gpui::ElementId>, theme: &Theme) -> impl IntoElement {
+    const MESSAGE: &str =
+        "Diff truncated at 2,000 lines for this file — later changes in it aren't shown.";
+    ui::reads_as(div(), id, MESSAGE)
         .h(px(DIFF_ROW_HEIGHT))
         .w_full()
         .flex()
@@ -426,9 +430,7 @@ fn truncated_banner(theme: &Theme) -> impl IntoElement {
         })
         .text_size(px(ui::TEXT_XS))
         .text_color(theme.warning)
-        .child(ui::text(
-            "Diff truncated at 2,000 lines for this file — later changes in it aren't shown.",
-        ))
+        .child(MESSAGE)
 }
 
 /// Centered empty-state note used when the Changes tab itself has no diffs.
@@ -447,8 +449,12 @@ pub fn empty_note(text: &'static str, theme: &Theme) -> AnyElement {
 
 /// Fixed-height variant of [`empty_note`] used inside a virtualized diff list
 /// (e.g. "Binary file, no preview").
-fn inline_empty_note(text: &'static str, theme: &Theme) -> impl IntoElement {
-    div()
+fn inline_empty_note(
+    id: impl Into<gpui::ElementId>,
+    text: &'static str,
+    theme: &Theme,
+) -> impl IntoElement {
+    ui::reads_as(div(), id, text)
         .h(px(DIFF_ROW_HEIGHT))
         .w_full()
         .flex()
@@ -456,7 +462,7 @@ fn inline_empty_note(text: &'static str, theme: &Theme) -> impl IntoElement {
         .px(px(SPACE_8))
         .text_size(px(ui::TEXT_SM))
         .text_color(theme.text_faint)
-        .child(ui::text(text))
+        .child(text)
 }
 
 fn render_hunk_header(header: SharedString, is_first: bool, is_last: bool, theme: &Theme) -> Div {

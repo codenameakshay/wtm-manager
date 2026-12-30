@@ -897,76 +897,71 @@ pub fn ref_name(r: &RefInfo) -> String {
 /// `RefKind::Worktree` entry is checked out elsewhere, which only matters
 /// for the *branch name* field (`wtm add` would refuse to reuse that name)
 /// — as a *base* to branch from, it's exactly as valid as any other ref.
-pub fn render_ref_row(r: &RefInfo, highlighted: bool, theme: &Theme) -> Stateful<Div> {
+pub fn render_ref_row(ix: usize, r: &RefInfo, highlighted: bool, theme: &Theme) -> Stateful<Div> {
     let tag = ref_kind_label(&r.kind);
     let has_meta = r.subject.is_some() || r.short_id.is_some();
 
-    ui::row(
-        SharedString::from(format!("ref-{}", r.name)),
-        ref_name(r),
-        highlighted,
-        theme,
-    )
-    .flex()
-    .flex_col()
-    .gap(px(SPACE_2))
-    .child(
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(SPACE_8))
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(TEXT_BASE))
-                    .text_color(theme.text)
-                    .child(r.name.clone()),
-            )
-            .when_some(tag, |this, tag| {
-                this.child(
-                    div()
-                        .flex_none()
-                        .text_size(px(TEXT_XS))
-                        .text_color(theme.text_faint)
-                        .child(tag),
-                )
-            }),
-    )
-    .when(has_meta, |this| {
-        this.child(
+    ui::row(("ref", ix), ref_name(r), highlighted, theme)
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_2))
+        .child(
             div()
                 .flex()
-                .min_w_0()
-                .items_baseline()
-                .gap(px(SPACE_6))
-                .text_size(px(TEXT_XS))
-                // The short id is a sha, so it takes the bundled mono face,
-                // never the proportional one, so a column of them actually
-                // lines up. The subject stays proportional and a step
-                // quieter (`text_ghost`), since it's the "what" and the sha
-                // is the more scannable "which one".
-                .when_some(r.short_id.clone(), |this, id| {
+                .items_center()
+                .justify_between()
+                .gap(px(SPACE_8))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(TEXT_BASE))
+                        .text_color(theme.text)
+                        .child(r.name.clone()),
+                )
+                .when_some(tag, |this, tag| {
                     this.child(
                         div()
                             .flex_none()
-                            .font_family(ui::FONT_MONO)
-                            .text_color(theme.text_ghost)
-                            .child(id),
-                    )
-                })
-                .when_some(r.subject.clone(), |this, subject| {
-                    this.child(
-                        div()
-                            .min_w_0()
-                            .truncate()
+                            .text_size(px(TEXT_XS))
                             .text_color(theme.text_faint)
-                            .child(subject),
+                            .child(tag),
                     )
                 }),
         )
-    })
+        .when(has_meta, |this| {
+            this.child(
+                div()
+                    .flex()
+                    .min_w_0()
+                    .items_baseline()
+                    .gap(px(SPACE_6))
+                    .text_size(px(TEXT_XS))
+                    // The short id is a sha, so it takes the bundled mono face,
+                    // never the proportional one, so a column of them actually
+                    // lines up. The subject stays proportional and a step
+                    // quieter (`text_ghost`), since it's the "what" and the sha
+                    // is the more scannable "which one".
+                    .when_some(r.short_id.clone(), |this, id| {
+                        this.child(
+                            div()
+                                .flex_none()
+                                .font_family(ui::FONT_MONO)
+                                .text_color(theme.text_ghost)
+                                .child(id),
+                        )
+                    })
+                    .when_some(r.subject.clone(), |this, subject| {
+                        this.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(theme.text_faint)
+                                .child(subject),
+                        )
+                    }),
+            )
+        })
 }
 
 // ---------------------------------------------------------------------
@@ -1116,6 +1111,7 @@ fn reason_color(reason: &str, theme: &Theme) -> Hsla {
 /// Without `force`, a candidate whose work would be lost stays, and the row
 /// says why instead.
 pub fn render_candidate_row(
+    id: impl Into<gpui::ElementId>,
     candidate: &PruneCandidate,
     force: bool,
     theme: &Theme,
@@ -1140,65 +1136,61 @@ pub fn render_candidate_row(
     if candidate.delete_branch && !is_kept {
         name.push_str(", branch is deleted too");
     }
-    ui::reads_as(
-        div(),
-        SharedString::from(candidate.info.path.display().to_string()),
-        name,
-    )
-    .flex()
-    .items_center()
-    .justify_between()
-    .gap(px(SPACE_8))
-    .px(px(SPACE_12))
-    .py(px(SPACE_8))
-    .rounded(px(RADIUS_ROW))
-    .bg(theme.surface_raised)
-    .child(
-        div()
-            .min_w_0()
-            .truncate()
-            .text_size(px(TEXT_BASE))
-            .text_color(if is_kept {
-                theme.text_faint
-            } else {
-                theme.text
-            })
-            .child(candidate.info.display_name().to_string())
-            .when_some(note, |this, note| {
-                this.child(
-                    div()
-                        .truncate()
-                        .text_size(px(TEXT_XS))
-                        .text_color(if is_kept {
-                            theme.text_faint
-                        } else {
-                            theme.danger
-                        })
-                        .child(note),
+    ui::reads_as(div(), id, name)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(SPACE_8))
+        .px(px(SPACE_12))
+        .py(px(SPACE_8))
+        .rounded(px(RADIUS_ROW))
+        .bg(theme.surface_raised)
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(px(TEXT_BASE))
+                .text_color(if is_kept {
+                    theme.text_faint
+                } else {
+                    theme.text
+                })
+                .child(candidate.info.display_name().to_string())
+                .when_some(note, |this, note| {
+                    this.child(
+                        div()
+                            .truncate()
+                            .text_size(px(TEXT_XS))
+                            .text_color(if is_kept {
+                                theme.text_faint
+                            } else {
+                                theme.danger
+                            })
+                            .child(note),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(SPACE_6))
+                .children(
+                    candidate
+                        .reasons
+                        .iter()
+                        .map(|reason| ui::pill(*reason, reason_color(reason, theme))),
                 )
-            }),
-    )
-    .child(
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(SPACE_6))
-            .children(
-                candidate
-                    .reasons
-                    .iter()
-                    .map(|reason| ui::pill(*reason, reason_color(reason, theme))),
-            )
-            .when(candidate.delete_branch && !is_kept, |this| {
-                this.child(
-                    div()
-                        .text_size(px(TEXT_XS))
-                        .text_color(theme.text_ghost)
-                        .child("+ branch"),
-                )
-            }),
-    )
+                .when(candidate.delete_branch && !is_kept, |this| {
+                    this.child(
+                        div()
+                            .text_size(px(TEXT_XS))
+                            .text_color(theme.text_ghost)
+                            .child("+ branch"),
+                    )
+                }),
+        )
 }
 
 #[cfg(test)]

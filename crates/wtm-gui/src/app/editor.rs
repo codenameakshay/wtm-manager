@@ -221,7 +221,7 @@ impl WtmApp {
         let Some(prompt) = self.editor_prompt.take() else {
             return;
         };
-        window.focus(&self.focus_handle, cx);
+        self.restore_focus(window, cx);
         self.open_with_editor(prompt.path, Some(command), window, cx);
     }
 

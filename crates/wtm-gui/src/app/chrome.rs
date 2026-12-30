@@ -646,14 +646,12 @@ impl WtmApp {
                                             }),
                                         ),
                                     )
-                                    .child(
-                                        // Label and appearance both change while a
-                                        // fetch is running, but the real guard
-                                        // against a second concurrent `git fetch` is
-                                        // `on_fetch_remote`'s own `self.fetching`
-                                        // check — this is only the visible half of
-                                        // that promise.
-                                        ui::toolbar_button(
+                                    .child({
+                                        // Disabled while a fetch is running so
+                                        // Tab skips it and screen readers announce
+                                        // it as unavailable, matching the Create
+                                        // dialog's own Fetch button.
+                                        let fetch = ui::toolbar_button(
                                             "toolbar-fetch",
                                             icons::REFRESH,
                                             if self.fetching {
@@ -663,14 +661,17 @@ impl WtmApp {
                                             },
                                             ButtonVariant::Secondary,
                                             &theme,
-                                        )
-                                        .when(self.fetching, |this| this.opacity(0.6))
-                                        .on_press(
-                                            cx.listener(|this, _, window, cx| {
-                                                this.on_fetch_remote(&FetchRemote, window, cx);
-                                            }),
-                                        ),
-                                    )
+                                        );
+                                        if self.fetching {
+                                            ui::disabled(fetch.opacity(0.6)).into_any_element()
+                                        } else {
+                                            fetch
+                                                .on_press(cx.listener(|this, _, window, cx| {
+                                                    this.on_fetch_remote(&FetchRemote, window, cx);
+                                                }))
+                                                .into_any_element()
+                                        }
+                                    })
                                     .child(
                                         // Opens the same confirm-with-toggles dialog
                                         // as the shortcut/menu path always has —
@@ -784,8 +785,8 @@ impl WtmApp {
                                             // (Task 1) — computed once per visible range,
                                             // like `now` above, not once per row.
                                             let card_width = this.worktree_row_card_width(window);
-                                            let list_focused =
-                                                this.focus_handle.is_focused(window);
+                                            let list_focused = !this.overlay_open()
+                                                && this.focus_handle.is_focused(window);
                                             range
                                                 .map(|display_ix| {
                                                     let ix = this.visible_rows[display_ix];
