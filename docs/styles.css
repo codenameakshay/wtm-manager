@@ -51,12 +51,11 @@ header a:hover { text-decoration: underline; }
 .beat p { margin-top: 16px; max-width: 36ch; }
 .hero { justify-items: center; text-align: center; }
 .hero.on { pointer-events: auto; }
-.hero :is(.go, #intel-note) { visibility: hidden; transition: visibility .35s; }
-.hero.on :is(.go, #intel-note) { visibility: visible; pointer-events: auto; }
+.hero .go { visibility: hidden; transition: visibility .35s; }
+.hero.on .go { visibility: visible; pointer-events: auto; }
 .hero h1 { max-width: 9ch; font-size: clamp(46px, min(9.4vw, 17vh), 158px); }
 .hero p { max-width: 56ch; margin-top: 26px; font-size: 1.16em; font-weight: 500; }
 .hero .note { margin-top: 14px; font-size: .94em; font-weight: 400; }
-.hero .note:not([hidden]) + .note { margin-top: 4px; }
 #site-link { font-weight: 600; overflow-wrap: anywhere; }
 .go { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 24px; margin-top: 28px; font-weight: 500; }
 .pile { align-content: end; }
@@ -96,10 +95,6 @@ header a:hover { text-decoration: underline; }
 .end h3 { margin: 56px 0 14px; font-size: 1.22em; font-weight: 600; }
 .release { margin-top: 16px; }
 h3 + p + ul { margin-top: 14px; }
-.steps { max-width: 68ch; margin-top: 28px; }
-.steps h4 { margin: 0; font-size: 1em; font-weight: 600; }
-.steps ol { margin: 10px 0 0; padding-left: 1.4em; }
-.steps li { padding: 4px 0; }
 .files li, .commands li { display: grid; align-items: center; gap: 4px 20px; padding: 13px 0; border-top: 1px solid #22104d33; }
 .files li { grid-template-columns: 11rem 1fr auto; }
 .files li:last-child, .commands li:last-child { border-bottom: 1px solid #22104d33; }
@@ -165,7 +160,7 @@ footer :focus-visible { outline-color: var(--manila); }
 .no-webgl .pin { position: static; height: auto; overflow: visible; }
 .no-webgl .beat { position: static; opacity: 1; visibility: visible; transform: none; padding-block: 72px; }
 .no-webgl .hero { padding-block: 96px; pointer-events: auto; }
-.no-webgl .hero :is(.go, #intel-note) { visibility: visible; pointer-events: auto; }
+.no-webgl .hero .go { visibility: visible; pointer-events: auto; }
 .no-webgl .shot { display: block; min-height: 0; padding-block: 72px; }
 .no-webgl :is(.pile, .list, .shot > div) { width: min(100%, 1080px); margin-inline: auto; padding-inline: 0; }
 .no-webgl .shot > div { padding: 0; }

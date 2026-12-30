@@ -46,8 +46,7 @@ parallel, and stay out of your way.
 
 The native app is the easiest way to use wtm: every repository in a
 sidebar, every worktree with its status, and create/switch/prune without a
-terminal. It is not notarized by Apple yet, so macOS blocks the first launch.
-[Open it on macOS](#open-it-on-macos) has the steps.
+terminal. On macOS it is signed and notarized by Apple.
 
 - **macOS (Apple silicon and Intel):** download
   [`WTM-macOS.zip`](https://github.com/codenameakshay/wtm-manager/releases/latest/download/WTM-macOS.zip),
@@ -173,24 +172,13 @@ UI.
 
 - Download
   [`WTM-macOS.zip`](https://github.com/codenameakshay/wtm-manager/releases/latest/download/WTM-macOS.zip)
-  (Apple silicon and Intel, macOS 12 or later) and unzip it.
+  (Apple silicon and Intel, macOS 12 or later), unzip it, move `WTM.app` to
+  `/Applications` and open it. It is signed and notarized by Apple.
 - Or build it yourself: `scripts/bundle-mac.sh` assembles `WTM.app` from
   source (see [`scripts/README.md`](scripts/README.md)). Install with
-  `cp -R target/bundle/WTM.app /Applications/`.
-
-<a id="open-it-on-macos"></a>
-**Open it on macOS.** The app is ad-hoc signed, not notarized by Apple, so
-macOS blocks the downloaded app the first time:
-
-1. Open `WTM.app`. macOS says it could not verify the app. Click **Done**.
-2. Open **System Settings** and select **Privacy & Security**.
-3. Scroll down to **Security** and click **Open Anyway** next to the message
-   about WTM.
-4. Confirm with **Open Anyway** and your password or Touch ID.
-
-You do this once for each version you install. Right-click, then **Open** no
-longer works: Apple removed it in macOS 15. Releases that say "Signed and
-notarized by Apple" in their notes open without these steps.
+  `cp -R target/bundle/WTM.app /Applications/`. A bundle you build is ad-hoc
+  signed, so if you copy it to another Mac, macOS blocks it there the first
+  time. The same goes for releases before 0.13.0.
 
 **Linux** (`x86_64` and `aarch64`):
 
