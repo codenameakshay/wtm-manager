@@ -124,21 +124,33 @@ pub(crate) const FOREIGN_LOCK_REASON: &str = if cfg!(windows) {
 };
 
 /// `Command::new(program)`, without a console window when the current process
-/// has no console of its own. Use it for every non-interactive child process.
+/// has no console of its own, and with the login shell's environment once the
+/// app has read it (see [`crate::shell_env`]). Use it for every
+/// non-interactive child process.
 pub fn command(program: impl AsRef<OsStr>) -> Command {
-    #[allow(unused_mut)]
     let mut command = Command::new(program);
+    crate::shell_env::apply(&mut command);
     #[cfg(windows)]
     windows::hide_console(&mut command);
     command
 }
 
+/// [`command`], but first waits for the login shell's environment. For
+/// programs that run the user's own tools: `sh`, and git with its hooks and
+/// credential helpers. Not for the UI thread.
+pub(crate) fn user_command(program: impl AsRef<OsStr>) -> Command {
+    // A failure is reported once by the app. The command still runs, with the
+    // environment this process has.
+    let _ = crate::shell_env::wait();
+    command(program)
+}
+
 /// The POSIX `sh` that runs user-supplied command strings. Callers add `-c`.
 pub fn shell() -> Command {
     #[cfg(windows)]
-    return command(windows::sh_program());
+    return user_command(windows::sh_program());
     #[cfg(not(windows))]
-    command("sh")
+    user_command("sh")
 }
 
 /// Is `path` a file the OS would run?
@@ -159,7 +171,7 @@ pub fn is_executable_file(path: &Path) -> bool {
 /// First executable called `name` on `$PATH`. On Windows, `name` may omit its
 /// extension (`code` finds `code.cmd`).
 pub fn find_program(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
+    let path = crate::shell_env::var("PATH")?;
     let mut dirs = search_dirs(&path);
     dirs.find_map(|dir| {
         #[cfg(windows)]

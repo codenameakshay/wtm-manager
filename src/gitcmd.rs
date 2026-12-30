@@ -19,7 +19,7 @@ use crate::platform;
 /// Run `git <args>` with cwd = `cwd`, capturing output. Non-zero exit ⇒
 /// `Error::GitCommand` with the captured stderr.
 pub fn run(cwd: &Path, args: &[&str]) -> Result<()> {
-    let output = platform::command("git")
+    let output = platform::user_command("git")
         .args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -40,7 +40,7 @@ pub fn run(cwd: &Path, args: &[&str]) -> Result<()> {
 /// Run `git <args>` with cwd = `cwd`, returning the captured output
 /// regardless of exit status. Errors only if the process cannot be spawned.
 pub fn run_capture(cwd: &Path, args: &[&str]) -> Result<std::process::Output> {
-    Ok(platform::command("git")
+    Ok(platform::user_command("git")
         .args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -58,21 +58,26 @@ pub fn worktree_add(main_root: &Path, path: &Path, branch: &str, quiet: bool) ->
     )
 }
 
-/// `git worktree add -b <branch> <path> <base>` (new branch from base).
-/// Captures output in quiet mode and streams it otherwise.
+/// `git worktree add [--[no-]track] -b <branch> <path> <base>` (new branch
+/// from base). `track` says whether the base becomes the upstream; `None`
+/// leaves that to git config. Captures output in quiet mode and streams it otherwise.
 pub fn worktree_add_new_branch(
     main_root: &Path,
     path: &Path,
     branch: &str,
     base: &str,
+    track: Option<bool>,
     quiet: bool,
 ) -> Result<()> {
     let path_str = path.to_string_lossy();
-    run_with_output_policy(
-        main_root,
-        &["worktree", "add", "-b", branch, path_str.as_ref(), base],
-        quiet,
-    )
+    let mut args = vec!["worktree", "add"];
+    match track {
+        Some(true) => args.push("--track"),
+        Some(false) => args.push("--no-track"),
+        None => {}
+    }
+    args.extend(["-b", branch, path_str.as_ref(), base]);
+    run_with_output_policy(main_root, &args, quiet)
 }
 
 /// `git worktree add --detach <path> <base>` (no branch). Captures output
@@ -115,7 +120,7 @@ pub fn branch_delete(main_root: &Path, names: &[&str]) -> Result<()> {
 /// sees git's own output live. Non-zero exit ⇒ `Error::GitCommand`; the
 /// stderr field only notes that the real output was already streamed.
 fn run_streaming(cwd: &Path, args: &[&str]) -> Result<()> {
-    let status = platform::command("git")
+    let status = platform::user_command("git")
         .args(args)
         .current_dir(cwd)
         .stdin(Stdio::inherit())
@@ -177,7 +182,7 @@ mod tests {
     fn worktree_add_new_branch_then_remove() {
         let (tmp, main) = fixture();
         let wt = tmp.path().join("wt-feat");
-        worktree_add_new_branch(&main, &wt, "feat", "main", false).unwrap();
+        worktree_add_new_branch(&main, &wt, "feat", "main", None, false).unwrap();
         assert!(wt.join(".git").exists());
 
         worktree_remove(&main, &wt, false).unwrap();
@@ -218,7 +223,7 @@ mod tests {
     fn worktree_prune_cleans_stale_registry_entries() {
         let (tmp, main) = fixture();
         let wt = tmp.path().join("stale");
-        worktree_add_new_branch(&main, &wt, "stale", "main", false).unwrap();
+        worktree_add_new_branch(&main, &wt, "stale", "main", None, false).unwrap();
         fs::remove_dir_all(&wt).unwrap();
 
         worktree_prune(&main).unwrap();

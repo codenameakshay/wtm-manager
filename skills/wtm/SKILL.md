@@ -49,17 +49,31 @@ instead. After installing, verify with `wtm --version`.
 ### Shell integration
 
 `wtm switch`/`wtm add --cd`/the TUI's Enter action can only change the
-calling shell's directory through a small shell wrapper function — a plain
+calling shell's directory through a small shell wrapper function. A plain
 subprocess can never `cd` its parent shell. **With user confirmation**,
-detect the user's shell (`$SHELL`), then idempotently append to the
-matching rc file (grep first — never duplicate):
+detect the user's shell (`$SHELL`) and run `wtm init --install <shell>` for
+`zsh`, `bash`, or `fish`. It writes to the shell's startup file
+(`$ZDOTDIR/.zshrc` or `~/.zshrc` for zsh; `~/.bashrc` for bash, or the login
+profile on macOS unless it already loads `.bashrc`;
+`$XDG_CONFIG_HOME/fish/config.fish` or `~/.config/fish/config.fish` for fish),
+adds nothing when a `wtm init` line is already present, never edits existing
+lines, and prints the file and exact lines added.
 
-- zsh (`~/.zshrc`): `eval "$(command wtm init zsh)"`
-- bash (`~/.bashrc`): `eval "$(command wtm init bash)"`, including Git Bash on Windows
+Manual lines (also used for Nushell and PowerShell, where `--install` prints
+these steps instead):
+
+- zsh (`$ZDOTDIR/.zshrc` or `~/.zshrc`): `eval "$(command wtm init zsh)"`
+- bash (`~/.bashrc`, including Git Bash on Windows; login profile on macOS): `eval "$(command wtm init bash)"`
+- fish (`$XDG_CONFIG_HOME/fish/config.fish` or `~/.config/fish/config.fish`): `command wtm init fish | source` (folder switching and completions)
+- Nushell (alias `nu`, folder switching only; run again after each `wtm` update):
+  ```nu
+  mkdir ($nu.user-autoload-dirs | first)
+  wtm init nushell | save -f ($nu.user-autoload-dirs | first | path join wtm.nu)
+  ```
 - PowerShell on Windows (`$PROFILE`, the CurrentUserCurrentHost profile): `wtm init powershell | Out-String | Invoke-Expression`
 
-Tell the user exactly what line was added to which file, and that they need
-to open a new shell (or `source` the rc file) for it to take effect.
+Tell the user the file and exact lines added, and that they need to open a
+new terminal for the change to take effect.
 
 ## 2. Core usage for agents
 

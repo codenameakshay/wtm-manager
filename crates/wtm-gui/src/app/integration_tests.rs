@@ -27,6 +27,9 @@ use tempfile::TempDir;
 
 use super::*;
 
+mod create_form;
+mod editor_and_panes;
+
 // ---------------------------------------------------------------------
 // Fixture plumbing
 // ---------------------------------------------------------------------
@@ -47,6 +50,8 @@ impl EnvGuard {
         let previous = std::env::var_os("WTM_CONFIG_DIR");
         let previous_ssh = std::env::var_os("WTM_SSH");
         std::env::set_var("WTM_CONFIG_DIR", dir);
+        // Opening Settings must not reach the network from a test.
+        std::env::set_var("WTM_NO_UPDATE_CHECK", "1");
         EnvGuard {
             previous,
             previous_ssh,
@@ -72,7 +77,7 @@ impl Drop for EnvGuard {
 /// Run a fixture-setup git command hermetically (fixed identity, no
 /// signing, no host global config), panicking on failure. Mirrors the `git`
 /// test helper `crate::data`'s own tests already use for the same purpose.
-fn git(dir: &Path, args: &[&str]) -> String {
+pub(super) fn git(dir: &Path, args: &[&str]) -> String {
     let out = wtm::platform::command("git")
         .args(["-c", "commit.gpgsign=false"])
         .args(args)
@@ -141,10 +146,9 @@ fn git_with_date(dir: &Path, args: &[&str], epoch_secs: i64) -> String {
 /// - one linked worktree on branch `feature-x`, with an uncommitted,
 ///   untracked file (dirty).
 ///
-/// [`Fixture::add_worktree`] grows additional linked worktrees (each
-/// trivially merged into `main`, since they start from its current tip)
-/// for tests that need more than this baseline.
-struct Fixture {
+/// [`Fixture::add_worktree`] grows additional linked worktrees (each new,
+/// without commits of its own) for tests that need more than this baseline.
+pub(super) struct Fixture {
     _tmp: TempDir,
     _env: EnvGuard,
     base: PathBuf,
@@ -152,7 +156,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let tmp = TempDir::new().expect("create tempdir");
         // Canonicalize up front so every derived path compares equal on
         // macOS (/tmp vs /private/tmp) — same reasoning as the root crate's
@@ -189,7 +193,7 @@ impl Fixture {
         fx
     }
 
-    fn root(&self) -> &Path {
+    pub(super) fn root(&self) -> &Path {
         &self.root
     }
 
@@ -197,18 +201,32 @@ impl Fixture {
     /// `branch` — usable even after the directory has been deleted (e.g. to
     /// simulate a `rm -rf`'d worktree), unlike a path recovered via
     /// `canonicalize`.
-    fn worktree_path(&self, branch: &str) -> PathBuf {
+    pub(super) fn worktree_path(&self, branch: &str) -> PathBuf {
         self.base.join("repo-worktrees").join(branch)
     }
 
     /// Add a linked worktree on a brand new branch, from `main`'s current
-    /// tip — trivially merged into it (identical commit), and clean until
-    /// the caller writes something into it.
-    fn add_worktree(&self, branch: &str) -> PathBuf {
+    /// tip, clean until the caller writes something into it.
+    pub(super) fn add_worktree(&self, branch: &str) -> PathBuf {
         let path = self.worktree_path(branch);
         git(
             &self.root,
             &["worktree", "add", path.to_str().unwrap(), "-b", branch],
+        );
+        path
+    }
+
+    /// [`Self::add_worktree`] with a commit of its own that is merged into
+    /// `main`, so that Prune offers it.
+    pub(super) fn add_merged_worktree(&self, branch: &str) -> PathBuf {
+        let path = self.add_worktree(branch);
+        std::fs::write(path.join(format!("{branch}.txt")), "done\n").unwrap();
+        git(&path, &["add", "."]);
+        git(&path, &["commit", "-m", branch]);
+        git(&self.root, &["merge", "--no-ff", "-m", "merge", branch]);
+        git(
+            &self.root,
+            &["update-ref", "refs/remotes/origin/main", "HEAD"],
         );
         path
     }
@@ -232,7 +250,7 @@ impl Fixture {
         );
     }
 
-    fn write_untracked(&self, dir: &Path, name: &str, contents: &str) {
+    pub(super) fn write_untracked(&self, dir: &Path, name: &str, contents: &str) {
         std::fs::write(dir.join(name), contents).expect("write untracked file");
     }
 
@@ -258,7 +276,7 @@ impl Fixture {
         path
     }
 
-    fn branch_exists(&self, name: &str) -> bool {
+    pub(super) fn branch_exists(&self, name: &str) -> bool {
         !git(&self.root, &["branch", "--list", name]).is_empty()
     }
 
@@ -279,7 +297,7 @@ impl Fixture {
 
     /// Open this fixture's repository the same way `main.rs`/the sidebar
     /// does.
-    fn open(&self) -> OpenRepo {
+    pub(super) fn open(&self) -> OpenRepo {
         data::open_repo(&self.root).expect("open fixture repo")
     }
 
@@ -288,7 +306,7 @@ impl Fixture {
     /// one repository to exist. Deliberately does not touch
     /// `WTM_CONFIG_DIR` itself: the owning `Fixture` already holds that for
     /// the whole test, and `EnvGuard::set`'s lock is not reentrant.
-    fn sibling_repo(&self, name: &str) -> PathBuf {
+    pub(super) fn sibling_repo(&self, name: &str) -> PathBuf {
         let root = self.base.join(name);
         std::fs::create_dir_all(&root).unwrap();
         git(&root, &["init", "-b", "main"]);
@@ -299,7 +317,7 @@ impl Fixture {
     }
 
     /// A plain directory that is not a git repository at all.
-    fn non_repo_dir(&self, name: &str) -> PathBuf {
+    pub(super) fn non_repo_dir(&self, name: &str) -> PathBuf {
         let dir = self.base.join(name);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -309,7 +327,7 @@ impl Fixture {
     /// remote script on stdin, so [`LOCAL_SSH`] makes this fixture's scratch
     /// space the "host". `_env` restores the variable; its lock is already
     /// held and not reentrant.
-    fn fake_ssh(&self, body: &str) -> PathBuf {
+    pub(super) fn fake_ssh(&self, body: &str) -> PathBuf {
         use std::sync::atomic::{AtomicUsize, Ordering};
         // A fresh file per call, never one a finished scan just executed.
         static SCRIPTS: AtomicUsize = AtomicUsize::new(0);
@@ -348,7 +366,7 @@ impl Fixture {
 
     /// A saved-host value whose only root is this fixture's scratch space,
     /// never the real home directory.
-    fn host(&self) -> Host {
+    pub(super) fn host(&self) -> Host {
         Host::new(
             "box",
             "box-alias",
@@ -361,7 +379,7 @@ impl Fixture {
 /// [`open_app_with_prefs`] with `Prefs::default()` — every test that
 /// doesn't care what preferences the app starts with (nearly all of them)
 /// uses this instead.
-fn open_app(
+pub(super) fn open_app(
     cx: &mut TestAppContext,
     initial: Option<OpenRepo>,
 ) -> (Entity<WtmApp>, &mut VisualTestContext) {
@@ -419,7 +437,7 @@ fn open_app_with_prefs(
 /// instant `predicate` is satisfied, before that follow-up reload gets a
 /// chance to run. Panics (with a clear message, not a hang) if the
 /// dispatcher fully parks without ever satisfying `predicate`.
-fn run_until<T: 'static>(
+pub(super) fn run_until<T: 'static>(
     cx: &mut VisualTestContext,
     view: &Entity<T>,
     mut predicate: impl FnMut(&T) -> bool,
@@ -451,7 +469,7 @@ fn run_until<T: 'static>(
 /// unconditionally). Every test in this module that opens a window must
 /// call this first. Idempotent, so it is safe to call once per test with no
 /// matching "re-enable" — no other test module ever constructs a `WtmApp`.
-fn disable_watcher_for_tests() {
+pub(super) fn disable_watcher_for_tests() {
     crate::watcher::DISABLED_FOR_TESTS.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -604,9 +622,8 @@ fn create_rejects_branch_checked_out_elsewhere(cx: &mut TestAppContext) {
         );
     });
 
-    // Typed by hand rather than picked from the (disabled) row -- the
-    // dialog does not pre-validate the field, so this reaches the same
-    // `BranchInUse` refusal the underlying `wtm add` core enforces.
+    // Typed by hand rather than picked from the (disabled) row, so this
+    // reaches the `BranchInUse` refusal the shared `wtm add` core enforces.
     cx.simulate_input("feature-x");
     cx.simulate_keystrokes(&ui::keystroke("enter"));
     cx.run_until_parked();
@@ -616,15 +633,12 @@ fn create_rejects_branch_checked_out_elsewhere(cx: &mut TestAppContext) {
         let Some(Dialog::Create(state)) = &app.dialog else {
             panic!("dialog should still be open, showing the failure");
         };
-        let CreatePhase::Progress(progress) = &state.phase else {
-            panic!("expected the progress phase");
-        };
-        let outcome = progress
-            .outcome
-            .as_ref()
-            .expect("create should have finished (with an error)");
         assert!(
-            outcome.is_err(),
+            matches!(state.phase, CreatePhase::Form),
+            "a refused create goes back to the form"
+        );
+        assert!(
+            state.error.is_some(),
             "a branch already checked out elsewhere must be refused"
         );
     });
@@ -909,8 +923,8 @@ fn base_ref_picker_lists_filters_and_chosen_base_is_honored(cx: &mut TestAppCont
             state
                 .base_refs
                 .iter()
-                .any(|r| matches!(r.kind, data::RefKind::Remote { .. })),
-            "the picker must list the fixture's remote-tracking ref: {:?}",
+                .any(|r| r.name == "origin/main" && r.kind == data::RefKind::Default),
+            "the picker must mark the remote branch new branches start from: {:?}",
             state.base_refs.iter().map(|r| &r.name).collect::<Vec<_>>()
         );
         assert!(state.base_refs.iter().any(|r| r.name == "develop"));
@@ -1091,10 +1105,10 @@ fn prune_computes_candidates_and_reports_removed_and_skipped_honestly(cx: &mut T
     let missing_path = fx.add_worktree("missing-branch");
     std::fs::remove_dir_all(&missing_path).unwrap();
 
-    let merged_dirty_path = fx.add_worktree("merged-dirty"); // same tip as main -> merged
+    let merged_dirty_path = fx.add_merged_worktree("merged-dirty");
     fx.write_untracked(&merged_dirty_path, "wip.txt", "not committed\n");
 
-    let merged_clean_path = fx.add_worktree("merged-clean");
+    let merged_clean_path = fx.add_merged_worktree("merged-clean");
 
     let repo = fx.open();
     let (view, cx) = open_app(cx, Some(repo));
@@ -1128,21 +1142,12 @@ fn prune_computes_candidates_and_reports_removed_and_skipped_honestly(cx: &mut T
             .map(|c| c.info.display_name().to_string())
             .collect();
         names.sort();
-        // `feature-x` is branched straight from `main`'s tip with no
-        // commits of its own (see `Fixture::new`), so its tip *is* an
-        // ancestor of `main` -- it is a real, correct merged candidate too,
-        // exactly like `merged-clean`/`merged-dirty`. Verified independently
-        // against the real `wtm` CLI: `wtm prune --merged --dry-run` against
-        // the equivalent fixture reports `feature-x ... [merged]`.
+        // `feature-x` has no commits of its own (see `Fixture::new`): it is
+        // new, not merged, and never offered.
         assert_eq!(
             names,
-            vec![
-                "feature-x",
-                "merged-clean",
-                "merged-dirty",
-                "missing-branch"
-            ],
-            "the merged toggle adds every merged candidate, including feature-x"
+            vec!["merged-clean", "merged-dirty", "missing-branch"],
+            "the merged toggle adds every merged candidate, and nothing new"
         );
     });
 
@@ -1160,17 +1165,16 @@ fn prune_computes_candidates_and_reports_removed_and_skipped_honestly(cx: &mut T
             .as_ref()
             .expect("a status message must report the outcome");
         // Removed: `missing-branch` (always force-removed) and
-        // `merged-clean`. Skipped (dirty, no force): `feature-x` and
-        // `merged-dirty`.
+        // `merged-clean`. Skipped (dirty, no force): `merged-dirty`.
         assert!(status.text.contains("pruned 2"), "{}", status.text);
         assert!(
-            status.text.contains("feature-x") && status.text.contains("merged-dirty"),
-            "both dirty candidates must be named as skipped: {}",
+            status.text.contains("merged-dirty"),
+            "the dirty candidate must be named as skipped: {}",
             status.text
         );
         assert!(
             !status.error,
-            "a partial success (two honest dirty skips) is not itself a failure"
+            "a partial success (an honest dirty skip) is not itself a failure"
         );
     });
     cx.run_until_parked();
@@ -1190,7 +1194,7 @@ fn prune_computes_candidates_and_reports_removed_and_skipped_honestly(cx: &mut T
     assert!(fx.branch_exists("merged-dirty"));
     assert!(
         fx.worktree_path("feature-x").is_dir(),
-        "feature-x is also a merged-but-dirty candidate and must survive too"
+        "feature-x is new and must survive"
     );
     assert!(fx.branch_exists("feature-x"));
     assert!(
@@ -1204,7 +1208,7 @@ fn prune_computes_candidates_and_reports_removed_and_skipped_honestly(cx: &mut T
 #[gpui::test]
 fn prune_dialog_recomputes_merged_candidates_when_status_lands(cx: &mut TestAppContext) {
     let fx = Fixture::new();
-    let _merged = fx.add_worktree("merged-clean");
+    let _merged = fx.add_merged_worktree("merged-clean");
     let repo = fx.open();
     let (view, cx) = open_app(cx, Some(repo));
     cx.run_until_parked();
@@ -1260,7 +1264,7 @@ fn prune_dialog_recomputes_merged_candidates_when_status_lands(cx: &mut TestAppC
 #[gpui::test]
 fn fast_pass_does_not_clear_an_open_prune_dialog(cx: &mut TestAppContext) {
     let fx = Fixture::new();
-    let _merged = fx.add_worktree("merged-clean");
+    let _merged = fx.add_merged_worktree("merged-clean");
     let repo = fx.open();
     let (view, cx) = open_app(cx, Some(repo));
     cx.run_until_parked();
@@ -1322,8 +1326,8 @@ fn watcher_changes_during_a_prune_only_mark_stale_and_reload_once_at_the_end(
     cx: &mut TestAppContext,
 ) {
     let fx = Fixture::new();
-    let merged_a = fx.add_worktree("merged-a");
-    let merged_b = fx.add_worktree("merged-b");
+    let merged_a = fx.add_merged_worktree("merged-a");
+    let merged_b = fx.add_merged_worktree("merged-b");
 
     let repo = fx.open();
     let (view, cx) = open_app(cx, Some(repo));
@@ -1387,7 +1391,7 @@ fn watcher_changes_during_a_prune_only_mark_stale_and_reload_once_at_the_end(
     assert!(!merged_b.is_dir(), "merged-b must have been pruned");
     assert!(
         fx.worktree_path("feature-x").is_dir(),
-        "feature-x is merged but dirty, so an unforced prune must leave it"
+        "feature-x is new, so a prune must leave it"
     );
 }
 
@@ -1761,7 +1765,7 @@ fn with_status_reload_refreshes_dirty_count_for_an_unchanged_selection(cx: &mut 
 // 11. Add repository
 //
 // See this module's doc comment ("What could not be driven headlessly at
-// all") for why these call `finish_add_repository` directly rather than
+// all") for why these call `open_folders` directly rather than
 // `on_add_repository` + `cx.simulate_new_path_selection`: gpui 0.2.2's
 // `TestPlatform::prompt_for_paths` (the "choose a directory" picker
 // `AddRepository` calls) is `unimplemented!()`, unlike `prompt_for_new_path`
@@ -1776,8 +1780,8 @@ fn add_repository_resolves_and_activates_chosen_directory(cx: &mut TestAppContex
     let (view, cx) = open_app(cx, Some(repo));
     cx.run_until_parked();
 
-    view.update_in(cx, |app, _window, cx| {
-        app.finish_add_repository(second.clone(), cx)
+    view.update_in(cx, |app, window, cx| {
+        app.open_folders(vec![second.clone()], window, cx)
     });
     cx.run_until_parked();
 
@@ -1803,8 +1807,8 @@ fn add_repository_rejects_non_repository_directory_with_a_message(cx: &mut TestA
     let (view, cx) = open_app(cx, Some(repo.clone()));
     cx.run_until_parked();
 
-    view.update_in(cx, |app, _window, cx| {
-        app.finish_add_repository(not_a_repo.clone(), cx)
+    view.update_in(cx, |app, window, cx| {
+        app.open_folders(vec![not_a_repo.clone()], window, cx)
     });
     cx.run_until_parked();
 
@@ -1838,15 +1842,15 @@ fn selecting_a_repo_does_not_reorder_the_sidebar(cx: &mut TestAppContext) {
     let (view, cx) = open_app(cx, Some(fx.open()));
     cx.run_until_parked();
 
-    // Add both siblings; each `finish_add_repository` call activates (and
+    // Add both siblings; each `open_folders` call activates (and
     // so `remember`s) the repo it adds, leaving `zulu-repo` the most
     // recently opened of the three.
-    view.update_in(cx, |app, _window, cx| {
-        app.finish_add_repository(alpha.clone(), cx)
+    view.update_in(cx, |app, window, cx| {
+        app.open_folders(vec![alpha.clone()], window, cx)
     });
     cx.run_until_parked();
-    view.update_in(cx, |app, _window, cx| {
-        app.finish_add_repository(zulu.clone(), cx)
+    view.update_in(cx, |app, window, cx| {
+        app.open_folders(vec![zulu.clone()], window, cx)
     });
     cx.run_until_parked();
 
@@ -2818,10 +2822,11 @@ fn remove_missing_repos_via_palette_names_and_removes_the_entry(cx: &mut TestApp
 
 /// Stands in for `ssh <host> sh -s`: runs the piped script locally, with the
 /// same hermetic git config as `git` above.
-const LOCAL_SSH: &str = "export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+pub(super) const LOCAL_SSH: &str =
+    "export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
                          GIT_CONFIG_NOSYSTEM=1\nexec sh -s";
 
-fn shown_host(app: &WtmApp) -> &HostView {
+pub(super) fn shown_host(app: &WtmApp) -> &HostView {
     app.host.as_ref().expect("a host must be shown")
 }
 
@@ -3068,8 +3073,10 @@ fn host_remove_selected_deletes_and_rescans(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn host_cleanup_removes_merged_and_skips_dirty_without_force(cx: &mut TestAppContext) {
-    let fx = Fixture::new(); // feature-x is merged and dirty
-    let done = fx.add_worktree("done");
+    let fx = Fixture::new(); // feature-x is new, so it is never offered
+    let done = fx.add_merged_worktree("done");
+    let dirty = fx.add_merged_worktree("done-dirty");
+    fx.write_untracked(&dirty, "scratch.txt", "uncommitted\n");
     let solo = fx.sibling_repo("solo");
     // Detached from `main`'s tip, then committed into: its HEAD is now a
     // descendant of `origin/main`, not merged into it. Clean Up must leave
@@ -3104,7 +3111,7 @@ fn host_cleanup_removes_merged_and_skips_dirty_without_force(cx: &mut TestAppCon
         let names = confirm_names(app);
         assert_eq!(
             names,
-            BTreeSet::from(["done".to_string(), "feature-x".to_string()]),
+            BTreeSet::from(["done".to_string(), "done-dirty".to_string()]),
             "the unmerged detached worktree must not be a candidate: {names:?}"
         );
     });
@@ -3117,11 +3124,8 @@ fn host_cleanup_removes_merged_and_skips_dirty_without_force(cx: &mut TestAppCon
         !fx.branch_exists("done"),
         "Clean Up deletes merged branches"
     );
-    assert!(
-        fx.worktree_path("feature-x").is_dir(),
-        "a dirty worktree survives without force"
-    );
-    assert!(fx.branch_exists("feature-x"));
+    assert!(dirty.is_dir(), "a dirty worktree survives without force");
+    assert!(fx.branch_exists("done-dirty"));
     assert!(
         detached.is_dir(),
         "an unmerged detached worktree survives Clean Up"
@@ -3136,12 +3140,12 @@ fn host_cleanup_removes_merged_and_skips_dirty_without_force(cx: &mut TestAppCon
             status.text
         );
         assert!(
-            status.text.contains("failed: feature-x: "),
+            status.text.contains("failed: done-dirty: "),
             "{}",
             status.text
         );
         assert!(host_worktree(app, "done").is_none());
-        assert!(host_worktree(app, "feature-x").is_some());
+        assert!(host_worktree(app, "done-dirty").is_some());
     });
 }
 
@@ -3199,9 +3203,8 @@ fn host_view_keys_inert_and_ssh_failure_shown(cx: &mut TestAppContext) {
         assert!(!shown.scanning);
         let error = shown.error.as_deref().expect("the ssh failure is shown");
         assert!(
-            error.starts_with(
-                "box: Permission denied (publickey). (wtm connects with BatchMode=yes"
-            ),
+            error.starts_with("box: Permission denied (publickey).\nNext step: ")
+                && error.contains("ssh-copy-id box-alias"),
             "{error}"
         );
         assert_eq!(
@@ -3711,8 +3714,8 @@ fn host_remove_batches_multiple_repos_into_single_ssh_call(cx: &mut TestAppConte
         .lines()
         .count();
     assert_eq!(
-        total_calls, 3,
-        "2-repo removal must use 1 batched SSH call (+ 2 for follow-up Pass 1/2), not 2 separate remove calls"
+        total_calls, 4,
+        "2-repo removal must use 1 call to read the protected branches again and 1 batched removal (+ 2 for follow-up Pass 1/2), not separate calls per repo"
     );
 }
 

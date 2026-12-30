@@ -7,8 +7,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-29
+
+0.12.0 was tagged but never published, so this is the first release with the
+0.12.0 changes too. The full list is in the
+[changelog](https://github.com/codenameakshay/wtm-manager/blob/main/CHANGELOG.md#0120---2026-12-19).
+The ones you are most likely to notice:
+
+- `wtm init zsh` works. In 0.11.1 every command printed `read-only variable:
+  status`, and `wtm switch` did not change the folder.
+- `wtm prune --json` prints only JSON.
+- Listing, creating and removing worktrees is faster.
+
 ### Added
 
+- **`wtm add` copies `.env` files if you want.** It asks once per repository,
+  on a terminal, whether to copy git-ignored `.env` files into new worktrees.
+  The app's create form offers the same.
+- **`wtm add` says what happens next.** It shows what the new branch starts
+  from, how old the last fetch is and which command to run. `--json` reports
+  `base`, `upstream` and `last_fetch`.
+- **`new` status.** Branches without commits of their own are `new`, not
+  `merged`.
+- **Undo for deleted branches.** Every deleted branch is printed with the
+  command that restores it.
+- **`--yes` for `wtm remove` and `wtm prune`.** `wtm prune`, and `wtm remove`
+  with a loose name match, now ask first at a terminal. Scripts, pipes,
+  `--json`, CI and coding agents are never asked.
+- **`wtm rm` works from inside the worktree** when the shell setup is active.
+  Open a new terminal after the update.
+- **fish and Nushell.** `wtm init` supports both, so `wtm switch` can change
+  folders there. `wtm init --install` adds the setup line for zsh, bash or
+  fish, and shows what it changed.
+- **`wtm upgrade`** (alias `update`) prints how to update wtm for the way it
+  was installed.
+- **News about new versions.** wtm looks for a new version at most once a day,
+  and tells you in the terminal at most once a week and in the app's Settings.
+  Turn it off with `WTM_NO_UPDATE_CHECK=1` or `update_check = false`.
+- **`wtm share`**, and "Copy Setup for a Teammate" in the app, copy the
+  install line, the site link and the shell setup line.
+- **The app adds several repositories at once.** Choose or drop folders, and
+  pick from the repositories found in them.
+- **A full Mac menu bar,** with every command and its shortcut, About, and
+  Help with "Report a Problem…".
+- **The app asks for your editor** the first time and lists the installed
+  ones. Change it in Settings.
+- **The app checks branch names while you type,** and has a Fetch now button
+  in the create form.
+- **Intel Macs can run the app.** `WTM-macOS.zip` holds one app for Apple
+  silicon and Intel.
+- **The terminal tool installs on older Linux systems.** Releases include
+  static `musl` builds for x86_64 and ARM64. The installer picks them when
+  glibc is older than 2.35, as on Ubuntu 20.04, Debian 11 and RHEL 9.
+- **Every app download has a checksum.** The Mac zip, the `.deb` files and the
+  tarballs now have a `.sha256` file, like the terminal archives.
 - **Windows support.** The CLI, the TUI and the desktop app build and run on
   Windows. Git for Windows is required: wtm runs `editor`, `setup.commands`
   and `wtm open --with` through its `sh`. Shell integration is `wtm init
@@ -28,6 +80,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **New branches have no upstream.** Only a branch created from the remote
+  branch of the same name tracks it. `wtm add origin/x` creates the branch
+  `x`, not `origin/x`.
+- **`wtm add --json` reports a failed setup.** It prints the object with
+  `ok: false`, `failed_step` and `error` when the worktree was created but a
+  later step failed. Setup output goes to stderr.
+- **`wtm list` in a terminal** marks the current worktree with `*`, labels the
+  main one `[main]`, puts recent work first and keeps each worktree on one
+  line. Piped output and `--json` keep their format.
+- **The terminal UI** always shows the help and quit keys, prints each branch
+  name once and shows uncommitted changes as `[dirty]`.
+- **Errors say what to do next** outside a repository, and for a branch
+  without a worktree.
+- **A mistake in a config file is skipped** with a warning that names the file
+  and line. Commands that delete still stop when the protected branches can't
+  be read.
+- **`wtm host add` tests the connection** and says what to do when it fails.
+- **`.worktree.local.toml` is ignored by git.** wtm lists it in
+  `.git/info/exclude`.
+- **One app window.** On Linux and Windows, opening the app again brings up
+  the window that is already open. The first screen asks for a folder.
+- **Files and Changes** work in app windows down to 820 pixels wide.
+- **New website,** with a download that runs on each visitor's system.
+- **The Linux app runs on more systems.** It needs glibc 2.35 (Ubuntu 22.04,
+  Debian 12) instead of 2.39 (Ubuntu 24.04).
+- **How to open the Mac app the first time.** Right-click, then **Open** no
+  longer works on macOS 15 and later. The README and the release notes now give
+  the steps through **System Settings**, **Privacy & Security**, **Open
+  Anyway**.
+- **Releases are all or nothing.** The terminal tool and the app are built
+  together, and nothing is published when a build fails or when a download that
+  the README or the website offers is missing. The Mac app is signed and
+  notarized when the Apple secrets are set.
 - **Worktrees from another system are kept.** In a repository shared between
   Windows and WSL, `wtm prune` on one side used to treat the other side's
   worktrees as missing and remove their entries. They now show as locked, and
@@ -37,7 +122,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gate is skipped there, because its budgets were set for the native Unix
   status path.
 
+### Fixed
+
+- **Clean-up never deletes unfinished work.** `wtm prune`, `wtm remove`, the
+  terminal UI, the app and remote hosts keep new worktrees and commits that
+  exist nowhere else.
+- **`wtm prune --merged` finds squash and rebase merges.**
+- **`wtm add <branch>` uses the remote branch** when only a remote has it,
+  instead of silently starting from main.
+- Removing `feature/login` no longer leaves an empty `feature` folder.
+- A mistyped command no longer suggests `remove` or `prune`.
+- `wtm switch` works in bash and zsh when `rm` is an alias or a variable named
+  `target` is read-only.
+- The app keeps the create form when creating a worktree fails, and shows the
+  real default base instead of `HEAD`.
+- `wtm` in another project switches the open window to that project, and a
+  closed window opens again from the Dock icon and from `wtm` (macOS).
+- Commands the app runs get your login shell's environment, so tools from
+  Homebrew, nvm and similar work.
+
+### Security
+
+- **A committed `.worktree.local.toml` can't run commands.** It can no longer
+  set `editor` or `setup.commands` for people who clone the repository.
+- **zbus 5.19.1.** On Linux, one D-Bus message with an unknown header field
+  could cut the app off from the desktop bus (RUSTSEC-2026-0724).
+
 ## [0.12.0] - 2026-12-19
+
+Tagged but never published. These changes ship in 0.13.0.
 
 ### Performance (NTR — Neon Time Reduction)
 

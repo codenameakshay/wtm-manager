@@ -1,6 +1,6 @@
 [package]
 name = "wtm-gui"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2021"
 description = "The wtm desktop app: a native Git worktree manager built with GPUI"
 repository = "https://github.com/codenameakshay/wtm-manager"
@@ -51,6 +51,20 @@ serde_json = "1.0.151"
 # span multiple `char`s per rendered glyph, so truncating by `.chars()` alone
 # can cut a glyph in half. Already resolved transitively (gpui pulls it in).
 unicode-segmentation = "1.13"
+# Reads the folder URLs macOS sends and builds the "Report a Problem" link.
+# Already resolved transitively (gpui pulls it in).
+url = "2.5"
+
+# Hands a later launch's folders from the listener thread to the window (see
+# `single_instance.rs`). Already resolved transitively (gpui pulls it in).
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+futures = "0.3"
+
+# Finds installed editors by bundle id (`editors.rs`). Both are already in the
+# tree through gpui.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSWorkspace"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSString", "NSURL"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

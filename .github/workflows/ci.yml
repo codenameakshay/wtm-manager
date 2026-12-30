@@ -31,6 +31,11 @@ jobs:
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2
 
+      # tests/cli_everyday.rs skips a shell that is not installed.
+      - name: Install shells for the shell setup tests
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y fish zsh
+
       - name: Check formatting
         run: cargo fmt --all --check
 
@@ -170,6 +175,10 @@ jobs:
   audit:
     name: rustsec audit
     runs-on: ubuntu-latest
+    # audit-check reports its result as a check run.
+    permissions:
+      contents: read
+      checks: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -200,4 +209,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Shellcheck
-        run: shellcheck skills/wtm/scripts/*.sh
+        run: shellcheck skills/wtm/scripts/*.sh scripts/*.sh
+
+      - name: Test the release scripts
+        run: bash scripts/test-release-scripts.sh

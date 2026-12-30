@@ -56,8 +56,8 @@ fn init_emits_cd_file_shell_wrapper_for_zsh_and_bash() {
     let repo = TestRepo::new();
     for shell in ["zsh", "bash"] {
         repo.wtm().args(["init", shell]).assert().success().stdout(
-            predicate::str::contains("WTM_CD_FILE=\"$cdfile\" command wtm")
-                .and(predicate::str::contains("builtin cd -- \"$target\"")),
+            predicate::str::contains("WTM_CD_FILE=\"$_wtm_cd_file\" command wtm")
+                .and(predicate::str::contains("builtin cd -- \"$_wtm_target\"")),
         );
     }
 }
@@ -571,16 +571,6 @@ fn completions_emit_shell_scripts() {
         .stdout(predicate::str::contains("complete"));
 }
 
-#[test]
-fn init_fish_has_no_wrapper_yet() {
-    let repo = TestRepo::new();
-    repo.wtm()
-        .args(["init", "fish"])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("completions fish"));
-}
-
 // ---------------------------------------------------------------------------
 // Repo config: path_template
 // ---------------------------------------------------------------------------
@@ -665,7 +655,7 @@ fn no_setup_skips_copy_and_commands() {
 }
 
 #[test]
-fn shared_repo_setup_commands_are_rejected_with_actionable_error() {
+fn shared_repo_setup_commands_never_run_and_do_not_stop_the_team() {
     let repo = TestRepo::new();
     repo.write_repo_config(
         r#"
@@ -674,15 +664,264 @@ commands = ["touch should-not-run"]
 "#,
     );
 
+    repo.wtm().args(["add", "feat"]).assert().success().stderr(
+        predicate::str::contains(".worktree.toml line 3")
+            .and(predicate::str::contains("setup.commands"))
+            .and(predicate::str::contains(".worktree.local.toml")),
+    );
+    let wt = repo.default_worktree_path("feat");
+    assert!(wt.is_dir());
+    assert!(!wt.join("should-not-run").exists());
+}
+
+#[test]
+fn a_committed_local_config_never_runs_its_commands() {
+    let repo = TestRepo::new();
+    repo.commit_file(
+        ".worktree.local.toml",
+        "editor = \"touch editor-ran\"\n[setup]\ncommands = [\"touch setup-ran\"]\n",
+    );
     repo.wtm()
-        .args(["add", "blocked"])
+        .args(["add", "feat"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("git rm --cached"));
+    assert!(!repo
+        .default_worktree_path("feat")
+        .join("setup-ran")
+        .exists());
+    repo.wtm().args(["open", "feat"]).assert().failure();
+}
+
+#[test]
+fn a_config_typo_warns_when_reading_and_keeps_stdout_clean() {
+    let repo = TestRepo::new();
+    for contents in [
+        "path_templat = \"x\"\n",
+        "editor = \"vim\"\n",
+        "not toml [[[\n",
+    ] {
+        repo.write_repo_config(contents);
+        let assert = repo
+            .wtm()
+            .args(["list", "--json"])
+            .assert()
+            .success()
+            .stderr(predicate::str::contains(".worktree.toml line 1"));
+        let rows: serde_json::Value =
+            serde_json::from_str(&common::stdout_str(&assert)).expect("only JSON on stdout");
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+
+        repo.wtm()
+            .args(["list", "--quiet"])
+            .assert()
+            .success()
+            .stderr(predicate::str::is_empty());
+        repo.wtm().arg("path").assert().success();
+        repo.wtm().args(["switch", "main"]).assert().success();
+    }
+}
+
+#[test]
+fn deleting_stops_when_the_protected_branches_can_not_be_read() {
+    let repo = TestRepo::new();
+    repo.wtm().args(["add", "release"]).assert().success();
+    let wt = repo.default_worktree_path("release");
+    let release_exists = || {
+        repo.git(repo.root(), &["branch", "--list", "release"])
+            .contains("release")
+    };
+
+    for contents in [
+        "[prune]\nprotected_branches = \"release\"\n",
+        "[prune]\nprotected_branch = [\"release\"]\n",
+        "[prune\nprotected_branches = [\"release\"]\n",
+    ] {
+        repo.write_repo_config(contents);
+        for args in [
+            &["prune", "--merged"][..],
+            &["prune", "--merged", "--force", "--json"],
+            &["prune", "--merged", "--dry-run"],
+            &["prune"],
+            &["remove", "release", "--with-branch"],
+            &["remove", "release"],
+        ] {
+            repo.wtm().args(args).assert().failure().stderr(
+                predicate::str::contains("nothing was deleted")
+                    .and(predicate::str::contains(".worktree.toml line")),
+            );
+            assert!(wt.is_dir() && release_exists(), "{contents} {args:?}");
+        }
+    }
+
+    repo.write_repo_config("editor = \"vim\"\n");
+    repo.wtm().args(["remove", "release"]).assert().success();
+    assert!(!wt.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn confirmed_remove_reads_the_config_again() {
+    use std::io::Write;
+    use std::os::unix::process::CommandExt;
+
+    let run_confirmed = |repo: &TestRepo, new_config: &str, args: &[&str]| -> (bool, String) {
+        let (mut master, child_in) = common::open_pty(24, 80);
+        let child_out = child_in.try_clone().unwrap();
+        let child_err = child_in.try_clone().unwrap();
+
+        let mut cmd = repo.hermetic_command(env!("CARGO_BIN_EXE_wtm"));
+        for var in [
+            "CI",
+            "AGENT",
+            "AI_AGENT",
+            "CLAUDECODE",
+            "CODEX_THREAD_ID",
+            "CODEX_SANDBOX",
+            "CURSOR_AGENT",
+            "GEMINI_CLI",
+            "OPENCODE",
+        ] {
+            cmd.env_remove(var);
+        }
+        // Make the PTY slave this child's controlling terminal so crossterm's
+        // `/dev/tty` reads come from our master fd.
+        // SAFETY: `setsid` and `ioctl(TIOCSCTTY)` are async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd
+            .env("TERM", "xterm-256color")
+            .args(args)
+            .current_dir(repo.root())
+            .stdin(child_in)
+            .stdout(child_out)
+            .stderr(child_err)
+            .spawn()
+            .unwrap();
+        // `cmd` still owns our copies of the child's end. Linux only ends the
+        // reads below once every copy is closed.
+        drop(cmd);
+
+        let mut shown = Vec::new();
+        let mut buf = [0u8; 256];
+        let mut dsr_pos: usize = 0;
+        let mut replied = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            match common::read_pty_chunk(&mut master, &mut buf, deadline) {
+                common::PtyRead::Eof => break,
+                common::PtyRead::Timeout => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!(
+                        "timed out waiting for confirmation prompt (replied={replied}), got: {}",
+                        String::from_utf8_lossy(&shown)
+                    );
+                }
+                common::PtyRead::Data(n) => {
+                    shown.extend_from_slice(&buf[..n]);
+                    let dsr_start = dsr_pos.saturating_sub(3);
+                    for _ in shown[dsr_start..].windows(4).filter(|w| *w == b"\x1b[6n") {
+                        let _ = master.write_all(b"\x1b[1;1R");
+                        let _ = master.flush();
+                    }
+                    dsr_pos = shown.len();
+                    if !replied && String::from_utf8_lossy(&shown).contains("Remove it?") {
+                        // Modify the config while the confirmation prompt is open.
+                        repo.write_repo_config(new_config);
+                        master.write_all(b"y\r").unwrap();
+                        master.flush().unwrap();
+                        replied = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            replied,
+            "expected confirmation prompt, got: {}",
+            String::from_utf8_lossy(&shown)
+        );
+        let status = child.wait().unwrap();
+        (
+            status.success(),
+            String::from_utf8_lossy(&shown).into_owned(),
+        )
+    };
+
+    let repo = TestRepo::new();
+    repo.wtm().args(["add", "release"]).assert().success();
+    let wt = repo.default_worktree_path("release");
+    let release_exists = || {
+        repo.git(repo.root(), &["branch", "--list", "release"])
+            .contains("release")
+    };
+
+    // Case 1: config becomes unreadable while confirmation is open.
+    let (ok, output) = run_confirmed(
+        &repo,
+        "[prune]\nprotected_branch = [\"release\"]\n",
+        &["remove", "rel"],
+    );
+    assert!(!ok, "must fail on unreadable config:\n{output}");
+    assert!(
+        output.contains("nothing was deleted"),
+        "expected protected-branches error:\n{output}"
+    );
+    assert!(wt.is_dir() && release_exists());
+
+    // Reset to a valid config and protect `release` while confirmation is open.
+    repo.write_repo_config("");
+    let (ok, output) = run_confirmed(
+        &repo,
+        "[prune]\nprotected_branches = [\"release\"]\n",
+        &["remove", "rel", "--with-branch"],
+    );
+    assert!(!ok, "must refuse newly protected branch:\n{output}");
+    assert!(
+        output.contains("protected"),
+        "expected protected-branch refusal:\n{output}"
+    );
+    assert!(wt.is_dir() && release_exists());
+}
+
+#[test]
+fn creating_stops_when_the_place_for_it_can_not_be_read() {
+    let repo = TestRepo::new();
+    repo.write_repo_config("path_template = 3\n");
+    repo.wtm()
+        .args(["add", "feat"])
         .assert()
         .failure()
-        .stderr(
-            predicate::str::contains(".worktree.toml")
-                .and(predicate::str::contains("setup.commands"))
-                .and(predicate::str::contains(".worktree.local.toml")),
-        );
+        .stderr(predicate::str::contains("nothing was created"));
+    assert!(!repo.default_worktree_path("feat").exists());
+}
+
+#[test]
+fn a_local_config_never_shows_up_in_git_status() {
+    let repo = TestRepo::new();
+    repo.wtm().args(["add", "feat"]).assert().success();
+    let wt = repo.default_worktree_path("feat");
+    std::fs::write(
+        repo.root().join(".worktree.local.toml"),
+        "editor = \"vim\"\n",
+    )
+    .unwrap();
+
+    repo.wtm_in(&wt)
+        .args(["list", "--json"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"dirty\": true").not());
+    assert_eq!(repo.git(repo.root(), &["status", "--porcelain"]), "");
 }
 
 // ---------------------------------------------------------------------------
@@ -694,6 +933,12 @@ fn config_init_scaffolds_and_refuses_rerun() {
     let repo = TestRepo::new();
 
     repo.wtm().args(["config", "init"]).assert().success();
+    std::fs::write(repo.root().join(".worktree.local.toml"), "").unwrap();
+    assert_eq!(
+        repo.git(repo.root(), &["status", "--porcelain"]).trim(),
+        "?? .worktree.toml",
+        "config init must also ignore the local file"
+    );
     assert!(
         repo.root().join(".worktree.toml").is_file(),
         "config init must scaffold .worktree.toml at the repo root"

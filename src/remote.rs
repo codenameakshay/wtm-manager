@@ -187,9 +187,10 @@ pub struct RemoteRepo {
     pub worktrees: Vec<RemoteWorktree>,
     /// `prune.protected_branches` from the local global config merged with
     /// this repository's `.worktree.toml` and `.worktree.local.toml` on the
-    /// host, as `wtm prune` would resolve it there.
+    /// host, as `wtm prune` would resolve it there. `Err` says which config
+    /// entry hides the list; nothing may be deleted by branch then.
     #[serde(skip)]
-    pub protected_branches: Vec<String>,
+    pub protected_branches: std::result::Result<Vec<String>, String>,
 }
 
 impl RemoteRepo {
@@ -212,11 +213,11 @@ pub struct RemoteWorktree {
 
 /// List every repository under the host's roots with worktree status and,
 /// when `with_sizes`, disk usage. One ssh round trip.
-/// Fails when a repository's config does not parse, as `wtm prune` would
-/// there, rather than guess which branches it protects.
+/// A repository whose config hides its protected branches is still listed;
+/// see [`RemoteRepo::protected_branches`].
 pub fn scan(host: &Host, with_sizes: bool) -> Result<Vec<RemoteRepo>> {
     let output = run_script(host, &scan_script(&host.roots, with_sizes))?;
-    resolve_scanned_repos(parse_scan(&output))
+    Ok(resolve_scanned_repos(parse_scan(&output)))
 }
 
 /// Scan a single repository at `repo_path` on `host` directly, without
@@ -224,7 +225,7 @@ pub fn scan(host: &Host, with_sizes: bool) -> Result<Vec<RemoteRepo>> {
 /// non-bare main repository on the host. One ssh round trip.
 pub fn scan_repo(host: &Host, repo_path: &Path, with_sizes: bool) -> Result<Option<RemoteRepo>> {
     let output = run_script(host, &scan_repo_script(repo_path, with_sizes))?;
-    let repos = resolve_scanned_repos(parse_scan(&output))?;
+    let repos = resolve_scanned_repos(parse_scan(&output));
     Ok(repos.into_iter().next())
 }
 
@@ -233,7 +234,7 @@ pub fn scan_repo(host: &Host, repo_path: &Path, with_sizes: bool) -> Result<Opti
 /// does not compute `git status`, `for-each-ref`, or `du` across the host.
 pub(crate) fn scan_light(host: &Host) -> Result<Vec<RemoteRepo>> {
     let output = run_script(host, &scan_light_script(&host.roots))?;
-    resolve_scanned_repos(parse_scan(&output))
+    Ok(resolve_scanned_repos(parse_scan(&output)))
 }
 
 /// Compute disk usage (`du -sk`) in bytes for each existing directory in
@@ -247,18 +248,26 @@ pub fn scan_sizes_only(host: &Host, paths: &[PathBuf]) -> Result<Vec<(PathBuf, u
     Ok(parse_sizes_only(&output))
 }
 
-fn resolve_scanned_repos(parsed: Vec<(RemoteRepo, RepoConfigText)>) -> Result<Vec<RemoteRepo>> {
+fn resolve_scanned_repos(parsed: Vec<(RemoteRepo, RepoConfigText)>) -> Vec<RemoteRepo> {
     parsed
         .into_iter()
         .map(|(mut repo, files)| {
-            repo.protected_branches = config::load_with_repo_files(
+            let config = config::load_with_repo_files(
                 &repo.path,
                 files.repo.as_deref(),
                 files.local.as_deref(),
-            )?
-            .prune
-            .protected_branches;
-            Ok(repo)
+            );
+            repo.protected_branches = match files.unreadable {
+                Some(name) => Err(format!(
+                    "can't tell which branches are protected, so nothing was deleted. Fix this first:\n  {}: can't be read on the host",
+                    repo.path.join(name).display()
+                )),
+                None => config
+                    .require_protected_branches()
+                    .map(|()| config.prune.protected_branches)
+                    .map_err(|e| e.to_string()),
+            };
+            repo
         })
         .collect()
 }
@@ -285,22 +294,29 @@ pub fn sort_by_size(repos: &mut [RemoteRepo]) {
 
 /// Prune candidates for a scanned repository, with the same rules as
 /// `wtm prune` (the main worktree and protected branches are never
-/// selected).
+/// selected). Fails when the repository's protected branches are unknown.
 pub fn prune_candidates(
     repo: &RemoteRepo,
     merged: bool,
     gone: bool,
     detached: bool,
-) -> Vec<PruneCandidate> {
+) -> Result<Vec<PruneCandidate>> {
     let infos: Vec<WorktreeInfo> = repo.worktrees.iter().map(|w| w.info.clone()).collect();
-    prune::candidates(
+    Ok(prune::candidates(
         &infos,
-        &repo.protected_branches,
+        known_protected(&repo.protected_branches)?,
         merged,
         gone,
         detached,
         false,
-    )
+    ))
+}
+
+fn known_protected(branches: &std::result::Result<Vec<String>, String>) -> Result<&[String]> {
+    match branches {
+        Ok(branches) => Ok(branches),
+        Err(message) => Err(Error::Other(message.clone())),
+    }
 }
 
 /// What happened to one removal target.
@@ -410,6 +426,34 @@ pub(crate) struct TargetedRemove {
     pub message: Option<String>,
 }
 
+/// Re-read the protected branches for `repo_paths` on `host` (merging the
+/// local global config with each repository's `.worktree.toml` and
+/// `.worktree.local.toml` on the host) in one lightweight ssh round trip.
+/// Used before executing a confirmed removal so config changes made while
+/// the confirmation was open take effect.
+pub fn read_protected_branches(
+    host: &Host,
+    repo_paths: &[&Path],
+) -> Result<HashMap<PathBuf, std::result::Result<Vec<String>, String>>> {
+    if repo_paths.is_empty() {
+        return Ok(HashMap::new());
+    }
+    config::load_global().require_protected_branches()?;
+    let args: Vec<String> = repo_paths
+        .iter()
+        .map(|p| sh_quote(&p.to_string_lossy()))
+        .collect();
+    let script = format!(
+        "{SCRIPT_PRELUDE}set -- {}\nfor repo in \"$@\"; do\n  printf 'R\\t%s\\n' \"$repo\"\n  config_files \"$repo\"\ndone\n",
+        args.join(" ")
+    );
+    let output = run_script(host, &script)?;
+    Ok(resolve_scanned_repos(parse_scan(&output))
+        .into_iter()
+        .map(|repo| (repo.path, repo.protected_branches))
+        .collect())
+}
+
 /// Remove a single worktree at `path` on `host` without running a full-VPS
 /// scan. Probes `path` directly via `git rev-parse --git-common-dir
 /// --show-toplevel`, enforces main-worktree and `protected_branches` rules
@@ -427,10 +471,10 @@ pub(crate) fn remove_worktree_targeted(
             path.display()
         )));
     }
+    let config = config::load_global();
+    config.require_protected_branches()?;
     let global_protected = if with_branch {
-        config::load_with_repo_files(Path::new(""), None, None)?
-            .prune
-            .protected_branches
+        config.prune.protected_branches
     } else {
         Vec::new()
     };
@@ -451,7 +495,7 @@ pub(crate) fn remove_worktree_targeted(
         }),
         TargetedRmReply::Protected(branch) => Err(Error::ProtectedBranch(branch)),
         TargetedRmReply::NeedConfig => {
-            let repos = resolve_scanned_repos(parse_scan(&output))?;
+            let repos = resolve_scanned_repos(parse_scan(&output));
             let Some(repo) = repos.into_iter().next() else {
                 return Err(Error::Other(format!(
                     "no worktree at {} on {}",
@@ -531,7 +575,7 @@ fn remove_missing_via_light_scan(
 fn remove_resolved_worktree(
     host: &Host,
     repo_path: &Path,
-    protected_branches: &[String],
+    protected_branches: &std::result::Result<Vec<String>, String>,
     worktree: RemoteWorktree,
     force: bool,
     with_branch: bool,
@@ -541,9 +585,10 @@ fn remove_resolved_worktree(
             action: "remove".to_string(),
         });
     }
+    let protected = known_protected(protected_branches)?;
     let branch = worktree.info.branch.clone();
     if let Some(b) = branch.as_deref().filter(|_| with_branch) {
-        if protected_branches.iter().any(|p| p == b) {
+        if protected.iter().any(|p| p == b) {
             return Err(Error::ProtectedBranch(b.to_string()));
         }
     }
@@ -722,7 +767,13 @@ fn share_connection(cmd: &mut Command) {
     }
 }
 
-fn run_script(host: &Host, script: &str) -> Result<String> {
+/// Connect to `host` and check that it has what wtm's scripts need.
+pub fn check(host: &Host) -> Result<()> {
+    run_script(host, SCRIPT_PRELUDE).map(|_| ())
+}
+
+/// Run a POSIX shell script on `host` and return what it printed.
+pub fn run_script(host: &Host, script: &str) -> Result<String> {
     let program = ssh_program();
     let mut cmd = crate::platform::command(&program);
     cmd.args(SSH_OPTIONS);
@@ -758,12 +809,13 @@ fn run_script(host: &Host, script: &str) -> Result<String> {
         return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
     }
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    let message = if output.status.code() == Some(255) && needs_login_hint(&stderr) {
-        format!(
-            "{} (wtm connects with BatchMode=yes: run `ssh {}` in a terminal once to accept the host key and check that key-based login works)",
-            if stderr.is_empty() { "ssh failed" } else { &stderr },
-            host.destination
-        )
+    let message = if output.status.code() == Some(255) {
+        let next = next_step(&stderr, &host.destination);
+        if stderr.is_empty() {
+            format!("ssh failed\nNext step: {next}")
+        } else {
+            format!("{stderr}\nNext step: {next}")
+        }
     } else if stderr.is_empty() {
         format!("remote script failed with {}", output.status)
     } else {
@@ -775,19 +827,35 @@ fn run_script(host: &Host, script: &str) -> Result<String> {
     })
 }
 
-/// ssh exits 255 for every failure of its own, but only a login or host-key
-/// failure is fixed by running `ssh` interactively once.
-fn needs_login_hint(stderr: &str) -> bool {
-    const LOGIN_FAILURES: &[&str] = &[
+/// What to do about a connection that `ssh` itself could not make (it exits
+/// 255 for all of those), judged from what it said.
+fn next_step(stderr: &str, destination: &str) -> String {
+    let stderr = stderr.to_lowercase();
+    let said = |phrases: &[&str]| phrases.iter().any(|p| stderr.contains(p));
+    if said(&["remote host identification has changed"]) {
+        "the machine's host key is not the one you accepted before. Ask whoever runs it if that is expected, then remove the old key as described above.".to_string()
+    } else if said(&["host key verification failed"]) {
+        format!("run `ssh {destination}` in a terminal once and accept the host key.")
+    } else if said(&[
         "permission denied",
-        "host key verification failed",
         "no more authentication methods",
         "too many authentication failures",
-        "remote host identification has changed",
         "authentication failed",
-    ];
-    let stderr = stderr.to_lowercase();
-    stderr.is_empty() || LOGIN_FAILURES.iter().any(|f| stderr.contains(f))
+    ]) {
+        format!("wtm can't type a password, so this host needs a key login. `ssh-copy-id {destination}` copies your key there; `ssh {destination}` must then connect without asking for anything.")
+    } else if said(&["could not resolve hostname"]) {
+        "check the address. Use a name from ~/.ssh/config, user@host, or an IP address.".to_string()
+    } else if said(&[
+        "timed out",
+        "connection refused",
+        "no route to host",
+        "unreachable",
+        "host is down",
+    ]) {
+        "check that the machine is on, that you can reach its network, and that it accepts ssh on this port.".to_string()
+    } else {
+        format!("run `ssh {destination}` in a terminal to see what is wrong.")
+    }
 }
 
 /// Single-quote `s` for POSIX `sh`.
@@ -817,15 +885,143 @@ tab=$(printf '\t')
 nl='
 '
 oneline() { printf '%s' "$1" | tr '\t\n' '  '; }
+config_files() {
+  for f in .worktree.toml .worktree.local.toml; do
+    [ -e "$1/$f" ] || continue
+    printf 'F\t%s\n' "$f"
+    if [ -f "$1/$f" ] && [ -r "$1/$f" ]; then
+      while IFS= read -r cline || [ -n "$cline" ]; do printf 'T\t%s\n' "$cline"; done < "$1/$f"
+    else
+      printf 'X\n'
+    fi
+  done
+}
+"#;
+
+/// The rules of [`crate::landing`] for a host, where only `git` and `awk` are
+/// there to apply them. A squash merge is only recognized when one commit of the
+/// base took every file the branch touched from the fork's version to the
+/// branch's version; anything else is kept.
+const JUDGE_HELPERS: &str = r#"
+# unreachable REPO TIP BRANCH LIST: commits that would be lost without BRANCH
+# and the branches in LIST (index<TAB>branch<TAB>path lines).
+unreachable() {
+  {
+    printf '%s\n' "$2"
+    git -C "$1" for-each-ref --format='%(refname)%09^%(objectname)' refs/heads refs/remotes refs/tags |
+      awk -F'\t' -v own="refs/heads/$3" -v list="$4" '
+        BEGIN {
+          skip[own] = 1
+          while (list != "" && (getline line < list) > 0) { split(line, f, "\t"); skip["refs/heads/" f[2]] = 1 }
+        }
+        !($1 in skip) { print $2 }'
+  } | git -C "$1" rev-list --count --stdin 2>/dev/null
+}
+# landed REPO BASE TIP: did TIP land in BASE as one commit?
+landed() {
+  _fork=$(git -C "$1" merge-base "$2" "$3" 2>/dev/null) || return 1
+  # A file that was changed and changed back leaves no trace in the total.
+  _files=$(git -C "$1" diff-tree -r --name-only "$_fork" "$3" 2>/dev/null)
+  _touched=$(git -C "$1" log --no-renames --name-only --format= "$_fork..$3" --not "$2" 2>/dev/null | sed '/^$/d' | sort -u)
+  [ "$_touched" = "$(printf '%s\n' "$_files" | sort -u)" ] || return 1
+  _want=$(git -C "$1" diff-tree -r "$_fork" "$3" 2>/dev/null)
+  [ -n "$_want" ] || return 1
+  {
+    printf '%s\n=\n' "$_want"
+    git -C "$1" -c log.showSignature=false log --first-parent -m --raw --no-abbrev --no-renames \
+      --format=tformat:@ -n 2000 "$_fork..$2" 2>/dev/null
+  } | awk '
+    !base { if ($0 == "=") base = 1; else want = want $0 "\n"; next }
+    $0 == "@" { if (got == want) hit = 1; got = ""; next }
+    $0 != "" { got = got $0 "\n" }
+    END { if (got == want) hit = 1; exit !hit }'
+}
+find_base() {
+  for _b in refs/remotes/origin/HEAD refs/remotes/origin/main refs/remotes/origin/master HEAD; do
+    git -C "$1" rev-parse -q --verify "$_b^{commit}" 2>/dev/null && return 0
+  done
+  return 1
+}
+# loss REPO TIP BRANCH LIST: prints why TIP must stay, or nothing.
+loss() {
+  _n=$(unreachable "$1" "$2" "$3" "$4")
+  [ "$_n" = 0 ] && return 0
+  _base=$(find_base "$1") && landed "$1" "$_base" "$2" && return 0
+  printf '%s commit(s) exist nowhere else (latest: %s); push them, or use --force to delete them' \
+    "${_n:-its}" "$(git -C "$1" log -1 --format='%h %s' "$2" 2>/dev/null)"
+}
+# tidy REPO: `git worktree prune`, unless that drops the only pointer to commits.
+tidy() {
+  for _d in "$1"/.git/worktrees/*/; do
+    [ -f "$_d/HEAD" ] && [ -f "$_d/gitdir" ] || continue
+    [ -e "$(cat "$_d/gitdir")" ] && continue
+    _h=$(cat "$_d/HEAD")
+    case $_h in ref:*) continue ;; esac
+    [ -z "$(loss "$1" "$_h" '' '')" ] || return 0
+  done
+  git -C "$1" worktree prune >/dev/null 2>&1
+}
+# judge: for the worktree of scan_wt_job, sets _new and _uniq, and _merged
+# after a squash merge.
+judge() {
+  _new=0; _uniq=
+  [ "$_main" = 0 ] && [ -n "$_head" ] && [ -n "$base" ] || return 0
+  _in=0; git -C "$repo" merge-base --is-ancestor "$_head" "$base" 2>/dev/null && _in=1
+  _own=0; _gone=0
+  if [ -n "$_branch" ]; then
+    _log=$repo/.git/logs/refs/heads/$_branch
+    if [ "$(git -C "$repo" config --get "branch.$_branch.merge")" = "refs/heads/$_branch" ] &&
+      [ "$(git -C "$repo" config --get "branch.$_branch.remote")" != . ]; then _own=1; fi
+    if [ "$(git -C "$repo" for-each-ref --format='%(upstream:track,nobracket)' "refs/heads/$_branch")" = gone ]; then _gone=1; fi
+  else
+    _log=$(git -C "$_wt" rev-parse --git-dir 2>/dev/null)/logs/HEAD
+  fi
+  _how=unknown
+  if [ -f "$_log" ]; then
+    _how=$(awk -F'\t' -v tip="$_head" '
+      function made(msg, id,   verb, detail) {
+        verb = msg; sub(/[ :].*/, "", verb)
+        if (verb == "commit") return 1
+        if (verb !~ /^(cherry-pick|revert|am|merge|pull|rebase)$/) return 0
+        if (msg ~ / onto [0-9a-f]+$/) { sub(/.* onto /, "", msg); return msg != id }
+        detail = msg; sub(/^[^:]*: */, "", detail)
+        return tolower(detail) !~ /^(fast-forward|checkout |returning to )/
+      }
+      { split($1, ids, " ") }
+      ids[1] != ids[2] { before = before || last; last = made($2, ids[2]); id = ids[2]; moved = 1 }
+      END {
+        if (!moved) print "expired"
+        else if (id != tip) print "unknown"
+        else if (last) print "made"
+        else if (before) print "after"
+        else print "moved"
+      }' "$_log" 2>/dev/null)
+  fi
+  _side=1
+  if [ "$_in" = 1 ] && git -C "$repo" rev-list --first-parent "$base" 2>/dev/null | grep -qx "$_head"; then _side=0; fi
+  _done=0
+  case $_own$_gone$_how in
+    ??made|11expired) _done=1 ;;
+    ??after|??expired|1?moved|1?unknown) _done=$_side ;;
+  esac
+  if [ "$_done" = 0 ] && ! { [ "$_how" = unknown ] && [ "$_in" = 0 ]; }; then _new=1; fi
+  _here=$_in
+  if [ "$_in" = 0 ] && landed "$repo" "$base" "$_head"; then _here=1; _merged=$_done; fi
+  if [ -z "$_branch" ] || [ "$_gone" = 1 ]; then
+    if [ "$_here" = 1 ]; then _uniq=0; else _uniq=$(unreachable "$repo" "$_head" "$_branch" ''); fi
+  fi
+}
 "#;
 
 /// Shared POSIX `sh` helpers for full-host and single-repo scans:
 /// - `R<TAB>path` starts a repository.
-/// - `F<TAB>name` / `T<TAB>line` capture `.worktree.toml` and `.worktree.local.toml`.
+/// - `F<TAB>name` / `T<TAB>line` capture `.worktree.toml` and `.worktree.local.toml`;
+///   `X` after an `F` says the file is there but can't be read.
 /// - `B<TAB>branch<TAB>short<TAB>ctime<TAB>upstream<TAB>track` comes from ONE
 ///   `git for-each-ref` per repo (eliminating per-worktree `log`/`for-each-ref`/`rev-list`).
 /// - `K<TAB>base_name` records the resolved base ref name for merged exclusion.
 /// - `M<TAB>refname` comes from ONE `git for-each-ref --merged=$base` per repo.
+/// - `V<TAB>new<TAB>unique_commits<TAB>merged` follows the `W` it belongs to.
 /// - `W<TAB>…` is one worktree in [`parse_worktree`] order, computed via a
 ///   bounded parallel job pool (up to 8 concurrent jobs writing per-job files
 ///   so lines never interleave and git's worktree order is preserved).
@@ -850,6 +1046,7 @@ scan_wt_job() {
   if [ -z "$_branch" ] && [ "$_main" = 0 ] && [ -n "$base" ] && [ -n "$_head" ]; then
     git -C "$repo" merge-base --is-ancestor "$_head" "$base" 2>/dev/null && _merged=1
   fi
+  judge
   if [ "$sizes" = 1 ]; then
     if _sz=$(du -sk "$_wt" 2>/dev/null); then
       _sz=${_sz%%"$tab"*}
@@ -861,6 +1058,7 @@ scan_wt_job() {
   printf 'W\t%s\t0\t%s\t%s\t%s\t%s\t%s\t%s\t\t\t0\t%s\t%s\t%s\t%s\n' \
     "$_main" "$_locked" "$_prunable" "$_branch" "$_short" "$_ctime" \
     "$_dirty" "$_merged" "$_size" "$_lockr" "$_wt" > "$_out"
+  printf 'V\t%s\t%s\t%s\n' "$_new" "$_uniq" "$_merged" >> "$_out"
 }
 emit_wt() {
   [ -n "$wt" ] || return 0
@@ -897,11 +1095,7 @@ scan_one_repo() {
   rp=$(git -C "$repo" rev-parse --is-inside-work-tree --git-dir 2>/dev/null) || return 0
   [ "$rp" = "true${nl}.git" ] || return 0
   printf 'R\t%s\n' "$repo"
-  for f in .worktree.toml .worktree.local.toml; do
-    [ -f "$repo/$f" ] || continue
-    printf 'F\t%s\n' "$f"
-    while IFS= read -r line || [ -n "$line" ]; do printf 'T\t%s\n' "$line"; done < "$repo/$f"
-  done
+  config_files "$repo"
   ohead=; omain=; omaster=
   git -C "$repo" for-each-ref \
     --format='%(refname)%09%(objecttype)%09%(objectname)%09%(objectname:short)%09%(committerdate:unix)%09%(upstream)%09%(upstream:track,nobracket)' \
@@ -1005,11 +1199,7 @@ while IFS= read -r gitdir; do
   rp=$(git -C "$repo" rev-parse --is-inside-work-tree --git-dir 2>/dev/null) || continue
   [ "$rp" = "true${nl}.git" ] || continue
   printf 'R\t%s\n' "$repo"
-  for f in .worktree.toml .worktree.local.toml; do
-    [ -f "$repo/$f" ] || continue
-    printf 'F\t%s\n' "$f"
-    while IFS= read -r line || [ -n "$line" ]; do printf 'T\t%s\n' "$line"; done < "$repo/$f"
-  done
+  config_files "$repo"
   { git -C "$repo" worktree list --porcelain 2>/dev/null; echo; } > "$tmp/wt"
   main=1; reset
   while IFS= read -r line; do
@@ -1070,7 +1260,7 @@ fn scan_script(roots: &[String], with_sizes: bool) -> String {
         roots.iter().map(|r| sh_root(r)).collect()
     };
     format!(
-        "{SCRIPT_PRELUDE}sizes={}\nset -- {}\n{SCAN_HELPERS}{SCAN_ROOTS_LOOP}",
+        "{SCRIPT_PRELUDE}{JUDGE_HELPERS}sizes={}\nset -- {}\n{SCAN_HELPERS}{SCAN_ROOTS_LOOP}",
         u8::from(with_sizes),
         args.join(" ")
     )
@@ -1078,7 +1268,7 @@ fn scan_script(roots: &[String], with_sizes: bool) -> String {
 
 fn scan_repo_script(repo_path: &Path, with_sizes: bool) -> String {
     format!(
-        "{SCRIPT_PRELUDE}sizes={}\n{SCAN_HELPERS}scan_one_repo {}\n",
+        "{SCRIPT_PRELUDE}{JUDGE_HELPERS}sizes={}\n{SCAN_HELPERS}scan_one_repo {}\n",
         u8::from(with_sizes),
         sh_quote(&repo_path.to_string_lossy())
     )
@@ -1124,6 +1314,8 @@ fn parse_sizes_only(output: &str) -> Vec<(PathBuf, u64)> {
 struct RepoConfigText {
     repo: Option<String>,
     local: Option<String>,
+    /// A file that is there but can't be read, so its settings are unknown.
+    unreadable: Option<String>,
 }
 
 /// Per-branch metadata parsed from `B<TAB>` records emitted by the batched
@@ -1194,7 +1386,12 @@ fn apply_repo_scan_meta(repo: &mut RemoteRepo, meta: &RepoScanMeta) {
         }
         if !wt.info.is_main {
             if let Some(status) = wt.info.status.as_mut() {
-                if meta.merged.contains(branch) && meta.base_name.as_deref() != Some(branch) {
+                let base = meta.base_name.as_deref();
+                if base == Some(branch)
+                    || base.and_then(|b| b.strip_prefix("origin/")) == Some(branch)
+                {
+                    (status.merged, status.new) = (false, false);
+                } else if meta.merged.contains(branch) && !status.new {
                     status.merged = true;
                 }
             }
@@ -1219,7 +1416,7 @@ fn parse_scan(output: &str) -> Vec<(RemoteRepo, RepoConfigText)> {
                     name,
                     path,
                     worktrees: Vec::new(),
-                    protected_branches: Vec::new(),
+                    protected_branches: Ok(Vec::new()),
                 },
                 RepoConfigText::default(),
                 RepoScanMeta::default(),
@@ -1239,6 +1436,10 @@ fn parse_scan(output: &str) -> Vec<(RemoteRepo, RepoConfigText)> {
             let contents = target.get_or_insert_with(String::new);
             contents.push_str(text);
             contents.push('\n');
+        } else if line == "X" {
+            if let (Some((_, files, _)), Some(name)) = (repos.last_mut(), open_file) {
+                files.unreadable = Some(name.to_string());
+            }
         } else if let Some(record) = line.strip_prefix("B\t") {
             open_file = None;
             let Some((_, _, meta)) = repos.last_mut() else {
@@ -1276,6 +1477,17 @@ fn parse_scan(output: &str) -> Vec<(RemoteRepo, RepoConfigText)> {
             if let (Some((repo, _, _)), Some(worktree)) = (repos.last_mut(), parse_worktree(record))
             {
                 repo.worktrees.push(worktree);
+            }
+        } else if let Some(record) = line.strip_prefix("V\t") {
+            let status = repos
+                .last_mut()
+                .and_then(|(repo, _, _)| repo.worktrees.last_mut())
+                .and_then(|w| w.info.status.as_mut());
+            let f: Vec<&str> = record.splitn(3, '\t').collect();
+            if let (Some(status), [new, unique, merged]) = (status, &f[..]) {
+                status.new = *new == "1";
+                status.unique_commits = unique.parse().ok();
+                status.merged = *merged == "1" && !status.new;
             }
         }
     }
@@ -1320,6 +1532,8 @@ fn parse_worktree(record: &str) -> Option<RemoteWorktree> {
             behind: behind.parse().ok(),
             upstream_gone: flag(gone),
             merged: flag(merged),
+            new: false,
+            unique_commits: None,
         });
     Some(RemoteWorktree {
         info: WorktreeInfo {
@@ -1359,7 +1573,10 @@ fn subtract_nested_sizes(repo: &mut RemoteRepo) {
 }
 
 /// Batched multi-repo removal script. Arguments:
-/// `<force_flag> (<repo> <count> (<path> <branch> <missing> <head>)*count)*`
+/// `<force_flag> (<repo> <count> (<path> <branch> <missing> <head> <detached>)*count)*`
+///
+/// Without the force flag, a branch to delete or a detached HEAD that holds the
+/// only copy of some commits is refused before anything is removed.
 ///
 /// Output per target (in exact input order): `OK<TAB>note<TAB>path` or
 /// `ERR<TAB>message<TAB>path`. A worktree the scan saw as missing is only
@@ -1406,12 +1623,32 @@ while [ $# -ge 2 ]; do
   idx=100000
   : > "$tmp/del"
   i=0
-  while [ "$i" -lt "$count" ] && [ $# -ge 4 ]; do
-    path=$1; branch=$2; missing=$3; head=$4; shift 4
+  while [ "$i" -lt "$count" ] && [ $# -ge 5 ]; do
+    path=$1; branch=$2; missing=$3; head=$4; detached=$5; shift 5
     i=$((i + 1))
     idx=$((idx + 1))
     f=$flag
     if [ "$missing" = 1 ] && [ ! -e "$path" ]; then f=--force; fi
+    # The scan can be old: the worktree may have left its branch since.
+    loose=
+    if [ "$detached" = 1 ]; then loose=$(git -C "$path" rev-parse HEAD 2>/dev/null) || loose=$head
+    elif [ -e "$path" ] && ! git -C "$path" symbolic-ref -q HEAD >/dev/null 2>&1; then
+      loose=$(git -C "$path" rev-parse HEAD 2>/dev/null)
+    fi
+    if [ -z "$flag" ]; then
+      why=
+      if [ -n "$branch" ]; then
+        now=$(git -C "$repo" rev-parse -q --verify "refs/heads/$branch^{commit}" 2>/dev/null)
+        why=$(loss "$repo" "$now" "$branch" "$tmp/del")
+      fi
+      if [ -z "$why" ] && [ -n "$loose" ]; then
+        why=$(loss "$repo" "$loose" '' "$tmp/del")
+      fi
+      if [ -n "$why" ]; then
+        printf 'ERR\t%s\t%s\n' "$(oneline "kept: $why")" "$path" > "$tmp/r.$idx"
+        continue
+      fi
+    fi
     if out=$(git -C "$repo" worktree remove $f -- "$path" 2>&1); then
       if [ -n "$branch" ]; then
         tip=$(git -C "$repo" rev-parse -q --verify "refs/heads/$branch" 2>/dev/null)
@@ -1441,7 +1678,7 @@ while [ $# -ge 2 ]; do
     cat "$tmp"/r.* 2>/dev/null
     rm -f "$tmp"/r.*
   fi
-  git -C "$repo" worktree prune >/dev/null 2>&1
+  tidy "$repo"
 done
 exit 0
 "#;
@@ -1461,10 +1698,11 @@ fn remove_batch_script(batches: &[(&Path, &[&PruneCandidate])], force: bool) -> 
             args.push(sh_quote(branch));
             args.push(sh_quote(if t.info.is_missing { "1" } else { "0" }));
             args.push(sh_quote(t.info.head.as_deref().unwrap_or("")));
+            args.push(sh_quote(if t.info.branch.is_none() { "1" } else { "0" }));
         }
     }
     format!(
-        "{SCRIPT_PRELUDE}set -- {}\n{REMOVE_BATCH_BODY}",
+        "{SCRIPT_PRELUDE}{JUDGE_HELPERS}set -- {}\n{REMOVE_BATCH_BODY}",
         args.join(" ")
     )
 }
@@ -1484,8 +1722,9 @@ fn remove_script(repo_path: &Path, targets: &[&PruneCandidate], force: bool) -> 
 /// - `MAIN` — target is the main worktree.
 /// - `PROTECTED<TAB>branch` — `--with-branch` requested on a globally protected
 ///   branch in a repo without `.worktree*.toml`.
-/// - `NEED_CONFIG` followed by `R`/`F`/`T`/`W` records — `--with-branch`
-///   requested in a repo that has `.worktree.toml` or `.worktree.local.toml`.
+/// - `NEED_CONFIG` followed by `R`/`F`/`T`/`W` records — the repo has
+///   `.worktree.toml` or `.worktree.local.toml`, so Rust must validate them
+///   before deleting anything.
 /// - `OK<TAB>note<TAB>branch<TAB>path` — removed in one round trip.
 /// - `ERR<TAB>message<TAB>branch<TAB>path` — `git worktree remove` failed.
 const TARGETED_RM_BODY: &str = r#"target=$1; flag=$2; with_branch=$3; shift 3
@@ -1543,20 +1782,16 @@ if [ "$f_main" = 1 ]; then
   printf 'MAIN\n'
   exit 0
 fi
+if [ -e "$repo/.worktree.toml" ] || [ -e "$repo/.worktree.local.toml" ]; then
+  printf 'NEED_CONFIG\n'
+  printf 'R\t%s\n' "$repo"
+  config_files "$repo"
+  if [ -n "$f_lockr" ]; then f_lockr=$(oneline "$f_lockr"); fi
+  printf 'W\t0\t0\t%s\t%s\t%s\t%s\t\t\t\t\t0\t0\t\t%s\t%s\n' \
+    "$f_locked" "$f_prunable" "$f_branch" "$f_head" "$f_lockr" "$f_wt"
+  exit 0
+fi
 if [ "$with_branch" = 1 ] && [ -n "$f_branch" ]; then
-  if [ -f "$repo/.worktree.toml" ] || [ -f "$repo/.worktree.local.toml" ]; then
-    printf 'NEED_CONFIG\n'
-    printf 'R\t%s\n' "$repo"
-    for f in .worktree.toml .worktree.local.toml; do
-      [ -f "$repo/$f" ] || continue
-      printf 'F\t%s\n' "$f"
-      while IFS= read -r cline || [ -n "$cline" ]; do printf 'T\t%s\n' "$cline"; done < "$repo/$f"
-    done
-    if [ -n "$f_lockr" ]; then f_lockr=$(oneline "$f_lockr"); fi
-    printf 'W\t0\t0\t%s\t%s\t%s\t%s\t\t\t\t\t0\t0\t\t%s\t%s\n' \
-      "$f_locked" "$f_prunable" "$f_branch" "$f_head" "$f_lockr" "$f_wt"
-    exit 0
-  fi
   for p in "$@"; do
     if [ "$f_branch" = "$p" ]; then
       printf 'PROTECTED\t%s\n' "$f_branch"
@@ -1565,6 +1800,13 @@ if [ "$with_branch" = 1 ] && [ -n "$f_branch" ]; then
   done
 fi
 cd / || exit 1
+if [ -z "$flag" ] && { [ "$with_branch" = 1 ] || [ -z "$f_branch" ]; }; then
+  why=$(loss "$repo" "$f_head" "$f_branch" '')
+  if [ -n "$why" ]; then
+    printf 'ERR\t%s\t%s\t%s\n' "$(oneline "nothing was removed: $why")" "$f_branch" "$f_wt"
+    exit 0
+  fi
+fi
 if out=$(git -C "$repo" worktree remove $flag -- "$f_wt" 2>&1); then
   note=
   if [ "$with_branch" = 1 ] && [ -n "$f_branch" ]; then
@@ -1581,7 +1823,7 @@ if out=$(git -C "$repo" worktree remove $flag -- "$f_wt" 2>&1); then
       note="worktree removed, but branch $f_branch was kept: $out"
     fi
   fi
-  git -C "$repo" worktree prune >/dev/null 2>&1
+  tidy "$repo"
   printf 'OK\t%s\t%s\t%s\n' "$(oneline "$note")" "$f_branch" "$f_wt"
 else
   printf 'ERR\t%s\t%s\t%s\n' "$(oneline "$out")" "$f_branch" "$f_wt"
@@ -1604,7 +1846,7 @@ fn targeted_rm_script(
         args.push(sh_quote(p));
     }
     format!(
-        "{SCRIPT_PRELUDE}set -- {}\n{TARGETED_RM_BODY}",
+        "{SCRIPT_PRELUDE}{JUDGE_HELPERS}set -- {}\n{TARGETED_RM_BODY}",
         args.join(" ")
     )
 }
@@ -1695,7 +1937,7 @@ fn parse_remove(output: &str) -> Vec<RemoveOutcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testgit::{commit_file, git, init_repo};
+    use crate::testgit::{commit_and_merge, commit_file, git, init_repo};
     use std::fs;
 
     /// `path` in the form the POSIX shell on this machine uses (`/c/…` on
@@ -1762,7 +2004,7 @@ mod tests {
         )))
         .into_iter()
         .map(|(mut repo, _)| {
-            repo.protected_branches = vec!["main".to_string()];
+            repo.protected_branches = Ok(vec!["main".to_string()]);
             repo
         })
         .collect()
@@ -1790,6 +2032,7 @@ mod tests {
         let main = base.join("code").join("app");
         init_repo(&main);
         git(&main, &["worktree", "add", "-b", "done", "../app-done"]);
+        commit_and_merge(&main, &base.join("code/app-done"), "done.txt");
         git(&main, &["worktree", "add", "-b", "wip", "../app-wip"]);
         commit_file(&base.join("code/app-wip"), "wip.txt");
         fs::write(base.join("code/app-wip/scratch"), "x").unwrap();
@@ -1799,7 +2042,7 @@ mod tests {
         );
         fs::write(
             base.join("code/app/.claude/worktrees/agent/big"),
-            vec![7u8; 400_000],
+            vec![7u8; 2_000_000],
         )
         .unwrap();
         git(&main, &["worktree", "add", "-b", "gone-dir", "../app-gone"]);
@@ -1839,9 +2082,11 @@ mod tests {
 
         let agent = worktree(repo, "agent");
         assert_eq!(agent.info.branch, None);
-        assert!(agent.info.status.as_ref().unwrap().merged);
+        let agent_status = agent.info.status.as_ref().unwrap();
+        assert!(agent_status.new && !agent_status.merged);
+        assert_eq!(agent_status.unique_commits, Some(0));
         let agent_size = agent.size_bytes.unwrap();
-        assert!(agent_size >= 400_000, "{agent_size}");
+        assert!(agent_size >= 2_000_000, "{agent_size}");
         assert!(
             main_wt.size_bytes.unwrap() < agent_size,
             "nested worktree is not counted twice: {:?} vs {agent_size}",
@@ -1853,11 +2098,12 @@ mod tests {
         assert!(gone.info.status.is_none() && gone.size_bytes.is_none());
 
         let mut names: Vec<String> = prune_candidates(repo, true, false, false)
+            .unwrap()
             .iter()
             .map(|c| c.info.display_name().to_string())
             .collect();
         names.sort();
-        assert_eq!(names, ["agent", "done", "gone-dir"]);
+        assert_eq!(names, ["done", "gone-dir"]);
     }
 
     #[test]
@@ -1948,6 +2194,112 @@ mod tests {
         assert!(!base.join("dir ty").exists());
     }
 
+    /// The host's rules must agree with the local ones; see
+    /// `tests/cli_cleanup_safety.rs` for the cases.
+    #[test]
+    fn scan_judges_like_a_local_listing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = crate::platform::canonicalize(tmp.path()).unwrap();
+        let server = base.join("server");
+        init_repo(&server);
+        let main = base.join("work").join("app");
+        let (from, to) = (server.to_str().unwrap(), main.to_str().unwrap());
+        git(&base, &["clone", "-q", from, to]);
+        git(&server, &["checkout", "-q", "--detach"]);
+        let wt = |name: &str| base.join("work").join(name);
+        for name in [
+            "fresh", "empty", "squashed", "late", "unpushed", "active", "merged",
+        ] {
+            let path = wt(name);
+            git(
+                &main,
+                &["worktree", "add", "-b", name, path.to_str().unwrap()],
+            );
+            if name != "fresh" && name != "empty" {
+                commit_file(&path, &format!("{name}-1.txt"));
+                commit_file(&path, &format!("{name}-2.txt"));
+            }
+            if ["empty", "squashed", "late", "unpushed"].contains(&name) {
+                git(&path, &["push", "-q", "-u", "origin", name]);
+            }
+        }
+        for name in ["squashed", "late"] {
+            git(&main, &["merge", "--squash", name]);
+            git(&main, &["commit", "-m", name]);
+        }
+        git(&main, &["merge", "--no-ff", "-m", "merge", "merged"]);
+        git(&main, &["push", "-q", "origin", "main"]);
+        // "empty" was pushed without a commit: new, although its upstream is gone.
+        for name in ["empty", "squashed", "late", "unpushed"] {
+            git(&main, &["push", "-q", "origin", "--delete", name]);
+        }
+        git(&wt("late"), &["rm", "-q", "late-2.txt"]);
+        git(&wt("late"), &["commit", "-m", "only copy"]);
+        git(
+            &main,
+            &["worktree", "add", "--detach", wt("loose").to_str().unwrap()],
+        );
+        commit_file(&wt("loose"), "loose.txt");
+
+        let repo = &scan_local(&base.join("work"))[0];
+        let ctx = crate::repo::discover(Some(&main)).unwrap();
+        let options = crate::worktree::ListOptions {
+            with_status: true,
+            base: Some("origin/main".to_string()),
+        };
+        for local in crate::worktree::list(&ctx, &options).unwrap() {
+            let name = local.display_name();
+            let host = worktree(repo, name).info.status.as_ref().unwrap();
+            let local = local.status.as_ref().unwrap();
+            let facts = |s: &WorktreeStatus| (s.merged, s.new, s.unique_commits, s.upstream_gone);
+            assert_eq!(facts(host), facts(local), "{name}");
+        }
+
+        let going = prune_candidates(repo, true, true, true).unwrap();
+        let (kept, going): (Vec<_>, Vec<_>) =
+            going.into_iter().partition(|c| c.kept_because().is_some());
+        let names = |list: &[PruneCandidate]| {
+            let mut names: Vec<String> = list
+                .iter()
+                .map(|c| c.info.display_name().to_string())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(&going), ["merged", "squashed"]);
+        assert_eq!(names(&kept), ["late", "loose", "unpushed"]);
+
+        // The host checks again itself, whatever the scan said.
+        let all: Vec<&PruneCandidate> = going.iter().chain(&kept).collect();
+        let outcomes = parse_remove(&run_local(&remove_script(&posix(&main), &all, false)));
+        for outcome in outcomes {
+            let kept = kept.iter().any(|c| c.info.path == outcome.path);
+            assert_eq!(outcome.removed, !kept, "{outcome:?}");
+        }
+        assert!(wt("late").is_dir() && wt("loose").is_dir() && wt("unpushed").is_dir());
+    }
+
+    #[test]
+    fn remove_script_keeps_the_commits_of_a_worktree_that_left_its_branch() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = crate::platform::canonicalize(tmp.path()).unwrap();
+        let main = base.join("repo");
+        init_repo(&main);
+        git(&main, &["worktree", "add", "-b", "topic", "../topic"]);
+        let repo = &scan_local(&base)[0];
+        // Selected in the app: the branch is to stay.
+        let stale = candidate(worktree(repo, "topic"), false);
+
+        git(&base.join("topic"), &["checkout", "-q", "--detach"]);
+        commit_file(&base.join("topic"), "later.txt");
+
+        let outcomes = parse_remove(&run_local(&remove_script(&posix(&main), &[&stale], false)));
+        assert!(!outcomes[0].removed, "{:?}", outcomes[0]);
+        let message = outcomes[0].message.as_deref().unwrap();
+        assert!(message.contains("nowhere else"), "{message}");
+        assert!(base.join("topic/later.txt").exists());
+    }
+
     #[test]
     fn remove_script_rechecks_missing_and_keeps_a_moved_branch() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1966,6 +2318,8 @@ mod tests {
         fs::rename(&parked, base.join("back")).unwrap();
         fs::write(base.join("back/work.txt"), "unsaved").unwrap();
         commit_file(&base.join("moved"), "later.txt");
+        // The commit is safe elsewhere, so only the branch itself must stay.
+        git(&main, &["tag", "backup", "moved"]);
 
         let outcomes = parse_remove(&run_local(&remove_script(
             &posix(&main),
@@ -2035,6 +2389,31 @@ mod tests {
     }
 
     #[test]
+    fn a_config_file_that_cannot_be_read_leaves_the_protected_branches_unknown() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = crate::platform::canonicalize(tmp.path()).unwrap();
+        let main = base.join("app");
+        init_repo(&main);
+        git(&main, &["worktree", "add", "-b", "feat", "../feat"]);
+        // A directory can't be read as a file, whoever runs the test.
+        fs::create_dir(main.join(".worktree.local.toml")).unwrap();
+
+        let root = posix(&base).to_string_lossy().into_owned();
+        for script in [
+            scan_script(std::slice::from_ref(&root), false),
+            scan_light_script(std::slice::from_ref(&root)),
+            targeted_rm_script(&posix(&base.join("feat")), false, true, &[]),
+        ] {
+            let repos = resolve_scanned_repos(parse_scan(&run_local(&script)));
+            assert_eq!(repos.len(), 1, "{script}");
+            let error = repos[0].protected_branches.as_ref().unwrap_err();
+            assert!(error.contains(".worktree.local.toml"), "{error}");
+            assert!(prune_candidates(&repos[0], true, true, true).is_err());
+        }
+        assert!(base.join("feat").exists());
+    }
+
+    #[test]
     fn parse_scan_ignores_noise_and_bad_records() {
         let output = "Welcome!\nR\t/srv/a\nW\t1\t0\t0\t0\tmain\tabc\t10\t0\t\t\t0\t0\t2048\t\t/srv/a\nW\ttoo\tfew\nR\t/srv/b\n";
         let repos: Vec<RemoteRepo> = parse_scan(output).into_iter().map(|(r, _)| r).collect();
@@ -2092,18 +2471,40 @@ mod tests {
     }
 
     #[test]
-    fn login_hint_only_for_login_and_host_key_failures() {
-        assert!(needs_login_hint(
-            "ubuntu@vps: Permission denied (publickey)."
-        ));
-        assert!(needs_login_hint("Host key verification failed."));
-        assert!(needs_login_hint(""));
-        assert!(!needs_login_hint(
-            "Error: remote port forwarding failed for listen port 8317"
-        ));
-        assert!(!needs_login_hint(
-            "ssh: connect to host vps port 22: Connection refused"
-        ));
+    fn next_step_names_the_action_for_each_kind_of_failure() {
+        for (stderr, expected) in [
+            (
+                "ubuntu@vps: Permission denied (publickey,password).",
+                "ssh-copy-id ubuntu@vps",
+            ),
+            (
+                "Host key verification failed.",
+                "run `ssh ubuntu@vps` in a terminal once and accept the host key",
+            ),
+            (
+                "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\nHost key verification failed.",
+                "not the one you accepted before",
+            ),
+            (
+                "ssh: Could not resolve hostname vps: nodename nor servname provided",
+                "check the address",
+            ),
+            (
+                "ssh: connect to host vps port 22: Connection refused",
+                "check that the machine is on",
+            ),
+            (
+                "ssh: connect to host vps port 22: Operation timed out",
+                "check that the machine is on",
+            ),
+            (
+                "",
+                "run `ssh ubuntu@vps` in a terminal to see what is wrong",
+            ),
+        ] {
+            let next = next_step(stderr, "ubuntu@vps");
+            assert!(next.contains(expected), "{stderr}: {next}");
+        }
     }
 
     #[test]
@@ -2203,7 +2604,7 @@ mod tests {
 
         let even = worktree(repo, "even-br").info.status.clone().unwrap();
         assert_eq!((even.ahead, even.behind), (Some(0), Some(0)));
-        assert!(even.merged);
+        assert!(even.new && !even.merged);
 
         let det = worktree(repo, "det-unmerged");
         assert_eq!(det.info.branch, None);
@@ -2214,7 +2615,7 @@ mod tests {
         for i in 0..10 {
             let b = format!("extra-{i:02}");
             let w = worktree(repo, &b);
-            assert!(w.info.status.as_ref().unwrap().merged, "{b}");
+            assert!(w.info.status.as_ref().unwrap().new, "{b}");
             assert!(w.size_bytes.is_some(), "{b}");
         }
     }
@@ -2382,8 +2783,23 @@ mod tests {
         assert!(parsed[0].1.repo.is_some());
         assert_eq!(parsed[0].0.worktrees.len(), 1);
 
-        // Without --with-branch, removes in 1 RTT even when .worktree.toml exists
+        // Even without --with-branch, an existing .worktree.toml triggers
+        // NEED_CONFIG so Rust can verify protected branches are readable.
         fs::remove_dir_all(&subdir).unwrap();
+        let out = run_local(&targeted_rm_script(
+            &posix(&base.join("feat")),
+            false,
+            false,
+            &[],
+        ));
+        assert!(matches!(
+            parse_targeted_rm(&out),
+            TargetedRmReply::NeedConfig
+        ));
+        assert!(base.join("feat").exists());
+
+        // Without repo config files, removes in 1 RTT.
+        fs::remove_file(main.join(".worktree.toml")).unwrap();
         let out = run_local(&targeted_rm_script(
             &posix(&base.join("feat")),
             false,

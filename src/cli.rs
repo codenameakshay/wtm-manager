@@ -88,11 +88,19 @@ pub enum Command {
     #[command(visible_alias = "ui")]
     Tui,
 
-    /// Print shell integration (the `wtm` wrapper function plus completions).
+    /// Set up your shell so `wtm switch` can change folders: `--install` does
+    /// it for you, a shell name prints the setup code.
     Init(InitArgs),
 
     /// Generate shell completions for wtm.
     Completions(CompletionsArgs),
+
+    /// Show how to upgrade wtm for the way it was installed.
+    #[command(visible_alias = "update")]
+    Upgrade,
+
+    /// Print a short install note for a teammate (and copy it on a terminal).
+    Share,
 
     /// Inspect or scaffold wtm configuration files.
     Config(ConfigArgs),
@@ -172,7 +180,8 @@ pub struct RemoveArgs {
     #[arg(value_name = "NAME")]
     pub name: Option<String>,
 
-    /// Remove even if the worktree has uncommitted changes.
+    /// Remove even if that loses uncommitted changes or commits that exist
+    /// nowhere else.
     #[arg(long)]
     pub force: bool,
 
@@ -180,6 +189,11 @@ pub struct RemoveArgs {
     /// are never deleted).
     #[arg(long)]
     pub with_branch: bool,
+
+    /// Don't ask when NAME is not the worktree's full name. Without a
+    /// terminal wtm never asks.
+    #[arg(short, long)]
+    pub yes: bool,
 
     /// Print one JSON object on stdout.
     #[arg(long)]
@@ -203,7 +217,9 @@ pub struct SwitchArgs {
 /// Arguments for `wtm prune`.
 #[derive(Debug, Clone, Args)]
 pub struct PruneArgs {
-    /// Also prune worktrees whose branch is merged into the base ref.
+    /// Also prune worktrees whose branch is merged into the base ref,
+    /// including squash and rebase merges. A branch without commits of its
+    /// own is new, not merged, and is kept.
     #[arg(long)]
     pub merged: bool,
 
@@ -216,9 +232,14 @@ pub struct PruneArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Prune even worktrees with uncommitted changes.
+    /// Prune even if that loses uncommitted changes or commits that exist
+    /// nowhere else.
     #[arg(long)]
     pub force: bool,
+
+    /// Don't ask before removing. Without a terminal wtm never asks.
+    #[arg(short, long)]
+    pub yes: bool,
 
     /// Also prune linked worktrees whose HEAD is detached.
     #[arg(long)]
@@ -264,9 +285,32 @@ pub struct PathArgs {
 /// Arguments for `wtm init`.
 #[derive(Debug, Clone, Args)]
 pub struct InitArgs {
-    /// Shell to emit integration code for.
-    #[arg(value_enum, value_name = "SHELL")]
-    pub shell: ShellKind,
+    /// Shell to set up. With `--install`, the default is your login shell.
+    #[arg(value_enum, value_name = "SHELL", required_unless_present = "install")]
+    pub shell: Option<InitShell>,
+
+    /// Add the setup line to your shell's startup file (zsh, bash, or fish)
+    /// and show the change. Does nothing when it is already there.
+    #[arg(long)]
+    pub install: bool,
+}
+
+/// Shells supported by `wtm init`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum InitShell {
+    /// Z shell.
+    Zsh,
+    /// GNU Bourne-Again Shell.
+    Bash,
+    /// Fish shell.
+    Fish,
+    /// Nushell.
+    #[value(alias = "nu")]
+    Nushell,
+    /// PowerShell 5.1 and later.
+    #[cfg(windows)]
+    #[value(name = "powershell", alias = "pwsh")]
+    PowerShell,
 }
 
 /// Arguments for `wtm completions`.
@@ -277,14 +321,14 @@ pub struct CompletionsArgs {
     pub shell: ShellKind,
 }
 
-/// Shells supported by `wtm init` / `wtm completions`.
+/// Shells supported by `wtm completions`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ShellKind {
     /// Z shell.
     Zsh,
     /// GNU Bourne-Again Shell.
     Bash,
-    /// Fish shell. Completions only — `wtm init fish` has no cd wrapper.
+    /// Fish shell.
     Fish,
     /// PowerShell 5.1 and later.
     #[cfg(windows)]

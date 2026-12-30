@@ -5,9 +5,11 @@
 //! everything gpui pulls in (Metal, CoreText, a font stack) is confined to
 //! this crate.
 //!
-//! Launch context: an optional path argument names the repository to open.
-//! Without one — the Dock/Spotlight case — the app falls back to the current
-//! directory's repository, then to whatever `prefs.last_repo` remembers.
+//! Launch context: a path argument, or a folder macOS sends (`open -a WTM.app
+//! <folder>`), names the repository to open. Without one the app falls back to
+//! the current directory's repository, then to `prefs.last_repo`. There is one
+//! window: every later launch goes to [`show_window`], which brings it to the
+//! front or opens it again.
 //!
 //! This file also owns the keyboard-shortcut table (`key_bindings!` below)
 //! and the startup wiring for persisted preferences: loading them before the
@@ -27,12 +29,16 @@ mod data;
 mod detail_panel;
 mod dialogs;
 mod diff_view;
+mod editors;
 mod file_browser;
+mod menus;
 mod motion;
 mod palette;
 mod prefs;
 mod run_panel;
 mod settings;
+#[cfg(any(test, not(target_os = "macos")))]
+mod single_instance;
 mod text_input;
 mod theme;
 mod ui;
@@ -40,12 +46,14 @@ mod watcher;
 mod window_frame;
 mod worktree_list;
 
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    actions, point, px, size, App, Application, Bounds, KeyBinding, Menu, MenuItem, Pixels,
-    SystemMenuType, TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowOptions,
+    point, px, size, App, Application, AsyncApp, Bounds, Context, KeyBinding, Pixels,
+    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowOptions,
 };
 // Only the client-side-decoration request below (`request_decorations`) uses
 // this. macOS makes no such request, and Windows has no client-side
@@ -56,8 +64,6 @@ use gpui::WindowDecorations;
 use app::WtmApp;
 use assets::Assets;
 use prefs::WindowFrame;
-
-actions!(wtm, [Quit]);
 
 /// One macro invocation per keyboard shortcut this app registers: the
 /// keystroke (gpui syntax), the action it triggers, the key context (`None`
@@ -92,7 +98,7 @@ macro_rules! key_bindings {
 }
 
 key_bindings! {
-    "cmd-q", Quit, None, "⌘Q", "Quit";
+    "cmd-q", menus::Quit, None, "⌘Q", "Quit";
     "cmd-r", app::Reload, Some("WtmApp"), "⌘R", "Reload";
     "cmd-shift-f", app::FetchRemote, Some("WtmApp"), "⌘⇧F", "Fetch";
     "enter", app::OpenSelected, Some("WtmApp"), "⏎", "Open in Editor";
@@ -237,11 +243,11 @@ fn frame_is_reachable(frame: &WindowFrame, display_bounds: &[Bounds<Pixels>]) ->
     display_bounds.iter().any(|d| d.intersects(&frame_bounds))
 }
 
-/// Snapshot `view`'s live preferences, stamp in `window`'s current frame, and
-/// persist. Shared by both quit paths registered in `main` (window-close and
-/// app-quit) so the frame-capture logic exists exactly once.
-fn save_prefs_with_window_frame(view: &gpui::Entity<WtmApp>, window: &gpui::Window, cx: &App) {
-    let mut prefs = view.read(cx).prefs_snapshot();
+/// Snapshot `app`'s live preferences, stamp in `window`'s current frame, and
+/// persist. Shared by every way a window goes away: the red button, Close
+/// Window, and quitting.
+pub(crate) fn save_prefs_with_window_frame(app: &WtmApp, window: &Window) {
+    let mut prefs = app.prefs_snapshot();
     let bounds = window.window_bounds().get_bounds();
     prefs.window = Some(WindowFrame {
         x: f32::from(bounds.origin.x),
@@ -249,209 +255,371 @@ fn save_prefs_with_window_frame(view: &gpui::Entity<WtmApp>, window: &gpui::Wind
         width: f32::from(bounds.size.width),
         height: f32::from(bounds.size.height),
     });
-    if let Err(e) = prefs::save(&prefs) {
+    if let Err(e) = app::save_prefs_sync(&prefs) {
         eprintln!("wtm: could not save preferences: {e}");
     }
 }
 
-fn main() {
-    let requested_repo = std::env::args().nth(1).map(PathBuf::from);
-    let prefs = prefs::load();
+/// Folders macOS asked the app to open. A launch with a folder delivers it
+/// before gpui has an `App` to open a window in, so it waits here.
+#[derive(Default)]
+struct OpenRequests {
+    waiting: Vec<PathBuf>,
+    app: Option<AsyncApp>,
+}
 
-    Application::new()
-        .with_assets(Assets)
-        .run(move |cx: &mut App| {
-            // Register the bundled Geist/Geist Mono faces before anything
-            // paints. Failure is non-fatal (see `assets::register_fonts`) —
-            // this is best-effort, not a gate on startup.
-            assets::register_fonts(cx);
-            theme::init(cx);
-            // `theme::init` already resolved the OS appearance; a forced
-            // Light/Dark preference overrides that immediately by handing
-            // `theme::refresh` the appearance it would produce that palette
-            // for, regardless of what the OS is actually running — see
-            // `WtmApp::set_appearance` for the same trick used at runtime.
-            match prefs.appearance {
-                prefs::Appearance::System => {}
-                prefs::Appearance::Light => theme::refresh(gpui::WindowAppearance::Light, cx),
-                prefs::Appearance::Dark => theme::refresh(gpui::WindowAppearance::Dark, cx),
+impl OpenRequests {
+    fn receive(&mut self, urls: &[String]) {
+        let folders = folders_from_urls(urls);
+        if folders.is_empty() {
+            return;
+        }
+        match &self.app {
+            Some(cx) => cx
+                .spawn(async move |cx| cx.update(|cx| show_window(folders, cx)))
+                .detach(),
+            None => self.waiting.extend(folders),
+        }
+    }
+}
+
+fn folders_from_urls(urls: &[String]) -> Vec<PathBuf> {
+    urls.iter()
+        .filter_map(|url| url::Url::parse(url).ok()?.to_file_path().ok())
+        .collect()
+}
+
+/// The folder this launch is about: the path argument, or the repository
+/// around the current directory.
+fn launch_folder() -> Option<PathBuf> {
+    match std::env::args_os().nth(1) {
+        Some(path) => std::path::absolute(path).ok(),
+        None => wtm::repo::discover(None).ok().map(|repo| repo.main_root),
+    }
+}
+
+fn main_window(cx: &App) -> Option<WindowHandle<WtmApp>> {
+    cx.windows()
+        .into_iter()
+        .find_map(|window| window.downcast::<WtmApp>())
+}
+
+/// Bring the window to the front, opening it again if it was closed, and open
+/// `folders` in it.
+pub(crate) fn show_window(folders: Vec<PathBuf>, cx: &mut App) {
+    cx.activate(true);
+    let Some(window) = main_window(cx) else {
+        open_window(folders, cx);
+        return;
+    };
+    window
+        .update(cx, |app, window, cx| {
+            window.activate_window();
+            if !folders.is_empty() {
+                app.open_folders(folders, window, cx);
             }
-            // Same "apply the persisted preference at startup" treatment as
-            // appearance above — see `WtmApp::set_reduce_motion` for the
-            // runtime toggle that keeps this in sync after launch.
-            motion::set_reduced(cx, prefs.reduce_motion);
-            cx.activate(true);
+        })
+        .ok();
+}
 
-            cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
-            cx.bind_keys(registered_key_bindings());
-            cx.set_menus(vec![
-                Menu {
-                    name: "wtm".into(),
-                    items: vec![
-                        MenuItem::os_submenu("Services", SystemMenuType::Services),
-                        MenuItem::separator(),
-                        MenuItem::action("Quit wtm", Quit),
-                    ],
-                },
-                Menu {
-                    name: "View".into(),
-                    items: vec![
-                        MenuItem::action("Reload", app::Reload),
-                        MenuItem::action("Toggle Sidebar", app::ToggleSidebar),
-                    ],
-                },
-            ]);
+/// Run `f` on the window, showing it first. Deferred, because a menu action
+/// is dispatched while the window is already being updated.
+pub(crate) fn with_window(
+    cx: &mut App,
+    f: impl FnOnce(&mut WtmApp, &mut Window, &mut Context<WtmApp>) + 'static,
+) {
+    cx.defer(move |cx| {
+        show_window(Vec::new(), cx);
+        if let Some(window) = main_window(cx) {
+            window.update(cx, f).ok();
+        }
+    });
+}
 
-            // Resolve which repository to show before opening the window so
-            // the first paint already has something in it: the CLI argument,
-            // then the cwd's repository, then — only when neither applies —
-            // whatever repository was open last. `WtmApp::new` below takes
-            // this the rest of the way: it lists this repository's
-            // worktrees synchronously too, so the rows are already in
-            // `initial`'s repository by the time the window's first frame
-            // is painted — see `WtmApp::seed_initial_rows` for why that
-            // matters.
-            let initial = match &requested_repo {
-                Some(path) => match data::open_repo(path) {
-                    Ok(repo) => Some(repo),
-                    Err(e) => {
-                        eprintln!("wtm: {e}");
-                        None
-                    }
-                },
-                None => data::open_repo_from_cwd().or_else(|| {
-                    prefs
-                        .last_repo
-                        .as_deref()
-                        .and_then(|path| data::open_repo(path).ok())
-                }),
-            };
+fn main() {
+    // This process may be the one the login shell runs to report its
+    // environment, not the app.
+    if wtm::shell_env::print_if_requested() {
+        return;
+    }
+    let folder = launch_folder();
 
-            let display_bounds: Vec<Bounds<Pixels>> =
-                cx.displays().iter().map(|d| d.bounds()).collect();
-            let default_bounds = Bounds::centered(
-                None,
-                size(px(DEFAULT_WINDOW_SIZE.0), px(DEFAULT_WINDOW_SIZE.1)),
-                cx,
-            );
-            let bounds = prefs
-                .window
-                .as_ref()
-                .filter(|frame| frame_is_reachable(frame, &display_bounds))
-                .map(window_frame_bounds)
-                .unwrap_or(default_bounds);
+    #[cfg(not(target_os = "macos"))]
+    let later_launches = match wtm::config::global_config_dir() {
+        Some(dir) if single_instance::hand_over(&dir, folder.as_slice()) => return,
+        Some(dir) => LaterLaunches::listen(dir),
+        None => None,
+    };
 
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                // The app draws its own title bar so the sidebar can run to
-                // the top of the window; macOS still owns the traffic lights,
-                // which are inset to sit inside that strip. On Linux, this
-                // titlebar has no OS-drawn buttons at all — see
-                // `titlebar_options` and `app::chrome::render_titlebar`.
-                titlebar: Some(titlebar_options()),
-                window_background: WINDOW_BACKGROUND,
-                window_min_size: Some(size(px(820.), px(520.))),
-                app_id: Some("dev.wtm.app".to_string()),
-                ..Default::default()
-            };
+    wtm::shell_env::load_in_background();
 
-            cx.open_window(options, |window, cx| {
-                let view = cx.new(|cx| WtmApp::new(initial, prefs.clone(), window, cx));
-
-                // Ask the compositor to let the app draw its own frame
-                // (a title bar with no OS buttons, and — when granted —
-                // `window_frame::wrap`'s rounded corners) instead of a
-                // server-side one, so Linux gets the same custom-chrome
-                // look macOS already has rather than a second, native title
-                // bar sitting above this one. A no-op on macOS (there is no
-                // Linux compositor to ask), and not guaranteed even here: a
-                // window manager without client-decoration support silently
-                // keeps `Decorations::Server` regardless of this request —
-                // `window_frame::wrap` and `render_titlebar` both read the
-                // real answer back from `window.window_decorations()` every
-                // frame rather than assuming this call was honored.
-                #[cfg(all(unix, not(target_os = "macos")))]
-                window.request_decorations(WindowDecorations::Client);
-
-                // Ask the platform to bring this window to the foreground
-                // and make it key. This matters beyond the obvious UX
-                // reason: gpui's macOS backend only (re)starts the
-                // `CVDisplayLink` that drives repaints when Cocoa reports a
-                // window occlusion/visibility change (or a screen change) —
-                // `cx.notify()`/`window.refresh()` only mark state dirty,
-                // they never themselves ask the platform for a frame. A
-                // window that never becomes key can be left showing nothing
-                // but the one frame painted synchronously during window
-                // setup, forever, until something (a click) changes its
-                // occlusion state. `activate_window` is the correct thing to
-                // ask for here, but it is not a guaranteed fix on its own:
-                // in at least one observed automated session the OS refused
-                // to hand over focus at all, so this call did nothing. The
-                // real mitigation for that failure mode is making sure the
-                // *synchronous* first frame already has real content — see
-                // `WtmApp::seed_initial_rows`.
-                window.activate_window();
-
-                // Keep the palette in step with the system appearance while
-                // the app is open — but only when the user hasn't forced a
-                // Light/Dark preference; overriding unconditionally here
-                // would silently discard that preference the next time the
-                // OS appearance changes.
-                window
-                    .observe_window_appearance({
-                        let view = view.clone();
-                        move |window, cx| {
-                            if view.read(cx).follows_system_appearance() {
-                                theme::refresh(window.appearance(), cx);
-                            }
-                        }
-                    })
-                    .detach();
-
-                // Persist preferences on close: sidebar/detail-panel
-                // visibility, appearance, and last-opened repo are already
-                // saved as they change (see `WtmApp::save_prefs`'s call
-                // sites), so this only needs to add the one thing that's
-                // meaningless to save more often than once — the window
-                // frame at the moment it's about to disappear.
-                //
-                // Two hooks, not one: `on_window_should_close` fires for an
-                // OS-level close request on this window (the traffic-light
-                // button), but ⌘Q and the "Quit wtm" menu item both invoke
-                // `App::quit` directly (see `cx.on_action(|_: &Quit, ...)`
-                // above), which tears the app down through `App::shutdown`
-                // *without* ever asking any window whether it should close.
-                // Missing `on_app_quit` here would mean the window frame is
-                // never saved on the quit gesture most users actually reach
-                // for.
-                window.on_window_should_close(cx, {
-                    let view = view.clone();
-                    move |window, cx| {
-                        save_prefs_with_window_frame(&view, window, cx);
-                        true
-                    }
-                });
-
-                cx.on_app_quit({
-                    let view = view.clone();
-                    move |cx| {
-                        // `shutdown` runs quit observers before it clears
-                        // `cx.windows()`, so the window this app opened is
-                        // still there to read bounds from.
-                        if let Some(handle) = cx.windows().first().copied() {
-                            let _ = handle.update(cx, |_root, window, cx| {
-                                save_prefs_with_window_frame(&view, window, cx);
-                            });
-                        }
-                        std::future::ready(())
-                    }
+    let requests = Rc::new(RefCell::new(OpenRequests::default()));
+    let application = Application::new().with_assets(Assets);
+    application.on_open_urls({
+        let requests = requests.clone();
+        move |urls| requests.borrow_mut().receive(&urls)
+    });
+    application.on_reopen({
+        let requests = requests.clone();
+        move |cx| {
+            // `applicationShouldHandleReopen:` can run outside `App::update`,
+            // and must never open a window before startup has initialized the
+            // theme and menus.
+            if requests.borrow().app.is_some() {
+                cx.spawn(async move |cx| {
+                    cx.update(|cx| show_window(Vec::new(), cx)).ok();
                 })
                 .detach();
+            }
+        }
+    });
+    application.run(move |cx: &mut App| {
+        #[cfg(not(target_os = "macos"))]
+        let mut later_launches = later_launches;
+        #[cfg(not(target_os = "macos"))]
+        if let Some(later_launches) = &mut later_launches {
+            if later_launches.gave_way(folder.as_slice()) {
+                // Nothing is open yet, and gpui ignores a quit requested
+                // before its event loop runs.
+                std::process::exit(0);
+            }
+        }
 
-                view
-            })
-            .expect("failed to open the wtm window");
+        // Register the bundled Geist/Geist Mono faces before anything
+        // paints. Failure is non-fatal (see `assets::register_fonts`) —
+        // this is best-effort, not a gate on startup.
+        assets::register_fonts(cx);
+        theme::init(cx);
+        cx.bind_keys(registered_key_bindings());
+        menus::init(cx);
+
+        cx.on_app_quit(|cx| {
+            if let Some(window) = main_window(cx) {
+                let _ = window.update(cx, |app, window, _| {
+                    save_prefs_with_window_frame(app, window)
+                });
+            }
+            std::future::ready(())
+        })
+        .detach();
+
+        #[cfg(not(target_os = "macos"))]
+        if let Some(later_launches) = later_launches {
+            later_launches.show(cx);
+        }
+
+        requests.borrow_mut().app = Some(cx.to_async());
+        let mut folders = std::mem::take(&mut requests.borrow_mut().waiting);
+        if folders.is_empty() {
+            folders.extend(folder);
+        }
+        show_window(folders, cx);
+    });
+}
+
+/// Launches after this one. Listening starts before gpui does, so a second
+/// launch right behind the first waits here instead of opening its own window.
+#[cfg(not(target_os = "macos"))]
+struct LaterLaunches {
+    config_dir: PathBuf,
+    token: String,
+    folders: futures::channel::mpsc::UnboundedReceiver<Vec<PathBuf>>,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl LaterLaunches {
+    fn listen(config_dir: PathBuf) -> Option<Self> {
+        let (tx, folders) = futures::channel::mpsc::unbounded();
+        let listening = single_instance::listen(&config_dir, move |folders| {
+            let _ = tx.unbounded_send(folders);
         });
+        match listening {
+            Ok(token) => Some(Self {
+                config_dir,
+                token,
+                folders,
+            }),
+            Err(e) => {
+                eprintln!("wtm: a second launch will open a second window: {e}");
+                None
+            }
+        }
+    }
+
+    /// When another process started at the same moment and announced itself
+    /// after this one, hand it `folders` and those of the launches that came
+    /// here, so only its window opens.
+    fn gave_way(&mut self, folders: &[PathBuf]) -> bool {
+        use futures::{FutureExt, StreamExt};
+
+        if !single_instance::replaced(&self.config_dir, &self.token)
+            || !single_instance::hand_over(&self.config_dir, folders)
+        {
+            return false;
+        }
+        while let Some(Some(folders)) = self.folders.next().now_or_never() {
+            single_instance::hand_over(&self.config_dir, &folders);
+        }
+        true
+    }
+
+    /// Show the window for each launch, and stop announcing it on quit.
+    fn show(self, cx: &mut App) {
+        use futures::StreamExt;
+
+        let Self {
+            config_dir,
+            token,
+            mut folders,
+        } = self;
+        cx.spawn(async move |cx| {
+            while let Some(folders) = folders.next().await {
+                if cx.update(|cx| show_window(folders, cx)).is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+        cx.on_app_quit(move |_| {
+            single_instance::stop(&config_dir, &token);
+            std::future::ready(())
+        })
+        .detach();
+    }
+}
+
+/// Open the app's window on the repository in `folders`, or else on the one
+/// that was open last.
+fn open_window(folders: Vec<PathBuf>, cx: &mut App) {
+    let prefs = prefs::load();
+    match prefs.appearance {
+        prefs::Appearance::System => theme::refresh(cx.window_appearance(), cx),
+        prefs::Appearance::Light => theme::refresh(gpui::WindowAppearance::Light, cx),
+        prefs::Appearance::Dark => theme::refresh(gpui::WindowAppearance::Dark, cx),
+    }
+    motion::set_reduced(cx, prefs.reduce_motion);
+
+    // Resolve the repository before opening the window, so the first frame
+    // already has its worktrees (see `WtmApp::seed_initial_rows`).
+    let requested = match folders.as_slice() {
+        [folder] if folder.join(".git").exists() => data::open_repo(folder).ok(),
+        _ => None,
+    };
+    let unresolved = if requested.is_some() {
+        Vec::new()
+    } else {
+        folders
+    };
+    let initial = requested.or_else(|| data::open_repo(prefs.last_repo.as_deref()?).ok());
+
+    let display_bounds: Vec<Bounds<Pixels>> = cx.displays().iter().map(|d| d.bounds()).collect();
+    let default_bounds = Bounds::centered(
+        None,
+        size(px(DEFAULT_WINDOW_SIZE.0), px(DEFAULT_WINDOW_SIZE.1)),
+        cx,
+    );
+    let bounds = prefs
+        .window
+        .as_ref()
+        .filter(|frame| frame_is_reachable(frame, &display_bounds))
+        .map(window_frame_bounds)
+        .unwrap_or(default_bounds);
+
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        // The app draws its own title bar so the sidebar can run to
+        // the top of the window; macOS still owns the traffic lights,
+        // which are inset to sit inside that strip. On Linux, this
+        // titlebar has no OS-drawn buttons at all — see
+        // `titlebar_options` and `app::chrome::render_titlebar`.
+        titlebar: Some(titlebar_options()),
+        window_background: WINDOW_BACKGROUND,
+        window_min_size: Some(size(px(820.), px(520.))),
+        app_id: Some("dev.wtm.app".to_string()),
+        ..Default::default()
+    };
+
+    cx.open_window(options, |window, cx| {
+        let view = cx.new(|cx| WtmApp::new(initial, prefs, window, cx));
+        view.update(cx, |app, cx| app.report_shell_env(cx));
+
+        // Ask the compositor to let the app draw its own frame
+        // (a title bar with no OS buttons, and — when granted —
+        // `window_frame::wrap`'s rounded corners) instead of a
+        // server-side one, so Linux gets the same custom-chrome
+        // look macOS already has rather than a second, native title
+        // bar sitting above this one. A no-op on macOS (there is no
+        // Linux compositor to ask), and not guaranteed even here: a
+        // window manager without client-decoration support silently
+        // keeps `Decorations::Server` regardless of this request —
+        // `window_frame::wrap` and `render_titlebar` both read the
+        // real answer back from `window.window_decorations()` every
+        // frame rather than assuming this call was honored.
+        #[cfg(all(unix, not(target_os = "macos")))]
+        window.request_decorations(WindowDecorations::Client);
+
+        // Ask the platform to bring this window to the foreground
+        // and make it key. This matters beyond the obvious UX
+        // reason: gpui's macOS backend only (re)starts the
+        // `CVDisplayLink` that drives repaints when Cocoa reports a
+        // window occlusion/visibility change (or a screen change) —
+        // `cx.notify()`/`window.refresh()` only mark state dirty,
+        // they never themselves ask the platform for a frame. A
+        // window that never becomes key can be left showing nothing
+        // but the one frame painted synchronously during window
+        // setup, forever, until something (a click) changes its
+        // occlusion state. `activate_window` is the correct thing to
+        // ask for here, but it is not a guaranteed fix on its own:
+        // in at least one observed automated session the OS refused
+        // to hand over focus at all, so this call did nothing. The
+        // real mitigation for that failure mode is making sure the
+        // *synchronous* first frame already has real content — see
+        // `WtmApp::seed_initial_rows`.
+        window.activate_window();
+
+        // Keep the palette in step with the system appearance while
+        // the app is open — but only when the user hasn't forced a
+        // Light/Dark preference; overriding unconditionally here
+        // would silently discard that preference the next time the
+        // OS appearance changes.
+        window
+            .observe_window_appearance({
+                let view = view.downgrade();
+                move |window, cx| {
+                    if view
+                        .upgrade()
+                        .is_some_and(|app| app.read(cx).follows_system_appearance())
+                    {
+                        theme::refresh(window.appearance(), cx);
+                    }
+                }
+            })
+            .detach();
+
+        // Both callbacks here hold the view weakly: the window owns them, so a
+        // strong handle would keep a closed window's state alive.
+        //
+        // Everything else in the preferences is saved as it changes; the
+        // window's position is saved when the window goes away. Quitting
+        // never asks a window whether it should close, so `main` saves it
+        // there too.
+        window.on_window_should_close(cx, {
+            let view = view.downgrade();
+            move |window, cx| {
+                if let Some(app) = view.upgrade() {
+                    save_prefs_with_window_frame(app.read(cx), window);
+                }
+                true
+            }
+        });
+
+        if !unresolved.is_empty() {
+            view.update(cx, |app, cx| app.open_folders(unresolved, window, cx));
+        }
+
+        view
+    })
+    .expect("failed to open the wtm window");
 }
 
 #[cfg(test)]
@@ -528,5 +696,17 @@ mod tests {
     #[test]
     fn no_displays_means_nothing_is_reachable() {
         assert!(!frame_is_reachable(&frame(0.0, 0.0, 800.0, 600.0), &[]));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn open_requests_buffers_file_urls_before_launch_and_ignores_others() {
+        let mut requests = OpenRequests::default();
+        requests.receive(&[
+            "file:///tmp/my%20project".to_string(),
+            "https://example.com/ignored".to_string(),
+            "not a url".to_string(),
+        ]);
+        assert_eq!(requests.waiting, vec![PathBuf::from("/tmp/my project")]);
     }
 }

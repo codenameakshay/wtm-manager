@@ -11,15 +11,23 @@
 //! `overlay_open`, and `render_modal_backdrop` stay here because nearly
 //! every submodule calls them.
 
+mod add_repositories;
 mod chrome;
+#[cfg(test)]
+mod cleanup_tests;
 mod commands;
+#[cfg(test)]
+mod config_sharing_tests;
 mod dialog_actions;
 mod dialog_forms;
+mod editor;
 mod hosts;
 #[cfg(test)]
 mod integration_tests;
 mod layout;
 mod loading;
+#[cfg(test)]
+mod open_folders_tests;
 mod selection;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -36,6 +44,7 @@ use gpui::{
     UniformListScrollHandle, Window, WindowAppearance,
 };
 use wtm::commands::prune::{PruneCandidate, PruneReport};
+use wtm::commands::remove::{DeletedBranch, Removed};
 use wtm::model::WorktreeInfo;
 use wtm::registry::{self, RepoEntry};
 use wtm::remote::{self, Host};
@@ -47,10 +56,13 @@ use crate::context_menu::{ContextMenu, MenuItem};
 use crate::data::{self, OpenRepo};
 use crate::detail_panel::{self, DetailTab};
 use crate::dialogs::{
-    self, CreatePhase, CreateState, Dialog, ProgressState, PruneState, RemoveState, StreamMsg,
+    self, CreatePhase, CreateState, Dialog, NameNote, ProgressState, PruneState, RemoveState,
+    StreamMsg,
 };
 use crate::diff_view::{self, ChangesState};
+use crate::editors::Editor;
 use crate::file_browser::{self, FileBrowserState, SelectedFileDiff};
+use crate::menus;
 use crate::motion;
 use crate::palette::{self, PaletteState};
 use crate::prefs::{self, Appearance, Prefs};
@@ -62,8 +74,11 @@ use crate::ui::{self, ButtonVariant};
 use crate::watcher::{RepoWatcher, WatchEvent, WatchTarget};
 use crate::window_frame;
 use crate::worktree_list::{self, SortMode};
+use editor::EditorPrompt;
 use hosts::{CachedHostScan, HostDialog, HostView};
 use loading::DetailLruCache;
+
+pub(crate) use add_repositories::AddRepositoriesState;
 
 actions!(
     wtm,
@@ -101,10 +116,15 @@ actions!(
         OpenPalette,
         /// Focus the worktree-list filter field.
         FocusFilter,
-        /// Open a native folder picker and add the chosen repository to the
-        /// sidebar — the mouse-driven equivalent of running `wtm` inside it
-        /// from a terminal.
+        /// Open a native folder picker and add the repositories in the chosen
+        /// folders to the sidebar.
         AddRepository,
+        /// Open the Add Host form.
+        AddHost,
+        /// Forget sidebar repositories whose folder is gone.
+        RemoveMissingRepositories,
+        /// Open the selected worktree's branch on its remote host.
+        OpenOnRemote,
         /// Show the detail panel's Details tab.
         ShowDetailsTab,
         /// Show the detail panel's Files tab (the worktree file browser).
@@ -147,6 +167,9 @@ enum MenuTarget {
 struct StatusMessage {
     text: String,
     error: bool,
+    /// Shown in full, and until it is clicked or replaced: it says how to
+    /// restore something.
+    keep: bool,
 }
 
 /// State for the bulk-remove confirmation shown when Remove is invoked
@@ -220,9 +243,9 @@ pub struct WtmApp {
     /// current listing.
     generation: u64,
     /// Dedicated staleness counter for async `open_repo` calls (`select_repo`,
-    /// `finish_add_repository`), kept separate from listing `generation` so a
-    /// failed open never orphans an in-flight listing for the active repo and
-    /// a watcher/⌘R reload never silently drops a pending repo click.
+    /// `open_folders`), kept separate from listing `generation` so a failed
+    /// open never orphans an in-flight listing for the active repo and a
+    /// watcher/⌘R reload never silently drops a pending repo click.
     open_generation: u64,
     loading: bool,
     focus_handle: FocusHandle,
@@ -357,16 +380,25 @@ pub struct WtmApp {
     /// Snapshot of global/repo config file existence probed once when opening
     /// Settings so `settings::render` never stats the filesystem per frame.
     settings_config_paths: settings::ConfigPathsStatus,
+    /// Looked up each time Settings opens (at most one request a day).
+    newer_version: Option<wtm::update::Version>,
     /// Live GUI preferences, initialized from `prefs::load()` in `main.rs`
     /// and persisted by `save_prefs` on every meaningful change.
     prefs: Prefs,
-    /// Monotonic counter bumped on every `prefs` persistence request so an
-    /// older background `prefs::save` from startup/repo-switch never overwrites
-    /// a newer synchronous preference write.
-    prefs_save_gen: Arc<AtomicU64>,
     /// Terminal-app field in Settings. Empty means `$WTM_TERMINAL` / default.
     terminal_input: Entity<TextInput>,
     _terminal_sub: Subscription,
+    /// Editors found on this machine, for Settings and the editor dialog.
+    editors: Vec<Editor>,
+    /// Custom editor command field, shared by Settings and the editor dialog.
+    editor_input: Entity<TextInput>,
+    _editor_sub: Subscription,
+    /// The "choose an editor" dialog, mutually exclusive with `dialog` and
+    /// the other overlays.
+    editor_prompt: Option<EditorPrompt>,
+    /// Worktrees whose editor is being started right now, so a repeated key
+    /// press does not start it twice.
+    opening_in_editor: HashSet<PathBuf>,
     /// Type-to-filter field shown in the list header (⌘F focuses it,
     /// Escape while it has focus clears it — see its `Changed`/`Cancel`
     /// subscription wired in `new`). Always present rather than
@@ -433,6 +465,20 @@ pub struct WtmApp {
 /// background persistence tasks and foreground mutations so rapid repo
 /// switches can never race on the shared `.json.tmp` sibling path.
 static PERSIST_LOCK: Mutex<()> = Mutex::new(());
+
+/// Process-wide monotonic counter bumped on every `prefs` persistence request
+/// (including `save_prefs_with_window_frame` on window close/quit), so a
+/// background `prefs::save` from an earlier repo switch — even from a window
+/// that has since been closed — never overwrites newer preferences on disk.
+static PREFS_SAVE_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Persist `prefs` synchronously under [`PERSIST_LOCK`], invalidating any
+/// older background `prefs::save` still waiting to run.
+pub(crate) fn save_prefs_sync(prefs: &Prefs) -> Result<(), String> {
+    PREFS_SAVE_GEN.fetch_add(1, Ordering::AcqRel);
+    let _guard = PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    prefs::save(prefs)
+}
 
 /// Monotonic per-path "forgotten" generation so a background
 /// `registry::remember` spawned before `forget_repo` / `forget_missing_repos`
@@ -529,6 +575,13 @@ impl WtmApp {
             }
         });
 
+        let editor_input = cx.new(|cx| TextInput::new("e.g. code --new-window", window, cx));
+        let editor_sub = cx.subscribe_in(&editor_input, window, {
+            move |app: &mut WtmApp, _input, event, window, cx| {
+                app.on_editor_input(event, window, cx)
+            }
+        });
+
         let mut this = Self {
             repos: sidebar_sorted(registry::load().entries()),
             missing_repos: HashSet::new(),
@@ -589,10 +642,15 @@ impl WtmApp {
             context_menu_target: None,
             settings_open: false,
             settings_config_paths: settings::ConfigPathsStatus::default(),
+            newer_version: None,
             prefs,
-            prefs_save_gen: Arc::new(AtomicU64::new(0)),
             terminal_input,
             _terminal_sub: terminal_sub,
+            editors: Vec::new(),
+            editor_input,
+            _editor_sub: editor_sub,
+            editor_prompt: None,
+            opening_in_editor: HashSet::new(),
             filter_input,
             _filter_sub: filter_sub,
             multi_selected: BTreeSet::new(),
@@ -630,7 +688,26 @@ impl WtmApp {
         self.status = Some(StatusMessage {
             text: text.into(),
             error,
+            keep: false,
         });
+    }
+
+    /// Report a removal. When it deleted branches, the message stays, because
+    /// it has the commands that bring them back.
+    fn set_removal_status(
+        &mut self,
+        text: String,
+        deleted: &[DeletedBranch],
+        error: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut lines = vec![text];
+        lines.extend(deleted.iter().map(|b| format!("Deleted branch {b}")));
+        self.set_status(lines.join("\n"), error);
+        if let Some(status) = &mut self.status {
+            status.keep = !deleted.is_empty();
+        }
+        cx.notify();
     }
 
     /// `set_status(text, true)` plus the `cx.notify()` every call site
@@ -674,6 +751,7 @@ impl WtmApp {
             || self.bulk_remove.is_some()
             || self.run_command.is_some()
             || self.host_dialog.is_some()
+            || self.editor_prompt.is_some()
     }
 
     /// `Theme::of(cx)` for the background shell specifically — the
@@ -752,30 +830,14 @@ impl Render for WtmApp {
         let theme = Theme::of(cx);
 
         // Width-adaptive state, resolved once per render before anything
-        // below reads it — see `layout`'s module doc. Two things happen
-        // here, both driven purely by the current viewport width:
-        //
-        // 1. The detail panel's `narrow_override` (see that field's doc)
-        //    is dropped the instant the window is wide enough that it
-        //    isn't overriding anything — so a *future* narrowing
-        //    auto-collapses fresh rather than staying silently exempted by
-        //    a click from an earlier, unrelated narrow session.
-        // 2. The Files/Changes tabs' wide panel (`layout::wide_tabs_fit`)
-        //    has no user override at all (see `layout::WIDE_TABS_BREAKPOINT`'s
-        //    doc: below it, the list column the wide panel would leave
-        //    behind isn't just tight, it can go negative) — so if the
-        //    window has narrowed out from under an already-active
-        //    Files/Changes tab, this snaps back to Details before the tree
-        //    below ever builds, rather than painting a tab whose panel
-        //    doesn't fit for one frame and then yanking it back.
+        // below reads it — see `layout`'s module doc. The detail panel's
+        // `narrow_override` (see that field's doc) is dropped the instant the
+        // window is wide enough that it isn't overriding anything — so a
+        // *future* narrowing auto-collapses fresh rather than staying silently
+        // exempted by a click from an earlier, unrelated narrow session.
         let viewport_width = f32::from(window.viewport_size().width);
         self.detail_panel_narrow_override =
             layout::narrow_override_after_resize(viewport_width, self.detail_panel_narrow_override);
-        if !layout::wide_tabs_fit(viewport_width)
-            && matches!(self.detail_tab, DetailTab::Files | DetailTab::Changes)
-        {
-            self.detail_tab = DetailTab::Details;
-        }
 
         // The list is the window's subject, so it holds focus by default —
         // but only when no overlay is open. Gated on `overlay_open()`, not
@@ -800,9 +862,10 @@ impl Render for WtmApp {
                 &self.prefs,
                 self.active.as_ref(),
                 &self.settings_config_paths,
+                self.newer_version,
+                self.render_editor_setting(&theme, cx),
                 self.terminal_input.clone(),
                 &self.settings_scroll,
-                &theme,
                 cx,
             ))
         } else if self.palette.is_some() {
@@ -813,6 +876,8 @@ impl Render for WtmApp {
             Some(self.render_run_command_dialog(&theme, cx))
         } else if self.host_dialog.is_some() {
             Some(self.render_host_dialog(&theme, cx))
+        } else if self.editor_prompt.is_some() {
+            Some(self.render_editor_prompt(&theme, cx))
         } else {
             self.render_dialog(cx)
         };
@@ -848,6 +913,25 @@ impl Render for WtmApp {
             .on_action(cx.listener(Self::on_run_command))
             .on_action(cx.listener(Self::on_focus_next))
             .on_action(cx.listener(Self::on_focus_prev))
+            .on_action(
+                cx.listener(|this, _: &AddHost, window, cx| this.open_add_host_dialog(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &RemoveMissingRepositories, _, cx| {
+                if !this.overlay_open() {
+                    this.forget_missing_repos(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenOnRemote, window, cx| {
+                this.open_remote_selected(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &menus::OpenInEditor, window, cx| {
+                this.on_open_selected(&OpenSelected, window, cx)
+            }))
+            .on_action(|_: &menus::Minimize, window, _| window.minimize_window())
+            .on_action(|_: &menus::Zoom, window, _| window.zoom_window())
+            .on_action(cx.listener(|this, _: &menus::CloseWindow, window, _| {
+                menus::close_window(this, window)
+            }))
             .size_full()
             .flex()
             .text_color(theme.text)
@@ -859,7 +943,7 @@ impl Render for WtmApp {
             // The root itself stays unpainted so the window's blurred backing
             // shows through the sidebar, the way a native source list does.
             // Only the content column gets an opaque surface.
-            .when(self.sidebar_visible, |this| {
+            .when(self.panes(window).sidebar, |this| {
                 this.child(self.render_sidebar(cx))
             })
             .child(
@@ -879,6 +963,7 @@ impl Render for WtmApp {
                     .child(self.render_footer(window, cx)),
             )
             .child(self.render_detail_panel(window, cx))
+            .child(self.render_drop_target(&theme, cx))
             // Rendered last and via `deferred` so it paints above the list
             // and sidebar regardless of source order, and is never clipped
             // by their `overflow_hidden`/scroll containers.

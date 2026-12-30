@@ -29,7 +29,13 @@ impl WtmApp {
         match self.dialog.as_mut()? {
             Dialog::Create(state) => {
                 let repo_name = self.active.as_ref()?.name().to_string();
-                Some(Self::render_create_dialog(state, &repo_name, &theme, cx))
+                Some(Self::render_create_dialog(
+                    state,
+                    &repo_name,
+                    self.fetching,
+                    &theme,
+                    cx,
+                ))
             }
             Dialog::Remove(state) => Some(Self::render_remove_dialog(
                 state,
@@ -43,17 +49,26 @@ impl WtmApp {
                 &theme,
                 cx,
             )),
+            Dialog::AddRepositories(state) => Some(Self::render_add_repositories_dialog(
+                state,
+                &self.dialog_safe_focus,
+                &theme,
+                cx,
+            )),
         }
     }
 
     fn render_create_dialog(
         state: &mut CreateState,
         repo_name: &str,
+        fetching: bool,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let body: AnyElement = match &state.phase {
-            CreatePhase::Form => Self::render_create_form(state, theme, cx).into_any_element(),
+            CreatePhase::Form => {
+                Self::render_create_form(state, fetching, theme, cx).into_any_element()
+            }
             CreatePhase::Progress(progress) => {
                 Self::render_create_progress(progress, theme, cx).into_any_element()
             }
@@ -77,13 +92,77 @@ impl WtmApp {
         present_modal("create-dialog", card, cx)
     }
 
+    /// The line under the branch name: what Create will do, or what is wrong
+    /// with the name and a click to fix it.
+    fn render_name_note(
+        state: &CreateState,
+        fetching: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(SPACE_8))
+            .text_size(px(TEXT_SM));
+        match state.name_note(cx) {
+            NameNote::Empty => None,
+            NameNote::Problem { why, fix } => Some(
+                row.child(ui::inline_error(why, theme))
+                    .when_some(fix, |this, name| {
+                        this.child(
+                            ui::button(
+                                "create-use-suggestion",
+                                format!("Use {name}"),
+                                ButtonVariant::Secondary,
+                                theme,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.use_suggested_name(name.clone(), window, cx)
+                                },
+                            )),
+                        )
+                    })
+                    .into_any_element(),
+            ),
+            NameNote::Start(text) => {
+                let fetch = state
+                    .default_base
+                    .as_ref()
+                    .is_some_and(|base| base.last_fetch.is_some())
+                    .then(|| {
+                        let label = if fetching { "Fetching…" } else { "Fetch now" };
+                        let button = ui::button("create-fetch", label, ButtonVariant::Ghost, theme);
+                        if fetching {
+                            ui::disabled(button).into_any_element()
+                        } else {
+                            button
+                                .on_click(cx.listener(|this, _, _, cx| this.fetch_active(cx)))
+                                .into_any_element()
+                        }
+                    });
+                Some(
+                    row.text_color(theme.text_muted)
+                        .child(div().flex_1().min_w_0().child(text))
+                        .children(fetch)
+                        .into_any_element(),
+                )
+            }
+        }
+    }
+
     fn render_create_form(
         state: &mut CreateState,
+        fetching: bool,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         state.ensure_branch_cache(cx);
-        let can_submit = !state.branch_input.read(cx).value().trim().is_empty();
+        let can_submit =
+            wtm::commands::add::is_valid_branch_name(state.branch_input.read(cx).value().trim());
+        let name_note = Self::render_name_note(state, fetching, theme, cx);
         let base_field = Self::render_base_field(state, theme, cx);
         let filtered = state.cached_branch_indices();
 
@@ -93,7 +172,7 @@ impl WtmApp {
             .gap(px(SPACE_12))
             .px(px(SPACE_16))
             .py(px(SPACE_12))
-            .child(labeled_field("Branch", state.branch_input.clone(), theme))
+            .child(labeled_field("Branch", state.branch_input.clone(), theme).children(name_note))
             .child(base_field)
             .child(
                 div()
@@ -148,14 +227,37 @@ impl WtmApp {
                     toggle.into_any_element()
                 }
             })
-            .when(!state.setup_available, |this| {
-                this.child(
-                    div()
-                        .text_size(px(TEXT_XS))
-                        .text_color(theme.text_ghost)
-                        .child("This repo configures no setup commands or files to copy."),
-                )
+            .when(!state.env_files.is_empty(), |this| {
+                let enabled = state.can_copy_env();
+                let toggle = dialogs::render_toggle(
+                    "create-copy-env",
+                    format!("Copy {} into new worktrees", state.env_files.join(", ")),
+                    state.copy_env && enabled,
+                    !enabled,
+                    theme,
+                );
+                this.child(if enabled {
+                    toggle
+                        .on_click(cx.listener(|this, _, _window, cx| this.toggle_copy_env(cx)))
+                        .into_any_element()
+                } else {
+                    toggle.into_any_element()
+                })
             })
+            .when_some(state.error.clone(), |this, error| {
+                this.child(ui::inline_error(error, theme))
+            })
+            .when(
+                !state.setup_available && state.env_files.is_empty(),
+                |this| {
+                    this.child(
+                        div()
+                            .text_size(px(TEXT_XS))
+                            .text_color(theme.text_ghost)
+                            .child("This repo configures no setup commands or files to copy."),
+                    )
+                },
+            )
             .child(
                 ui::modal_footer(theme)
                     .child(
@@ -302,7 +404,7 @@ impl WtmApp {
                         div()
                             .text_size(px(TEXT_BASE))
                             .text_color(theme.text)
-                            .child(format!("Creating '{}'…", progress.branch)),
+                            .child(progress.title.clone()),
                     )
                     .when_some(progress.destination.as_ref(), |this, dest| {
                         this.child(ui::meta(icons::FOLDER, dest.display().to_string(), theme))
@@ -352,10 +454,7 @@ impl WtmApp {
             .when_some(progress.outcome.as_ref(), |this, outcome| match outcome {
                 Ok(_) => this,
                 Err(e) => this.child(ui::inline_error(
-                    format!(
-                        "Failed: {e}. If the worktree was already created on disk, it \
-                             still exists — this does not undo it."
-                    ),
+                    format!("The worktree is ready, but its setup did not finish: {e}"),
                     theme,
                 )),
             })
@@ -375,8 +474,8 @@ impl WtmApp {
                     .text_color(theme.text_ghost)
                     .child("Working…"),
             ),
-            Some(Ok(path)) => {
-                let path = path.clone();
+            Some(_) => {
+                let path = progress.destination.clone().unwrap_or_default();
                 footer
                     .child(
                         ui::button("create-close", "Close", ButtonVariant::Secondary, theme)
@@ -394,15 +493,11 @@ impl WtmApp {
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
                                 this.close_dialog(window, cx);
-                                this.open_path_in_editor(path.clone(), cx);
+                                this.open_path_in_editor(path.clone(), window, cx);
                             },
                         )),
                     )
             }
-            Some(Err(_)) => footer.child(
-                ui::button("create-close", "Close", ButtonVariant::Secondary, theme)
-                    .on_click(cx.listener(|this, _, window, cx| this.close_dialog(window, cx))),
-            ),
         }
     }
 
@@ -436,21 +531,21 @@ impl WtmApp {
             ));
         } else {
             if dirty {
-                body = body
-                    .child(uncommitted_changes_warning(
-                        "This worktree has uncommitted changes.",
-                        theme,
-                    ))
-                    .child(
-                        dialogs::render_toggle(
-                            "remove-force",
-                            "Force (discard uncommitted changes)",
-                            state.force,
-                            false,
-                            theme,
-                        )
+                body = body.child(uncommitted_changes_warning(
+                    "This worktree has uncommitted changes.",
+                    theme,
+                ));
+            }
+            if state.needs_force() {
+                let label = if state.loses_commits {
+                    "Force (delete commits that exist nowhere else)"
+                } else {
+                    "Force (discard uncommitted changes)"
+                };
+                body = body.child(
+                    dialogs::render_toggle("remove-force", label, state.force, false, theme)
                         .on_click(cx.listener(|this, _, _window, cx| this.toggle_remove_force(cx))),
-                    );
+                );
             }
 
             let branch_toggle_disabled =
@@ -562,7 +657,7 @@ impl WtmApp {
             .child(
                 dialogs::render_toggle(
                     "prune-force",
-                    "Force (include worktrees with uncommitted changes)",
+                    "Force (lose uncommitted changes and unpushed commits)",
                     state.force,
                     false,
                     theme,
@@ -586,16 +681,15 @@ impl WtmApp {
                         state
                             .candidates
                             .iter()
-                            .map(|c| dialogs::render_candidate_row(c, theme).into_any_element())
+                            .map(|c| {
+                                dialogs::render_candidate_row(c, state.force, theme)
+                                    .into_any_element()
+                            })
                             .collect()
                     }),
             )
             .when(!state.candidates.is_empty(), |this| {
-                this.child(destructive_count_line(
-                    state.candidates.len(),
-                    "prune",
-                    theme,
-                ))
+                this.child(destructive_count_line(state.going(), "prune", theme))
             })
             .when(state.busy, |this| {
                 this.child(progress_line(state.done, state.candidates.len(), theme))
@@ -610,7 +704,7 @@ impl WtmApp {
                         .on_click(cx.listener(|this, _, window, cx| this.close_dialog(window, cx))),
                 );
                 let confirm = ui::button("prune-confirm", "Prune", ButtonVariant::Danger, theme);
-                let confirm = if !state.candidates.is_empty() && !state.busy {
+                let confirm = if state.going() > 0 && !state.busy {
                     confirm
                         .on_click(cx.listener(|this, _, _window, cx| this.confirm_prune_dialog(cx)))
                         .into_any_element()
@@ -649,10 +743,8 @@ impl WtmApp {
             return div().into_any_element();
         };
         let count = state.candidates.len();
-        let has_dirty = state
-            .candidates
-            .iter()
-            .any(|c| !c.info.is_missing && c.info.status.as_ref().is_some_and(|s| s.dirty));
+        let going = dialogs::going(&state.candidates, state.force);
+        let any_at_risk = state.candidates.iter().any(|c| c.kept_because().is_some());
 
         let mut body = div()
             .flex()
@@ -670,16 +762,16 @@ impl WtmApp {
                     )),
             );
 
-        if has_dirty {
+        if any_at_risk {
             body = body
                 .child(uncommitted_changes_warning(
-                    "Some selected worktrees have uncommitted changes.",
+                    "Some selected worktrees have work that would be lost.",
                     theme,
                 ))
                 .child(
                     dialogs::render_toggle(
                         "bulk-remove-force",
-                        "Force (discard uncommitted changes)",
+                        "Force (lose uncommitted changes and unpushed commits)",
                         state.force,
                         false,
                         theme,
@@ -700,12 +792,9 @@ impl WtmApp {
                 .gap(px(SPACE_4))
                 .max_h(px(220.0))
                 .overflow_y_scroll()
-                .children(
-                    state
-                        .candidates
-                        .iter()
-                        .map(|c| dialogs::render_candidate_row(c, theme).into_any_element()),
-                ),
+                .children(state.candidates.iter().map(|c| {
+                    dialogs::render_candidate_row(c, state.force, theme).into_any_element()
+                })),
         );
 
         if let Some(error) = &state.error {
@@ -715,7 +804,7 @@ impl WtmApp {
         // The count restated in words directly above the action bar — the
         // last thing seen before committing to the destructive action, not
         // just the intro line above the list.
-        body = body.child(destructive_count_line(count, "remove", theme));
+        body = body.child(destructive_count_line(going, "remove", theme));
         if state.busy {
             body = body.child(progress_line(state.done, count, theme));
         }

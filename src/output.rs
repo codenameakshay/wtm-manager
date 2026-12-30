@@ -3,7 +3,7 @@
 
 use std::ffi::OsStr;
 use std::io::{self, BufWriter, IsTerminal, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use comfy_table::{Cell, Color, ContentArrangement, Table};
 
@@ -41,23 +41,30 @@ fn decide_color(mode: ColorMode, is_tty: bool, no_color: Option<&OsStr>) -> bool
     }
 }
 
-/// Render the human-readable table for `wtm list`.
-///
-/// Columns: NAME (branch or registry name, the main worktree marked with
-/// `*`), PATH (with `~` abbreviation), HEAD, AHEAD/BEHIND (`↑2 ↓1`, `-`
-/// when there is no upstream, `gone` when the upstream vanished), STATUS
-/// (badges: dirty/merged/missing/locked/prunable). When `with_status` is
-/// false the status-derived columns are omitted entirely.
-pub fn render_table(items: &[WorktreeInfo], color: bool, with_status: bool) -> String {
-    let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+/// A borderless table.
+fn plain_table(color: bool) -> Table {
     let mut table = Table::new();
     table.load_preset(comfy_table::presets::NOTHING);
-    table.set_content_arrangement(ContentArrangement::Dynamic);
     if color {
         table.enforce_styling();
     } else {
         table.force_no_tty();
     }
+    table
+}
+
+/// Render the `wtm list` table for pipes and files. Scripts read this layout,
+/// so it stays as it is; terminals get [`render_terminal_table`].
+///
+/// Columns: NAME (branch or registry name, the main worktree marked with
+/// `*`), PATH (with `~` abbreviation), HEAD, AHEAD/BEHIND (`↑2 ↓1`, `-`
+/// when there is no upstream, `gone` when the upstream vanished), STATUS
+/// (badges: dirty/new/merged/missing/locked/prunable). When `with_status` is
+/// false the status-derived columns are omitted entirely.
+pub fn render_table(items: &[WorktreeInfo], color: bool, with_status: bool) -> String {
+    let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+    let mut table = plain_table(color);
+    table.set_content_arrangement(ContentArrangement::Dynamic);
 
     let cols = if with_status { 5 } else { 3 };
     let mut header = Vec::with_capacity(cols);
@@ -86,6 +93,193 @@ pub fn render_table(items: &[WorktreeInfo], color: bool, with_status: bool) -> S
     }
 
     table.to_string()
+}
+
+/// The narrowest a cut name or path may get before the table overflows instead.
+const MIN_CUT_WIDTH: usize = 12;
+
+/// Render the `wtm list` table for a terminal that is `width` columns wide.
+///
+/// `*` marks `current`, the worktree the user is in, and `[main]` labels the
+/// main worktree. Every worktree stays on one line: the path is cut at the
+/// front first, then the name at the end.
+pub fn render_terminal_table(
+    items: &[WorktreeInfo],
+    current: Option<&Path>,
+    width: usize,
+    color: bool,
+    with_status: bool,
+) -> String {
+    let homes = home_dirs();
+    let main_label = |info: &WorktreeInfo| if info.is_main { " [main]" } else { "" };
+    let paths: Vec<String> = items
+        .iter()
+        .map(|info| one_line(&shorten_home(&info.path, &homes)))
+        .collect();
+    let names: Vec<String> = items
+        .iter()
+        .map(|info| one_line(info.display_name()))
+        .collect();
+    let heads: Vec<Cell> = items
+        .iter()
+        .map(|info| Cell::new(info.head.as_deref().unwrap_or("-")))
+        .collect();
+    let syncs: Vec<Cell> = items.iter().map(ahead_behind_cell).collect();
+    let statuses: Vec<Cell> = items.iter().map(status_cell).collect();
+
+    let widest = |header: &str, widths: &mut dyn Iterator<Item = usize>| {
+        widths.fold(display_width(header), usize::max)
+    };
+    let cells = |header: &str, cells: &[Cell]| {
+        widest(
+            header,
+            &mut cells.iter().map(|c| display_width(&c.content())),
+        )
+    };
+    let name_width = widest(
+        "  NAME",
+        &mut items
+            .iter()
+            .zip(&names)
+            .map(|(i, name)| 2 + display_width(name) + main_label(i).len()),
+    );
+    let path_width = widest("PATH", &mut paths.iter().map(|p| display_width(p)));
+
+    // Each column has one space on both sides.
+    let room = |sync_header: &str| {
+        let mut taken = 3 * 2 + cells("HEAD", &heads);
+        if with_status {
+            taken += 2 * 2 + cells(sync_header, &syncs) + cells("STATUS", &statuses);
+        }
+        width.saturating_sub(taken)
+    };
+    let mut sync_header = "AHEAD/BEHIND";
+    if name_width + path_width > room(sync_header) {
+        sync_header = "↑/↓";
+    }
+    let room = room(sync_header);
+    let path_width = path_width.min(room.saturating_sub(name_width).max(MIN_CUT_WIDTH));
+    let name_width = name_width.min(room.saturating_sub(path_width).max(MIN_CUT_WIDTH));
+
+    let mut table = plain_table(color);
+    table.set_content_arrangement(ContentArrangement::Disabled);
+    let mut header = vec!["  NAME", "PATH", "HEAD"];
+    if with_status {
+        header.extend([sync_header, "STATUS"]);
+    }
+    table.set_header(header);
+
+    let columns = names.iter().zip(&paths).zip(heads).zip(syncs).zip(statuses);
+    for (info, ((((name, path), head), sync), status)) in items.iter().zip(columns) {
+        let is_current = current == Some(info.path.as_path());
+        let label = main_label(info);
+        let mut name = Cell::new(format!(
+            "{}{}{label}",
+            if is_current { "* " } else { "  " },
+            cut_end(name, name_width.saturating_sub(2 + label.len())),
+        ));
+        if is_current {
+            name = name.fg(Color::Green);
+        }
+        let mut row = vec![name, Cell::new(cut_start(path, path_width)), head];
+        if with_status {
+            row.extend([sync, status]);
+        }
+        table.add_row(row);
+    }
+    table.to_string()
+}
+
+/// Keep a single-line terminal cell on one line even if a path contains newlines.
+fn one_line(text: &str) -> String {
+    text.replace(['\r', '\n'], " ")
+}
+
+/// Terminal column width for stdout. On Unix, queries `STDOUT_FILENO` directly
+/// before falling back to `crossterm::terminal::size()` (which prefers
+/// `/dev/tty` and can disagree when stdout is a distinct PTY).
+fn stdout_width() -> usize {
+    #[cfg(unix)]
+    {
+        let mut size = libc::winsize {
+            ws_row: 0,
+            ws_col: 0,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: `TIOCGWINSZ` writes into `size` for `STDOUT_FILENO`.
+        let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) };
+        if rc == 0 && size.ws_col > 0 {
+            return usize::from(size.ws_col);
+        }
+    }
+    crossterm::terminal::size()
+        .ok()
+        .map(|(columns, _)| usize::from(columns))
+        .filter(|&columns| columns > 0)
+        .unwrap_or(80)
+}
+
+/// Print [`render_terminal_table`] at the terminal's current width.
+pub fn print_terminal_table(
+    items: &[WorktreeInfo],
+    current: Option<&Path>,
+    color: bool,
+    with_status: bool,
+) {
+    let width = stdout_width();
+    let rendered = render_terminal_table(items, current, width, color, with_status);
+    let _ = writeln!(io::stdout().lock(), "{rendered}");
+}
+
+/// How many terminal columns `text` takes.
+pub(crate) fn display_width(text: &str) -> usize {
+    ratatui::text::Span::raw(text).width()
+}
+
+/// `text` in at most `max` columns, with `…` in place of a cut end.
+pub(crate) fn cut_end(text: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    if display_width(text) <= max {
+        return text.to_string();
+    }
+    let mut kept = text.to_string();
+    while !kept.is_empty() && display_width(&kept) + 1 > max {
+        kept.pop();
+    }
+    kept + "…"
+}
+
+/// `path` in at most `max` columns, with `…` in place of a cut front. Cuts at
+/// a folder boundary when the last folder fits.
+pub(crate) fn cut_start(path: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    if display_width(path) <= max {
+        return path.to_string();
+    }
+    let mut kept = path;
+    while !kept.is_empty() && display_width(kept) + 1 > max {
+        kept = &kept[kept.chars().next().map_or(0, char::len_utf8)..];
+    }
+    // Drop orphaned leading combining marks so they do not attach to `…`.
+    while let Some(ch) = kept.chars().next() {
+        let mut buf = [0u8; 4];
+        if display_width(ch.encode_utf8(&mut buf)) == 0 {
+            kept = &kept[ch.len_utf8()..];
+        } else {
+            break;
+        }
+    }
+    if let Some(boundary) = kept.find(std::path::is_separator) {
+        if boundary + 1 < kept.len() {
+            kept = &kept[boundary..];
+        }
+    }
+    format!("…{kept}")
 }
 
 /// Write the rendered human-readable table to stdout via a locked buffered
@@ -152,6 +346,24 @@ pub fn abbreviate_path(path: &Path, home: Option<&Path>) -> String {
     path.display().to_string()
 }
 
+/// The home folder as configured and, when that is a symlink, where it leads.
+/// Worktree paths may use either.
+pub(crate) fn home_dirs() -> Vec<PathBuf> {
+    let Some(dirs) = directories::BaseDirs::new() else {
+        return Vec::new();
+    };
+    let home = dirs.home_dir().to_path_buf();
+    let real = crate::platform::canonicalize(&home).ok();
+    let real = real.filter(|real| *real != home);
+    std::iter::once(home).chain(real).collect()
+}
+
+/// `path` with `~` for whichever of `homes` contains it.
+pub(crate) fn shorten_home(path: &Path, homes: &[PathBuf]) -> String {
+    let home = homes.iter().find(|home| path.starts_with(home));
+    abbreviate_path(path, home.map(PathBuf::as_path))
+}
+
 /// The AHEAD/BEHIND cell: `gone` when the upstream vanished, `↑a ↓b` when an
 /// upstream exists, `-` otherwise (no upstream, or status not computed).
 fn ahead_behind_cell(info: &WorktreeInfo) -> Cell {
@@ -168,7 +380,7 @@ fn ahead_behind_cell(info: &WorktreeInfo) -> Cell {
 }
 
 /// The STATUS cell: space-separated badges. The whole cell is tinted by the
-/// most significant badge (missing > dirty > prunable > locked > merged);
+/// most significant badge (missing > dirty > prunable > locked > merged/new);
 /// comfy-table styles per cell, not per word.
 fn status_cell(info: &WorktreeInfo) -> Cell {
     if info.status.is_none() && !info.is_missing && !crate::platform::is_foreign_path(&info.path) {
@@ -183,6 +395,9 @@ fn status_cell(info: &WorktreeInfo) -> Cell {
         }
         if s.merged {
             badges[len] = "merged";
+            len += 1;
+        } else if s.new {
+            badges[len] = "new";
             len += 1;
         }
     }
@@ -210,7 +425,7 @@ fn status_cell(info: &WorktreeInfo) -> Cell {
     } else if info.is_locked {
         Color::Blue
     } else {
-        // Only "merged" remains possible here.
+        // Only "merged" or "new" remains possible here.
         Color::Green
     };
     if len == 1 {
@@ -223,7 +438,6 @@ fn status_cell(info: &WorktreeInfo) -> Cell {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
-    use std::path::PathBuf;
 
     use super::*;
     use crate::model::{WorktreeInfo, WorktreeStatus};
@@ -258,7 +472,19 @@ mod tests {
             behind,
             upstream_gone,
             merged,
+            new: false,
+            unique_commits: None,
         }
+    }
+
+    #[test]
+    fn home_behind_a_symlink_is_shortened_too() {
+        let homes = [PathBuf::from("/home/me"), PathBuf::from("/var/home/me")];
+        let sep = std::path::MAIN_SEPARATOR;
+        for home in &homes {
+            assert_eq!(shorten_home(&home.join("x"), &homes), format!("~{sep}x"));
+        }
+        assert_eq!(shorten_home(Path::new("/opt/x"), &homes), "/opt/x");
     }
 
     #[test]
@@ -350,6 +576,107 @@ mod tests {
         dirty.status = Some(status(true, None, None, false, false));
         let rendered = render_table(&[dirty], true, true);
         assert!(rendered.contains('\u{1b}'));
+    }
+
+    /// Worktrees with the long names and paths that used to wrap.
+    fn long_list() -> Vec<WorktreeInfo> {
+        let mut main = info("main", Some("main"), true);
+        main.status = Some(status(false, Some(0), Some(0), false, false));
+        let mut long = info(
+            "billing",
+            Some("feature/customer-billing-portal-with-invoices"),
+            false,
+        );
+        long.path = PathBuf::from("/work/company/my-project-worktrees/feature/billing");
+        long.status = Some(status(true, Some(12), Some(3), false, true));
+        let mut short = info("w2", Some("w2"), false);
+        short.path = PathBuf::from("/work/company/my-project-worktrees/w2");
+        short.status = Some(status(false, None, None, false, true));
+        vec![main, long, short]
+    }
+
+    #[test]
+    fn terminal_table_keeps_each_worktree_on_one_line() {
+        let items = long_list();
+        for width in [80, 100, 200] {
+            for with_status in [true, false] {
+                let table = render_terminal_table(&items, None, width, false, with_status);
+                assert_eq!(table.lines().count(), 4, "{width}:\n{table}");
+                for line in table.lines() {
+                    assert!(display_width(line) <= width, "{width}:\n{table}");
+                }
+                assert!(table.contains("w2"), "{width}:\n{table}");
+            }
+        }
+        for width in [0, 1, 20, 40] {
+            render_terminal_table(&items, None, width, false, true);
+        }
+    }
+
+    #[test]
+    fn terminal_table_marks_the_current_worktree_and_labels_main() {
+        let items = long_list();
+        let table = render_terminal_table(&items, Some(&items[2].path), 200, false, true);
+        let marked: Vec<&str> = table.lines().filter(|l| l.contains('*')).collect();
+        assert_eq!(marked.len(), 1, "{table}");
+        assert!(marked[0].trim_start().starts_with("* w2 "), "{table}");
+        assert!(table.contains("  main [main] "), "{table}");
+        assert!(table.contains(&*items[1].path.to_string_lossy()), "{table}");
+        assert!(table.contains("AHEAD/BEHIND"), "{table}");
+    }
+
+    #[test]
+    fn cuts_fit_and_keep_the_useful_end() {
+        let sep = std::path::MAIN_SEPARATOR;
+        let path = ["~", "code", "my-project-worktrees", "w2"].join(&sep.to_string());
+        assert_eq!(cut_start(&path, 100), path);
+        assert_eq!(cut_start(&path, 10), format!("…{sep}w2"));
+        assert_eq!(cut_start("a-very-long-folder", 7), "…folder");
+        assert_eq!(cut_end("feature/login", 100), "feature/login");
+        assert_eq!(cut_end("feature/login", 8), "feature…");
+        assert_eq!(cut_end("日本語ブランチ", 7), "日本語…");
+        assert_eq!(cut_start("日本語ブランチ", 7), "…ランチ");
+        assert_eq!(cut_end("feature/login", 0), "");
+        assert_eq!(cut_start("/work/repo", 0), "");
+        // NFD combining accent must not attach to the ellipsis.
+        assert_eq!(cut_start("cafe\u{0301}bar", 4), "…bar");
+    }
+
+    #[test]
+    fn terminal_table_handles_edge_states_wide_chars_and_newlines() {
+        let mut locked = info(
+            "日本語ブランチ名がとても長い",
+            Some("日本語ブランチ名がとても長い"),
+            false,
+        );
+        locked.path = PathBuf::from("/work/日本語/dir\nwith-newline/wt");
+        locked.is_locked = true;
+        locked.status = Some(status(true, Some(1), Some(0), false, false));
+
+        let mut missing = info("lost", None, false);
+        missing.is_missing = true;
+        missing.head = None;
+
+        let mut foreign = info("wt-foreign", Some("wt-foreign"), false);
+        foreign.path = PathBuf::from(if cfg!(windows) {
+            "/home/me/wt-foreign"
+        } else {
+            "C:/Users/me/wt-foreign"
+        });
+        foreign.is_locked = true;
+        foreign.lock_reason = Some(crate::platform::FOREIGN_LOCK_REASON.to_string());
+
+        let items = vec![info("main", Some("main"), true), locked, missing, foreign];
+        for with_status in [true, false] {
+            let table = render_terminal_table(&items, None, 80, false, with_status);
+            assert_eq!(table.lines().count(), 5, "one line per worktree:\n{table}");
+            for line in table.lines() {
+                assert!(display_width(line) <= 80, "overflowed 80 cols:\n{table}");
+            }
+        }
+        // Empty list renders header without panicking.
+        let empty = render_terminal_table(&[], None, 80, false, true);
+        assert_eq!(empty.lines().count(), 1);
     }
 
     #[test]

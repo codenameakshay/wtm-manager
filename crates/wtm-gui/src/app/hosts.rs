@@ -9,10 +9,6 @@
 //! repository listings, so switching either way drops the other's
 //! in-flight results.
 
-use std::ffi::OsString;
-use std::io::Write;
-use std::process::Stdio;
-
 use wtm::commands::prune;
 use wtm::remote::{RemoteRepo, RemoveOutcome};
 
@@ -185,123 +181,6 @@ struct HostRemoveReport {
     failures: Vec<String>,
 }
 
-const SSH_OPTIONS: &[&str] = &[
-    "-T",
-    "-a",
-    "-x",
-    "-o",
-    "RemoteCommand=none",
-    "-o",
-    "ClearAllForwardings=yes",
-    "-o",
-    "BatchMode=yes",
-    "-o",
-    "ConnectTimeout=10",
-    "-o",
-    "ServerAliveInterval=15",
-    "-o",
-    "ServerAliveCountMax=3",
-];
-
-const MUX_PATH_OVERHEAD: usize = "/.ssh/wtm-".len() + 40 + 17;
-const SOCKET_PATH_MAX: usize = 104;
-const SSH_MUX_OPTIONS: &[&str] = &[
-    "-o",
-    "ControlMaster=auto",
-    "-o",
-    "ControlPath=~/.ssh/wtm-%C",
-    "-o",
-    "ControlPersist=60",
-];
-
-fn ssh_program() -> OsString {
-    #[cfg(windows)]
-    return wtm::remote::ssh_program();
-    #[cfg(not(windows))]
-    std::env::var_os("WTM_SSH")
-        .filter(|p| !p.is_empty())
-        .unwrap_or_else(|| OsString::from("ssh"))
-}
-
-fn ssh_mux_available() -> bool {
-    // Connection sharing needs Unix-domain control sockets, which Windows'
-    // OpenSSH does not provide reliably. Each call runs its own connection there.
-    if cfg!(windows) {
-        return false;
-    }
-    let Some(home) = std::env::var_os("HOME") else {
-        return false;
-    };
-    home.len() + MUX_PATH_OVERHEAD <= SOCKET_PATH_MAX && Path::new(&home).join(".ssh").is_dir()
-}
-
-fn needs_login_hint(stderr: &str) -> bool {
-    const LOGIN_FAILURES: &[&str] = &[
-        "permission denied",
-        "host key verification failed",
-        "no more authentication methods",
-        "too many authentication failures",
-        "remote host identification has changed",
-        "authentication failed",
-    ];
-    let stderr = stderr.to_lowercase();
-    stderr.is_empty() || LOGIN_FAILURES.iter().any(|f| stderr.contains(f))
-}
-
-/// Run a POSIX shell script on `host` via `ssh <destination> sh -s`, honoring
-/// `$WTM_SSH` and ControlMaster multiplexing just like `wtm::remote`.
-fn run_ssh_script(host: &Host, script: &str) -> Result<String, String> {
-    let program = ssh_program();
-    let mut cmd = wtm::platform::command(&program);
-    cmd.args(SSH_OPTIONS);
-    if ssh_mux_available() {
-        cmd.args(SSH_MUX_OPTIONS);
-    }
-    cmd.arg("--")
-        .arg(&host.destination)
-        .arg("sh -s")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = cmd.spawn().map_err(|e| {
-        format!(
-            "{}: could not run {}: {e}",
-            host.name,
-            program.to_string_lossy()
-        )
-    })?;
-
-    let mut stdin = child.stdin.take().expect("stdin is piped");
-    let script = script.to_owned();
-    let writer = std::thread::spawn(move || stdin.write_all(script.as_bytes()));
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("{}: {e}", host.name))?;
-    let _ = writer.join();
-
-    if output.status.success() {
-        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    let message = if output.status.code() == Some(255) && needs_login_hint(&stderr) {
-        format!(
-            "{} (wtm connects with BatchMode=yes: run `ssh {}` in a terminal once to accept the host key and check that key-based login works)",
-            if stderr.is_empty() {
-                "ssh failed"
-            } else {
-                &stderr
-            },
-            host.destination
-        )
-    } else if stderr.is_empty() {
-        format!("remote script failed with {}", output.status)
-    } else {
-        stderr
-    };
-    Err(format!("{}: {message}", host.name))
-}
-
 fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
@@ -368,7 +247,7 @@ fn scan_sizes_only(host: &Host, paths: &[PathBuf]) -> Result<HashMap<PathBuf, u6
     if paths.is_empty() {
         return Ok(HashMap::new());
     }
-    let output = run_ssh_script(host, &sizes_only_script(paths))?;
+    let output = remote::run_script(host, &sizes_only_script(paths)).map_err(|e| e.to_string())?;
     Ok(parse_sizes_only(&output))
 }
 
@@ -408,98 +287,6 @@ fn remove_paths_optimistically(repos: &mut [RemoteRepo], removed: &HashSet<PathB
     remote::sort_by_size(repos);
 }
 
-/// Build a single batched POSIX shell script removing worktrees across one or
-/// more repositories in ONE SSH round trip, preserving every safety check
-/// (HEAD-verified branch delete, conditional `--force` for missing dirs, and
-/// `git worktree prune` per touched repo).
-fn batch_remove_script(items: &[(&Path, &PruneCandidate)], force: bool) -> String {
-    let mut args = vec![sh_quote(if force { "--force" } else { "" })];
-    let mut unique_repos: Vec<&Path> = Vec::new();
-    for (repo_path, cand) in items {
-        if !unique_repos.contains(repo_path) {
-            unique_repos.push(*repo_path);
-        }
-        let branch = if cand.delete_branch {
-            cand.info.branch.as_deref().unwrap_or("")
-        } else {
-            ""
-        };
-        args.push(sh_quote(&repo_path.to_string_lossy()));
-        args.push(sh_quote(&cand.info.path.to_string_lossy()));
-        args.push(sh_quote(branch));
-        args.push(sh_quote(if cand.info.is_missing { "1" } else { "0" }));
-        args.push(sh_quote(cand.info.head.as_deref().unwrap_or("")));
-    }
-
-    let prune_cmds: String = unique_repos
-        .iter()
-        .map(|repo| {
-            format!(
-                "git -C {} worktree prune >/dev/null 2>&1\n",
-                sh_quote(&repo.to_string_lossy())
-            )
-        })
-        .collect();
-
-    format!(
-        "echo\n\
-LC_ALL=C\n\
-GIT_OPTIONAL_LOCKS=0\n\
-export LC_ALL GIT_OPTIONAL_LOCKS\n\
-command -v git >/dev/null 2>&1 || {{ echo \"git is not installed on this host\" >&2; exit 1; }}\n\
-oneline() {{ printf '%s' \"$1\" | tr '\\t\\n' '  '; }}\n\
-set -- {args}\n\
-flag=$1; shift 1\n\
-cd / || exit 1\n\
-while [ $# -ge 5 ]; do\n\
-  repo=$1; path=$2; branch=$3; missing=$4; head=$5; shift 5\n\
-  f=$flag\n\
-  if [ \"$missing\" = 1 ] && [ ! -e \"$path\" ]; then f=--force; fi\n\
-  if out=$(git -C \"$repo\" worktree remove $f -- \"$path\" 2>&1); then\n\
-    note=\n\
-    if [ -n \"$branch\" ]; then\n\
-      tip=$(git -C \"$repo\" rev-parse -q --verify \"refs/heads/$branch\" 2>/dev/null)\n\
-      case $tip in\n\
-        \"$head\"?*) same=$head ;;\n\
-        *) same= ;;\n\
-      esac\n\
-      if [ -z \"$same\" ]; then\n\
-        note=\"worktree removed, but branch $branch was kept: it changed since the scan\"\n\
-      elif ! out=$(git -C \"$repo\" branch -D -- \"$branch\" 2>&1); then\n\
-        note=\"worktree removed, but branch $branch was kept: $out\"\n\
-      fi\n\
-    fi\n\
-    printf 'OK\\t%s\\t%s\\n' \"$(oneline \"$note\")\" \"$path\"\n\
-  else\n\
-    printf 'ERR\\t%s\\t%s\\n' \"$(oneline \"$out\")\" \"$path\"\n\
-  fi\n\
-done\n\
-{prune_cmds}\
-exit 0\n",
-        args = args.join(" ")
-    )
-}
-
-fn parse_batch_remove(output: &str) -> Vec<RemoveOutcome> {
-    output
-        .lines()
-        .filter_map(|line| {
-            let mut f = line.splitn(3, '\t');
-            let removed = match f.next()? {
-                "OK" => true,
-                "ERR" => false,
-                _ => return None,
-            };
-            let message = f.next()?.trim();
-            Some(RemoveOutcome {
-                path: PathBuf::from(f.next()?),
-                removed,
-                message: (!message.is_empty()).then(|| message.to_string()),
-            })
-        })
-        .collect()
-}
-
 /// A rescan's unsized pass would otherwise re-sort every repository by path
 /// while sizes are being probed; keep the previous sizes until fresh ones land.
 fn carry_sizes(repos: &mut [RemoteRepo], previous: &[RemoteRepo]) {
@@ -533,21 +320,59 @@ fn with_sizes(
 }
 
 /// Remove every group's worktrees in ONE batched SSH call instead of 1 SSH
-/// call per repository.
+/// call per repository. Re-reads each repository's protected branches first so
+/// config changes made while the confirmation was open take effect.
 fn remove_groups(host: &Host, groups: &[RemovalGroup], force: bool) -> HostRemoveReport {
     let mut report = HostRemoveReport::default();
 
+    let repo_paths: Vec<&Path> = groups.iter().map(|(r, _)| r.as_path()).collect();
+    let fresh_protected = match remote::read_protected_branches(host, &repo_paths) {
+        Ok(map) => map,
+        Err(e) => {
+            report.failures.push(e.to_string());
+            return report;
+        }
+    };
+
     let mut linked_items: Vec<(&Path, &PruneCandidate, Option<u64>)> = Vec::new();
+    let mut batches: Vec<(&Path, Vec<PruneCandidate>)> = Vec::new();
     for (repo_path, entries) in groups {
+        let protected = match fresh_protected.get(repo_path) {
+            Some(Ok(protected)) => protected,
+            Some(Err(message)) => {
+                report.failures.push(message.clone());
+                continue;
+            }
+            None => {
+                report.failures.push(format!(
+                    "{}: could not verify protected branches on {}",
+                    repo_path.display(),
+                    host.name
+                ));
+                continue;
+            }
+        };
+        let mut repo_candidates = Vec::new();
         for (cand, size) in entries {
             if cand.info.is_main {
                 report.failures.push(format!(
                     "{}: cannot remove the main worktree",
                     cand.info.display_name()
                 ));
+            } else if cand
+                .info
+                .branch
+                .as_ref()
+                .is_some_and(|b| protected.contains(b))
+            {
+                continue;
             } else {
                 linked_items.push((repo_path.as_path(), cand, *size));
+                repo_candidates.push(cand.clone());
             }
+        }
+        if !repo_candidates.is_empty() {
+            batches.push((repo_path.as_path(), repo_candidates));
         }
     }
 
@@ -555,16 +380,15 @@ fn remove_groups(host: &Host, groups: &[RemovalGroup], force: bool) -> HostRemov
         return report;
     }
 
-    let script_items: Vec<(&Path, &PruneCandidate)> =
-        linked_items.iter().map(|(r, c, _)| (*r, *c)).collect();
-    let output = match run_ssh_script(host, &batch_remove_script(&script_items, force)) {
-        Ok(out) => out,
+    let batches: Vec<(&Path, &[PruneCandidate])> =
+        batches.iter().map(|(r, c)| (*r, c.as_slice())).collect();
+    let reported: Vec<RemoveOutcome> = match remote::remove_worktrees_batch(host, &batches, force) {
+        Ok(outcomes) => outcomes.into_iter().flatten().collect(),
         Err(e) => {
-            report.failures.push(e);
+            report.failures.push(e.to_string());
             return report;
         }
     };
-    let reported = parse_batch_remove(&output);
 
     for (_, cand, size) in linked_items {
         let outcome = reported
@@ -622,6 +446,7 @@ impl WtmApp {
     /// refresh so external CLI changes and unfinished sizing passes always
     /// catch up.
     pub(super) fn select_host(&mut self, host: Host, cx: &mut Context<Self>) {
+        self.stop_looking();
         if self.host.as_ref().is_some_and(|view| view.host == host) {
             self.open_generation += 1;
             return;
@@ -629,10 +454,6 @@ impl WtmApp {
         // Discard any in-flight async `open_repo` before switching to a host.
         self.open_generation += 1;
         self.clear_active_repo(cx);
-        self.dialog = None;
-        self.host_dialog = None;
-        self.context_menu.close();
-        self.context_menu_target = None;
         self.loading = false;
 
         let cached_view = self
@@ -928,24 +749,30 @@ impl WtmApp {
         if self.removing_hosts.contains(&view.host.name) || view.selected.is_empty() {
             return;
         }
-        let groups: Vec<RemovalGroup> = view
-            .repos
-            .iter()
-            .flatten()
-            .filter_map(|repo| {
-                let picked: Vec<WorktreeInfo> = repo
-                    .worktrees
-                    .iter()
-                    .filter(|w| view.selected.contains(&w.info.path))
-                    .map(|w| w.info.clone())
-                    .collect();
-                let candidates = with_sizes(
-                    repo,
-                    prune::selection_candidates(picked, &repo.protected_branches),
-                );
-                (!candidates.is_empty()).then(|| (repo.path.clone(), candidates))
-            })
-            .collect();
+        let mut groups: Vec<RemovalGroup> = Vec::new();
+        for repo in view.repos.iter().flatten() {
+            let picked: Vec<WorktreeInfo> = repo
+                .worktrees
+                .iter()
+                .filter(|w| view.selected.contains(&w.info.path))
+                .map(|w| w.info.clone())
+                .collect();
+            if picked.is_empty() {
+                continue;
+            }
+            let protected = match &repo.protected_branches {
+                Ok(protected) => protected,
+                Err(e) => {
+                    let message = e.clone();
+                    self.set_error(message, cx);
+                    return;
+                }
+            };
+            let candidates = with_sizes(repo, prune::selection_candidates(picked, protected));
+            if !candidates.is_empty() {
+                groups.push((repo.path.clone(), candidates));
+            }
+        }
         if groups.is_empty() {
             self.set_error(
                 "nothing to remove — the selection is only protected branches",
@@ -979,7 +806,13 @@ impl WtmApp {
         let Some(repo) = view.repos.iter().flatten().find(|r| r.path == repo_path) else {
             return;
         };
-        let candidates = with_sizes(repo, remote::prune_candidates(repo, true, true, false));
+        let candidates = match remote::prune_candidates(repo, true, true, false) {
+            Ok(candidates) => with_sizes(repo, candidates),
+            Err(e) => {
+                self.set_error(e.to_string(), cx);
+                return;
+            }
+        };
         if candidates.is_empty() {
             let message = format!("nothing to clean up in {}", repo.name);
             self.set_info(message, cx);
@@ -1583,7 +1416,8 @@ impl WtmApp {
                     .text_color(theme.text_ghost)
                     .child(format!(
                         "Key-based login only: wtm never asks for a password. \
-                         Run “ssh {destination}” in a terminal once first."
+                         “ssh {destination}” must connect without asking for \
+                         anything. The host is saved even if it can't connect yet."
                     )),
             )
             .when_some(state.error.clone(), |this, error| {
@@ -1639,9 +1473,15 @@ impl WtmApp {
             .unwrap_or_default();
         let candidates = || state.groups.iter().flat_map(|(_, entries)| entries);
         let count = candidates().count();
-        let has_dirty = candidates()
-            .any(|(c, _)| !c.info.is_missing && c.info.status.as_ref().is_some_and(|s| s.dirty));
-        let freed: u64 = candidates().filter_map(|(_, size)| *size).sum();
+        let any_at_risk = candidates().any(|(c, _)| c.kept_because().is_some());
+        let force = state.force;
+        let going = candidates()
+            .filter(|(c, _)| force || c.kept_because().is_none())
+            .count();
+        let freed: u64 = candidates()
+            .filter(|(c, _)| force || c.kept_because().is_none())
+            .filter_map(|(_, size)| *size)
+            .sum();
 
         let (title, subtitle, confirm_label) = match state.kind {
             ConfirmKind::Remove => ("Remove Worktrees", format!("on {host_name}"), "Remove"),
@@ -1676,16 +1516,16 @@ impl WtmApp {
                     )),
             );
 
-        if has_dirty {
+        if any_at_risk {
             body = body
                 .child(uncommitted_changes_warning(
-                    "Some have uncommitted changes. Without Force, git keeps those.",
+                    "Some have work that would be lost. Without Force, those are kept.",
                     theme,
                 ))
                 .child(
                     dialogs::render_toggle(
                         "host-confirm-force",
-                        "Force (discard uncommitted changes)",
+                        "Force (lose uncommitted changes and unpushed commits)",
                         state.force,
                         false,
                         theme,
@@ -1713,7 +1553,7 @@ impl WtmApp {
                             .into_any_element(),
                     )
                     .chain(entries.iter().map(move |(c, _)| {
-                        dialogs::render_candidate_row(c, theme).into_any_element()
+                        dialogs::render_candidate_row(c, force, theme).into_any_element()
                     }))
                 })),
         );
@@ -1726,7 +1566,7 @@ impl WtmApp {
                     .child(format!("Frees about {}.", remote::format_size(freed))),
             );
         }
-        body = body.child(destructive_count_line(count, "remove", theme));
+        body = body.child(destructive_count_line(going, "remove", theme));
         if busy {
             body = body.child(
                 div()
@@ -1801,6 +1641,8 @@ mod tests {
                     behind: None,
                     upstream_gone: false,
                     merged: false,
+                    new: false,
+                    unique_commits: None,
                 }),
             },
             size_bytes,
@@ -1812,7 +1654,7 @@ mod tests {
             name: path.to_string(),
             path: PathBuf::from(path),
             worktrees,
-            protected_branches: vec![],
+            protected_branches: Ok(vec![]),
         }
     }
 

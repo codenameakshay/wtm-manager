@@ -30,23 +30,39 @@ on macOS and Linux, `C:\...` on Windows. See [Windows](#windows).
 
 Create a worktree for `<branch>`, creating the branch from a base ref if it
 doesn't exist yet (checked out as-is, erroring if already checked out
-elsewhere, if it does exist). `--unique` and `--detach` make `branch`
+elsewhere, if it does exist). When only a remote has `<branch>`, the new
+branch starts from that remote branch and tracks it; when several remotes
+have it, the command fails and asks for `--from`. `origin/<branch>` means
+`<branch>` on `origin`. Any other new branch has no upstream: push it with
+`git push -u origin <branch>`. `--unique` and `--detach` make `branch`
 optional.
 
 | Flag | Description |
 |---|---|
-| `--from <base>` | Base ref for a new branch. Falls back to `default_base`, then `origin/HEAD` / `origin/main` / `origin/master`, then `HEAD`. |
+| `--from <base>` | Base ref for a new branch. Always wins. Falls back to the remote branch named `<branch>`, then `default_base`, then `origin/HEAD` / `origin/main` / `origin/master`, then `HEAD`. |
 | `--unique [stem]` | Create `stem/<8 hex>` (default stem: `wtm`) and retry on collision. |
 | `--detach [name]` | Detached HEAD, no branch. `name` is only used in the path template. |
 | `--path <path>` | Explicit destination path, overriding the path template. |
 | `--cd` | cd into the new worktree after creation (requires the shell wrapper; writes to `$WTM_CD_FILE` when active). |
 | `--open` | Open the new worktree in the configured editor after creation. |
 | `--no-setup` | Skip `setup.commands`/`setup.copy` for this worktree. |
-| `--json` | Print one object on stdout (`ok`, `action`, `name`, `branch`, `path`, `detached`). Silences git/setup chatter. |
+| `--json` | Print one object on stdout (`ok`, `action`, `name`, `branch`, `path`, `detached`, `base`, `upstream`, `last_fetch`; plus `failed_step` and `error` when setup failed). Silences git; setup output goes to stderr. |
 
-Refuses if the destination path already exists. Setup failures are reported
-but the worktree is kept. `--json` on failure still prints `error:` on
-stderr (no JSON envelope).
+Refuses if the destination path already exists. `base` is the ref the new
+branch started from (`null` when an existing local branch was checked out),
+`upstream` is the branch's upstream or `null`, and `last_fetch` is the unix
+time of the last fetch or `null` when unknown. wtm never fetches here: run
+`wtm fetch` first when `last_fetch` is old.
+
+**Setup failed, worktree kept:** exit code 1, `error:` on stderr, and the
+JSON object on stdout with `"ok": false`, the `path`, the `failed_step` (the
+command, `copy <path>`, `--cd`, or `--open`) and the `error`. Do not run `wtm add` again: use
+the worktree at `path`, fix the step there, or remove it. When stdout is
+empty, no worktree was created.
+
+Git-ignored `.env` files are copied only if a person agreed to it for this
+repository (`wtm.copyEnv` in `.git/config`) or `setup.copy` lists them. Do
+not set that key yourself; ask the person.
 
 Example `--json` object:
 
@@ -57,7 +73,10 @@ Example `--json` object:
   "name": "wtm/a1b2c3d4",
   "branch": "wtm/a1b2c3d4",
   "path": "/abs/path",
-  "detached": false
+  "detached": false,
+  "base": "origin/main",
+  "upstream": null,
+  "last_fetch": 1757260800
 }
 ```
 
@@ -65,6 +84,14 @@ Example `--json` object:
 
 List every worktree in the repo's registry (main first, then linked ones),
 including missing (moved/deleted) worktrees.
+
+In a terminal, linked worktrees are sorted by most recent commit first, `*`
+marks the worktree you are in, and `[main]` labels the main worktree. Every
+worktree stays on one line: long paths are cut at the front with `…`, then
+long names at the end (`wtm path <name>` prints the full path). The
+`AHEAD/BEHIND` header becomes `↑/↓` when space is short. When output is piped,
+paths are never cut, rows keep the registry order, and `*` marks main. Scripts
+should use `--json`.
 
 | Flag | Description |
 |---|---|
@@ -93,7 +120,9 @@ An array of objects, one per worktree:
     "ahead": 2,
     "behind": 0,
     "upstream_gone": false,
-    "merged": false
+    "merged": false,
+    "new": false,
+    "unique_commits": null
   }
 }
 ```
@@ -106,6 +135,13 @@ An array of objects, one per worktree:
 - `status` is `null` entirely when `--no-status`/`--fast` was passed.
 - `ahead`/`behind` are `null` when there is no upstream.
 - `dirty_count` is `0` whenever `dirty` is `false`.
+- `merged` means the branch's own work is in the base: by a merge, a
+  fast-forward, or a squash or rebase merge (recognized by content).
+- `new` means the branch has no commits of its own yet. It is never `merged`,
+  and `prune` keeps it.
+- `unique_commits` counts commits that no other branch, remote-tracking branch
+  or tag has and whose content is not in the base. It is only counted for
+  worktrees whose upstream is gone or whose HEAD is detached, else `null`.
 
 ### `wtm remove <name>` (alias: `rm`)
 
@@ -116,18 +152,24 @@ stdin/stderr TTYs — never rely on this from an agent).
 
 | Flag | Description |
 |---|---|
-| `--force` | Remove even with uncommitted changes. |
+| `--force` | Remove even if that loses uncommitted changes or commits that exist nowhere else. |
 | `--with-branch` | Also delete the branch after removal (refused for protected branches). |
-| `--json` | Print one object (`ok`, `action`, `name`, `path`, `branch_deleted`). |
+| `-y`, `--yes` | Don't ask when `<name>` is not the worktree's full name. |
+| `--json` | Print one object (`ok`, `action`, `name`, `path`, `branch_deleted`, `deleted_commit`). |
 
-Refuses to remove the main worktree or the worktree containing the current
-directory. A worktree whose directory is already gone is safely dropped
+Refuses to remove the main worktree. Without `--force` it also refuses, before
+touching anything, when commits would be lost: with `--with-branch`, or on a
+detached HEAD. The text output has the command that restores a deleted branch.
+The worktree containing the current directory is refused too, unless the shell
+wrapper is active: then the shell moves to the main worktree. A question is only
+asked at an interactive terminal, never with `--json`. A worktree whose directory is already gone is safely dropped
 from the registry.
 
 ### `wtm switch <name>` (aliases: `cd`, `sw`)
 
 Resolve `<name>` (or show the picker) and hand its path to the shell
-wrapper to `cd` into. Writes to `$WTM_CD_FILE` when the wrapper is active;
+wrapper to `cd` into. If `<name>` is a branch without a worktree, it fails and
+names the `wtm add` command that creates one. Writes to `$WTM_CD_FILE` when the wrapper is active;
 otherwise prints the path plus a hint to run `wtm init`. There is a hidden
 `--print-path` flag used internally by the shell wrapper — don't rely on it
 directly; use `wtm path <name>` instead.
@@ -139,12 +181,18 @@ git-prunable entries (always), plus opt-in merged/upstream-gone branches.
 
 | Flag | Description |
 |---|---|
-| `--merged` | Include worktrees whose branch is merged into the resolved base. |
+| `--merged` | Include worktrees whose branch is merged into the resolved base, also by squash or rebase. New branches, without commits of their own, are kept. |
 | `--gone` | Include worktrees whose upstream branch was deleted remotely. |
 | `--detached` | Include linked worktrees whose HEAD is detached (no branch to delete). |
 | `--dry-run` | Print the plan and exit without changing anything. |
-| `--force` | Proceed even if a candidate worktree is dirty. |
-| `--json` | Print one object (`ok`, `action`, `removed`, `skipped`, `failures`, `candidates`). Dry-run sets `removed` to 0. |
+| `--force` | Proceed even if that loses uncommitted changes or commits that exist nowhere else. |
+| `-y`, `--yes` | Don't ask first. wtm only asks at an interactive terminal, never with `--json`. |
+| `--json` | Print one object (`ok`, `action`, `removed`, `skipped`, `failures`, `candidates`, `kept`, `deleted_branches`). Dry-run sets `removed` to 0. |
+
+`kept` lists worktrees left alone to protect work, as `{"name", "reason"}`:
+new branches (with `--merged`), and ones whose commits exist nowhere else.
+`deleted_branches` lists `{"branch", "commit"}`; `git branch <branch> <commit>`
+restores one.
 
 The main worktree and `protected_branches` are never candidates. Branches
 for merged/gone candidates are deleted as part of pruning; missing-directory
@@ -196,23 +244,42 @@ invoke `wtm tui`, `wtm ui`, `wtm app`, `wtm gui`, or bare `wtm` in a
 non-TTY context (agents, pipes, CI) — or from an agent at all — expecting
 a UI.
 
-### `wtm init <zsh|bash|powershell>`
+### `wtm init [--install] [zsh|bash|fish|nushell|powershell]`
 
-Print the shell integration snippet: the `wtm` wrapper function plus
-completion loading. See [Shell wrapper](#shell-wrapper). `wtm init fish`
-exits: there is no Fish cd wrapper yet. `powershell` (alias `pwsh`) is
-available on Windows only; add `wtm init powershell | Out-String | Invoke-Expression`
-to `$PROFILE`.
+Print the shell integration snippet: the `wtm` wrapper function, plus
+completion loading for `zsh`, `bash`, and `fish`. See
+[Shell wrapper](#shell-wrapper). `nu` is an alias for `nushell`. `powershell`
+(alias `pwsh`) is available on Windows only.
+
+With `--install`, add the startup line for `zsh`, `bash`, or `fish`
+(defaulting to the login shell in `$SHELL` when no shell is given). It prints
+the file and exact lines added, adds nothing when the file already contains a
+`wtm init` line, and never edits existing lines. Open a new terminal
+afterwards.
+
+- `zsh`: `$ZDOTDIR/.zshrc` or `~/.zshrc`
+- `bash`: `~/.bashrc`, except on macOS, where Terminal opens login shells.
+  There it uses the first existing file among `~/.bash_profile`,
+  `~/.bash_login`, and `~/.profile` (or a new `~/.bash_profile`), unless that
+  file already loads `.bashrc`.
+- `fish`: `$XDG_CONFIG_HOME/fish/config.fish` or `~/.config/fish/config.fish`
+
+For `nushell` and `powershell`, `--install` prints the manual steps instead.
+For Nushell (folder switching only), run once and again after each `wtm`
+update:
+
+```nu
+mkdir ($nu.user-autoload-dirs | first)
+wtm init nushell | save -f ($nu.user-autoload-dirs | first | path join wtm.nu)
+```
+
+For PowerShell on Windows, add
+`wtm init powershell | Out-String | Invoke-Expression` to `$PROFILE`.
 
 ### `wtm completions <zsh|bash|fish>`
 
 Print a shell completion script for the given shell (`powershell` too, on
-Windows only). For Fish:
-
-```sh
-mkdir -p ~/.config/fish/completions
-wtm completions fish > ~/.config/fish/completions/wtm.fish
-```
+Windows only).
 
 ### `wtm config path` / `wtm config init`
 
@@ -220,7 +287,14 @@ wtm completions fish > ~/.config/fish/completions/wtm.fish
 the repo-level config paths, each annotated with whether it exists.
 
 `wtm config init` scaffolds a fully commented `.worktree.toml` at the repo
-root (errors if one already exists).
+root (errors if one already exists) and lists `.worktree.local.toml` in
+`.git/info/exclude`.
+
+### `wtm upgrade` / `wtm share`
+
+`wtm upgrade` (alias `update`) prints how to update for the way wtm was
+installed; it changes nothing. `wtm share` prints a short setup text for a
+teammate, and copies it when stdout is a terminal.
 
 ### `wtm host`
 
@@ -264,7 +338,9 @@ An array of repository objects:
           "ahead": null,
           "behind": null,
           "upstream_gone": false,
-          "merged": false
+          "merged": false,
+          "new": false,
+          "unique_commits": null
         },
         "size_bytes": 143360
       },
@@ -285,7 +361,9 @@ An array of repository objects:
           "ahead": null,
           "behind": null,
           "upstream_gone": false,
-          "merged": true
+          "merged": true,
+          "new": false,
+          "unique_commits": null
         },
         "size_bytes": 4096
       }
@@ -350,12 +428,14 @@ no Unix sockets), so each operation opens its own connection. Set `$WTM_SSH` to 
 home) up to 4 directory levels deep for `.git` directories, skipping
 `node_modules`, `.cache`, `.npm`, `.cargo`, `.rustup`, `.local`, `.venv`,
 and `.pub-cache`. A root given as a symlink is followed. Status follows the
-same rules as `wtm list`, with one difference: `default_base` is not read
+same rules as `wtm list`, with two differences: `default_base` is not read
 from the host, so merged is checked against `origin/HEAD`, `origin/main`,
-`origin/master`, then `HEAD`. `protected_branches` come from the local
+`origin/master`, then `HEAD`; and a squash merge is only recognized when the
+base did not change the same files in between. Commits that exist nowhere else
+are kept without `--force`, as with `wtm prune`. `protected_branches` come from the local
 global config merged with each repository's `.worktree.toml` and
-`.worktree.local.toml` on the host. A scan fails if one of those files
-does not parse. Removal always goes through `git worktree remove` (git
+`.worktree.local.toml` on the host. If a mistake in one of those files may
+hide them, `scan` warns and `prune` and `rm` fail. Removal always goes through `git worktree remove` (git
 refuses a dirty worktree without `--force` and never deletes a directory
 it doesn't manage), followed by `git worktree prune`. A worktree the scan
 saw as missing is force-removed only if its directory is still gone. A
@@ -376,8 +456,17 @@ replaced wholesale by whichever layer last sets them, not merged):
 2. `~/.config/wtm/config.toml` (global; honors `$WTM_CONFIG_DIR` and
    `$XDG_CONFIG_HOME/wtm`; on Windows `%USERPROFILE%\.config\wtm\config.toml`)
 3. `<repo>/.worktree.toml` (checked in, shared with the team)
-4. `<repo>/.worktree.local.toml` (git-ignored, machine-local)
+4. `<repo>/.worktree.local.toml` (machine-local; wtm lists it in
+   `.git/info/exclude`)
 5. Command-line flags
+
+An entry wtm can't use is skipped with a `warning:` on stderr naming the file
+and line; stdout stays clean. `remove`, `prune`, `host prune` and
+`host rm` exit 1 when that entry may have held
+`protected_branches` (an unknown name counts), and `add` exits 1 when
+`path_template`, `default_base` or `[setup]` has an unreadable value.
+`editor` and `setup.commands` are always ignored in `.worktree.toml`, and in a
+`.worktree.local.toml` that is committed to git.
 
 Keys (all optional):
 
@@ -396,6 +485,10 @@ default_base = "origin/main"
 
 # Editor for `wtm open`. Resolution at use time: config > $VISUAL > $EDITOR.
 editor = "code"
+
+# Look for a new wtm version once a day (terminal use only). Global config
+# only; `WTM_NO_UPDATE_CHECK=1` also turns it off.
+update_check = true
 
 [setup]
 # Shell commands run via `sh -c`, in cwd = new worktree, right after
@@ -424,10 +517,12 @@ ahead/behind, merged, upstream-gone) loads in the background so launch is
 instant — the list appears immediately and status badges fill in as they
 resolve.
 
-Layout: left pane lists all worktrees with status badges (branch, short
-HEAD, ahead/behind, dirty, merged/gone/missing markers); right pane shows
-details for the selected worktree (upstream, path, HEAD, dirty files,
-recent commits).
+Layout: left pane lists all worktrees in the same order as `wtm list` (main
+first, then the most recent commit first) with each branch name shown once.
+`*` marks the worktree you are in, and uncommitted changes show as `[dirty]`,
+alongside short HEAD, ahead/behind, and new/merged/gone/missing markers. Right
+pane shows details for the selected worktree (upstream, path, HEAD, dirty
+files, recent commits).
 
 Keybindings:
 
@@ -437,7 +532,7 @@ Keybindings:
 | `g` / `G` | Jump to first / last |
 | `Enter` | Switch to worktree (cd on exit, via shell wrapper) |
 | `n` | New worktree (branch + base form; runs setup automation) |
-| `d` | Remove selected worktree (confirm; force required if dirty) |
+| `d` | Remove selected worktree (confirm; force required if work would be lost) |
 | `Space` | Toggle multi-select |
 | `p` | Prune merged/gone/missing (or multi-selected rows) with confirm |
 | `o` | Open in configured editor |
@@ -445,29 +540,34 @@ Keybindings:
 | `y` | Copy worktree path |
 | `/` | Fuzzy filter |
 | `r` | Refresh status |
+| `f` | Fetch from the default remote |
 | `?` | Help overlay |
 | `q` / `Esc` | Quit |
 
 ## Shell wrapper
 
 A `wtm` binary process can never change its parent shell's working
-directory. `wtm init <zsh|bash>` prints a shell function (installed via
-`eval "$(command wtm init zsh)"` / `... bash`) that:
+directory. Run `wtm init --install` to set up `zsh`, `bash`, or `fish`.
+`wtm init <zsh|bash|fish|nushell>` prints a shell function (manual lines:
+`eval "$(command wtm init zsh)"`, `eval "$(command wtm init bash)"`,
+`command wtm init fish | source`, or saving `wtm init nushell` to `wtm.nu` in
+`$nu.user-autoload-dirs`) that:
 
 1. Creates a temp file and exports its path as `$WTM_CD_FILE`.
 2. Runs the real `wtm` binary with the original arguments.
 3. If the binary wrote a path into that file, `cd`s into it.
 4. Cleans up the temp file and preserves the binary's exit status.
 
-`wtm switch`, `wtm add --cd`, and the TUI's `Enter` action all write to
-`$WTM_CD_FILE` when it's set; without the wrapper installed, they just
+`wtm switch`, `wtm add --cd`, `wtm remove` of the worktree you are in, and the
+TUI's `Enter` action all write to `$WTM_CD_FILE` when it's set; without the wrapper installed, they just
 print the target path (plus, for `switch`, a hint to run `wtm init`). This
 replaced the old stdout-capture-based wrapper design — the new mechanism
 works uniformly for plain commands and for the full-screen TUI, which owns
 the terminal and can't have its stdout captured that way.
 
-The function also wires up completions (loaded via `$fpath` for zsh,
-`eval`'d directly for bash).
+For `zsh`, `bash`, and `fish`, the function also wires up completions (loaded
+via `$fpath` for zsh, `eval`'d directly for bash, and sourced for fish).
+Nushell provides folder switching only.
 
 On Windows, `wtm init powershell` defines the same kind of `wtm` function for
 PowerShell 5.1 and 7. It sets `$env:WTM_CD_FILE`, runs the binary, and calls

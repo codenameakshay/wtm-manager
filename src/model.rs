@@ -45,9 +45,18 @@ pub struct WorktreeStatus {
     /// The branch has upstream configuration but the upstream ref no longer
     /// exists (e.g. deleted on the remote after a merged PR).
     pub upstream_gone: bool,
-    /// The branch tip is an ancestor of (or equal to) the resolved base
-    /// (`default_base`, falling back to the main worktree's HEAD).
+    /// The branch's own work is in the resolved base (`default_base`, falling
+    /// back to the main worktree's HEAD), by history or, after a squash or
+    /// rebase merge, by content. Never true for a [`Self::new`] branch.
     pub merged: bool,
+    /// The branch has no commits of its own yet, so nothing can be finished.
+    /// `wtm prune` keeps it.
+    pub new: bool,
+    /// Commits that exist nowhere else: on no other branch, remote-tracking
+    /// branch or tag, and not in the base by content. `None` when not
+    /// counted; it is counted for branches whose upstream is gone and for
+    /// detached worktrees, the ones prune could otherwise delete them with.
+    pub unique_commits: Option<usize>,
 }
 
 impl WorktreeInfo {

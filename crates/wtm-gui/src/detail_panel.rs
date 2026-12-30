@@ -45,14 +45,8 @@ pub const WIDTH: f32 = 320.0;
 /// = 292px) is what `app::layout::MIN_CONTENT_COLUMN` names and reuses as
 /// the whole app's "usable content column" floor.
 ///
-/// Below `app::layout::WIDE_TABS_BREAKPOINT` (which works out to exactly
-/// 1180px, by construction — see that constant's doc), the Files/Changes
-/// tabs are unreachable rather than squeezing the list: at the window's
-/// 820px minimum this width alongside the sidebar leaves `820 - 248 - 640 =
-/// -68px` for the list, a negative column, not merely a tight one. That's a
-/// structural impossibility a click can't opt back into, unlike the
-/// ordinary detail panel's own narrower, user-overridable auto-collapse
-/// (`app::layout::detail_panel_should_show`).
+/// In a narrower window the sidebar makes way, and then this width shrinks. See
+/// `app::layout::panes`.
 pub const WIDE_WIDTH: f32 = 640.0;
 
 /// Which section of the detail panel is currently shown.

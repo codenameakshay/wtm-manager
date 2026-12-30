@@ -15,7 +15,9 @@ use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use crate::commands::prune::{self, PruneCandidate};
+use crate::commands::add::{self, DefaultBase};
+use crate::commands::prune::{self, PruneCandidate, PruneReport};
+use crate::commands::remove::DeletedBranch;
 use crate::model::WorktreeInfo;
 use crate::worktree::WorktreeDetails;
 
@@ -42,6 +44,7 @@ pub(crate) enum Msg {
     },
     /// A side-effectful action finished; show its outcome and optionally
     /// trigger a refresh.
+    Pruned(PruneReport),
     ActionOutcome {
         text: String,
         error: bool,
@@ -58,9 +61,12 @@ pub(crate) enum Effect {
     LoadDetails { generation: u64, path: PathBuf },
     /// Write the cd file for `path` and quit.
     Switch { path: PathBuf },
-    /// Run the shared create core (base is never empty; "HEAD" when the
-    /// form's base field was cleared).
-    Create { branch: String, base: String },
+    /// Run the shared create core. No base means the default one, or the
+    /// remote branch of the same name.
+    Create {
+        branch: String,
+        base: Option<String>,
+    },
     /// Run the shared safety-checked remove core.
     Remove {
         info: Box<WorktreeInfo>,
@@ -112,7 +118,6 @@ pub(crate) enum Overlay {
     ConfirmPrune {
         candidates: Vec<PruneCandidate>,
         force: bool,
-        unsafe_count: usize,
     },
     Create {
         branch: String,
@@ -132,8 +137,10 @@ pub(crate) struct Message {
 
 /// The whole TUI model. Views are pure functions of this struct.
 pub(crate) struct App {
-    /// All worktrees, in listing order (main first).
+    /// All worktrees, in listing order (main first, then most recent).
     pub rows: Vec<WorktreeInfo>,
+    /// The worktree containing the directory `wtm tui` was launched from.
+    pub current: Option<PathBuf>,
     /// Indices into `rows` matching the current filter, in order.
     pub filtered: Vec<usize>,
     /// Cursor position within `filtered`.
@@ -151,21 +158,26 @@ pub(crate) struct App {
     requested: BTreeSet<PathBuf>,
     detail_generations: HashMap<PathBuf, u64>,
     pub message: Option<Message>,
+    /// Branches deleted so far. How to restore them is printed on exit.
+    pub deleted_branches: Vec<DeletedBranch>,
     /// True until a with-status listing has arrived (drives the "loading
     /// status…" indicator).
     pub status_loading: bool,
     next_generation: u64,
     rows_generation: u64,
-    /// Configured base for new branches (prefills the create form).
-    default_base: Option<String>,
+    /// What an empty base field stands for.
+    pub default_base: DefaultBase,
     /// Branches prune must never touch.
     protected: Vec<String>,
+    /// Why `protected` can't be trusted, which stops every removal.
+    pub delete_blocked: Option<String>,
 }
 
 impl App {
-    pub fn new(default_base: Option<String>, protected: Vec<String>) -> Self {
+    pub fn new(default_base: DefaultBase, protected: Vec<String>) -> Self {
         App {
             rows: Vec::new(),
+            current: None,
             filtered: Vec::new(),
             cursor: 0,
             marked: BTreeSet::new(),
@@ -176,11 +188,13 @@ impl App {
             requested: BTreeSet::new(),
             detail_generations: HashMap::new(),
             message: None,
+            deleted_branches: Vec::new(),
             status_loading: true,
             next_generation: 0,
             rows_generation: 0,
             default_base,
             protected,
+            delete_blocked: None,
         }
     }
 
@@ -231,6 +245,27 @@ impl App {
                 Vec::new()
             }
             Msg::Details { .. } => Vec::new(),
+            Msg::Pruned(report) => {
+                let mut parts = vec![format!("pruned {} worktree(s)", report.removed)];
+                if !report.failures.is_empty() {
+                    parts.push(format!("failed: {}", report.failures.join("; ")));
+                }
+                if !report.deleted_branches.is_empty() {
+                    parts.push("quit to see how to restore the deleted branches".to_string());
+                }
+                if !report.skipped.is_empty() {
+                    parts.push(format!("skipped (dirty): {}", report.skipped.join(", ")));
+                }
+                for kept in &report.kept {
+                    parts.push(format!("kept {}: {}", kept.name, kept.reason));
+                }
+                self.deleted_branches.extend(report.deleted_branches);
+                self.message = Some(Message {
+                    text: parts.join("; "),
+                    error: !report.failures.is_empty(),
+                });
+                vec![self.request_rows(true)]
+            }
             Msg::ActionOutcome {
                 text,
                 error,
@@ -258,8 +293,9 @@ impl App {
         }
     }
 
-    fn on_rows(&mut self, rows: Vec<WorktreeInfo>, with_status: bool) -> Vec<Effect> {
+    fn on_rows(&mut self, mut rows: Vec<WorktreeInfo>, with_status: bool) -> Vec<Effect> {
         let keep = self.selected_path();
+        crate::worktree::sort_by_recent(&mut rows);
         self.rows = rows;
         if with_status {
             self.status_loading = false;
@@ -370,11 +406,7 @@ impl App {
                 }
                 _ => Vec::new(),
             },
-            Overlay::ConfirmPrune {
-                candidates,
-                force,
-                unsafe_count,
-            } => match key.code {
+            Overlay::ConfirmPrune { candidates, force } => match key.code {
                 KeyCode::Esc | KeyCode::Char('n') => {
                     self.overlay = Overlay::None;
                     Vec::new()
@@ -384,11 +416,11 @@ impl App {
                     Vec::new()
                 }
                 KeyCode::Enter | KeyCode::Char('y') => {
-                    if *unsafe_count > 0 && !*force {
+                    if !*force && candidates.iter().all(|c| c.kept_because().is_some()) {
                         self.message = Some(Message {
-                            text: format!(
-                                "{unsafe_count} selected worktree(s) may be dirty — press f to toggle force"
-                            ),
+                            text:
+                                "every worktree here has work that would be lost — press f to force"
+                                    .to_string(),
                             error: true,
                         });
                         return Vec::new();
@@ -434,21 +466,21 @@ impl App {
                 }
                 KeyCode::Enter => {
                     let branch = branch.trim().to_string();
-                    if branch.is_empty() {
-                        self.message = Some(Message {
-                            text: "branch name is required".to_string(),
-                            error: true,
-                        });
+                    let problem = if branch.is_empty() {
+                        Some("branch name is required".to_string())
+                    } else if !add::is_valid_branch_name(&branch) {
+                        let hint = add::suggest_branch_name(&branch)
+                            .map(|name| format!("; try '{name}'"))
+                            .unwrap_or_default();
+                        Some(format!("'{branch}' is not a valid branch name{hint}"))
+                    } else {
+                        None
+                    };
+                    if let Some(text) = problem {
+                        self.message = Some(Message { text, error: true });
                         return Vec::new();
                     }
-                    // Empty base = HEAD (the user cleared the prefilled
-                    // default_base on purpose).
-                    let base = base.trim().to_string();
-                    let base = if base.is_empty() {
-                        "HEAD".to_string()
-                    } else {
-                        base
-                    };
+                    let base = Some(base.trim().to_string()).filter(|base| !base.is_empty());
                     self.overlay = Overlay::None;
                     vec![Effect::Create { branch, base }]
                 }
@@ -553,12 +585,16 @@ impl App {
             KeyCode::Char('n') => {
                 self.overlay = Overlay::Create {
                     branch: String::new(),
-                    base: self.default_base.clone().unwrap_or_default(),
+                    base: String::new(),
                     field: CreateField::Branch,
                 };
                 Vec::new()
             }
             KeyCode::Char('d') => {
+                if let Some(text) = self.delete_blocked.clone() {
+                    self.overlay = Overlay::Notice { text };
+                    return Vec::new();
+                }
                 let Some(info) = self.selected().cloned() else {
                     return Vec::new();
                 };
@@ -581,6 +617,10 @@ impl App {
                 Vec::new()
             }
             KeyCode::Char('p') => {
+                if let Some(text) = self.delete_blocked.clone() {
+                    self.overlay = Overlay::Notice { text };
+                    return Vec::new();
+                }
                 if self.status_loading {
                     self.message = Some(Message {
                         text: "wait for status loading to finish before pruning".to_string(),
@@ -608,21 +648,9 @@ impl App {
                         error: false,
                     });
                 } else {
-                    let unsafe_count = candidates
-                        .iter()
-                        .filter(|candidate| {
-                            !candidate.info.is_missing
-                                && candidate
-                                    .info
-                                    .status
-                                    .as_ref()
-                                    .is_none_or(|status| status.dirty)
-                        })
-                        .count();
                     self.overlay = Overlay::ConfirmPrune {
                         candidates,
                         force: false,
-                        unsafe_count,
                     };
                 }
                 Vec::new()
@@ -778,12 +806,21 @@ mod tests {
             behind: Some(0),
             upstream_gone: false,
             merged,
+            new: false,
+            unique_commits: None,
         });
         i
     }
 
+    fn origin_main() -> DefaultBase {
+        DefaultBase {
+            name: "origin/main".to_string(),
+            last_fetch: None,
+        }
+    }
+
     fn app_with(rows: Vec<WorktreeInfo>) -> App {
-        let mut app = App::new(Some("origin/main".to_string()), vec!["main".to_string()]);
+        let mut app = App::new(origin_main(), vec!["main".to_string()]);
         app.update(Msg::RowsLoaded {
             generation: 0,
             rows,
@@ -997,11 +1034,11 @@ mod tests {
 
     #[test]
     fn prune_uses_marked_rows_and_confirms() {
-        let mut app = app_with(vec![
-            info("main", true),
-            with_status(info("feat-a", false), false, false),
-            with_status(info("done", false), false, true),
-        ]);
+        let mut feat = with_status(info("feat-a", false), false, false);
+        feat.head_time = Some(200);
+        let mut done = with_status(info("done", false), false, true);
+        done.head_time = Some(100);
+        let mut app = app_with(vec![info("main", true), feat, done]);
         // Mark feat-a (not merged, would never be auto-selected).
         app.update(key(KeyCode::Char('j')));
         app.update(key(KeyCode::Char(' ')));
@@ -1043,6 +1080,25 @@ mod tests {
     }
 
     #[test]
+    fn deleted_branches_are_remembered_until_exit() {
+        let mut app = app_with(vec![info("main", true)]);
+        let branch = |name: &str| DeletedBranch {
+            branch: name.to_string(),
+            commit: "0123456789abcdef".to_string(),
+        };
+        for name in ["a", "b"] {
+            let fx = app.update(Msg::Pruned(PruneReport {
+                removed: 1,
+                deleted_branches: vec![branch(name)],
+                ..Default::default()
+            }));
+            assert!(matches!(&fx[..], [Effect::LoadRows { .. }]));
+        }
+        assert_eq!(app.deleted_branches, [branch("a"), branch("b")]);
+        assert!(app.message.unwrap().text.contains("quit to see"));
+    }
+
+    #[test]
     fn prune_with_nothing_to_do_shows_message() {
         let mut app = app_with(vec![info("main", true), info("feat", false)]);
         app.update(key(KeyCode::Char('p')));
@@ -1051,24 +1107,23 @@ mod tests {
     }
 
     #[test]
-    fn create_form_prefills_base_and_submits() {
+    fn create_form_leaves_an_empty_base_to_the_shared_core() {
         let mut app = three_row_app();
         app.update(key(KeyCode::Char('n')));
         let Overlay::Create { base, field, .. } = &app.overlay else {
             panic!("expected Create overlay");
         };
-        assert_eq!(base, "origin/main");
+        assert_eq!(base, "");
         assert_eq!(*field, CreateField::Branch);
 
         for c in "fix".chars() {
             app.update(key(KeyCode::Char(c)));
         }
-        // Enter with a branch name submits with the prefilled base.
         let fx = app.update(key(KeyCode::Enter));
         match &fx[..] {
             [Effect::Create { branch, base }] => {
                 assert_eq!(branch, "fix");
-                assert_eq!(base, "origin/main");
+                assert_eq!(*base, None);
             }
             other => panic!("expected Create, got {other:?}"),
         }
@@ -1076,7 +1131,7 @@ mod tests {
     }
 
     #[test]
-    fn create_form_empty_base_means_head_and_empty_branch_refused() {
+    fn create_form_passes_a_typed_base_and_refuses_bad_names() {
         let mut app = three_row_app();
         app.update(key(KeyCode::Char('n')));
         // Submitting without a branch is refused.
@@ -1084,17 +1139,27 @@ mod tests {
         assert!(fx.is_empty());
         assert!(app.message.as_ref().unwrap().error);
 
-        app.update(key(KeyCode::Char('f')));
-        // Tab to base, clear it entirely.
-        app.update(key(KeyCode::Tab));
-        for _ in 0.."origin/main".len() {
+        for c in "f x".chars() {
+            app.update(key(KeyCode::Char(c)));
+        }
+        assert!(app.update(key(KeyCode::Enter)).is_empty());
+        assert!(app.message.as_ref().unwrap().text.contains("try 'f-x'"));
+        assert!(
+            matches!(&app.overlay, Overlay::Create { branch, .. } if branch == "f x"),
+            "a refused name stays in the form"
+        );
+        for _ in 0.." x".len() {
             app.update(key(KeyCode::Backspace));
+        }
+        app.update(key(KeyCode::Tab));
+        for c in "HEAD".chars() {
+            app.update(key(KeyCode::Char(c)));
         }
         let fx = app.update(key(KeyCode::Enter));
         match &fx[..] {
             [Effect::Create { branch, base }] => {
                 assert_eq!(branch, "f");
-                assert_eq!(base, "HEAD");
+                assert_eq!(base.as_deref(), Some("HEAD"));
             }
             other => panic!("expected Create, got {other:?}"),
         }
@@ -1217,15 +1282,10 @@ mod tests {
 
         app.status_loading = false;
         app.update(key(KeyCode::Char('p')));
-        let Overlay::ConfirmPrune {
-            unsafe_count,
-            force,
-            ..
-        } = &app.overlay
-        else {
+        let Overlay::ConfirmPrune { candidates, force } = &app.overlay else {
             panic!("expected prune confirmation");
         };
-        assert_eq!(*unsafe_count, 1);
+        assert!(candidates[0].kept_because().is_some());
         assert!(!force);
         assert!(app.update(key(KeyCode::Enter)).is_empty());
         app.update(key(KeyCode::Char('f')));
@@ -1275,6 +1335,43 @@ mod tests {
             message.contains(crate::platform::FOREIGN_LOCK_REASON),
             "{message}"
         );
+    }
+
+    #[test]
+    fn rows_sort_by_recent_and_reload_keeps_cursor_on_same_path() {
+        let mut old = info("alpha", false);
+        old.head_time = Some(100);
+        let mut recent = info("zeta", false);
+        recent.head_time = Some(300);
+        let mut unknown = info("beta", false);
+        unknown.head_time = None;
+        let main = info("main", true);
+
+        let mut app = app_with(vec![
+            old.clone(),
+            unknown.clone(),
+            main.clone(),
+            recent.clone(),
+        ]);
+        let names: Vec<&str> = app.rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["main", "zeta", "alpha", "beta"]);
+
+        // Move to alpha (index 2).
+        app.update(key(KeyCode::Char('j')));
+        app.update(key(KeyCode::Char('j')));
+        assert_eq!(app.selected().unwrap().name, "alpha");
+
+        // Reload with alpha now more recent than zeta: cursor stays on alpha.
+        old.head_time = Some(400);
+        app.update(Msg::RowsLoaded {
+            generation: 0,
+            rows: vec![main, recent, unknown, old],
+            with_status: true,
+        });
+        let names: Vec<&str> = app.rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["main", "alpha", "zeta", "beta"]);
+        assert_eq!(app.cursor, 1);
+        assert_eq!(app.selected().unwrap().path, wt_path("alpha"));
     }
 
     #[test]

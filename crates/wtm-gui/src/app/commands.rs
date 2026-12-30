@@ -21,7 +21,15 @@ impl WtmApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.detail_panel_visible = !self.detail_panel_visible;
+        // Judged by what is on screen: a panel the width hid must open on the
+        // first press, not count as open already.
+        let width = f32::from(window.viewport_size().width);
+        self.detail_panel_visible = !layout::detail_panel_should_show(
+            width,
+            self.detail_tab,
+            self.detail_panel_visible,
+            self.detail_panel_narrow_override,
+        );
         self.prefs.detail_panel_visible = self.detail_panel_visible;
         // An explicit reopen while the window is too narrow for the panel
         // to fit on its own (`layout::DETAIL_PANEL_BREAKPOINT`) is the one
@@ -32,8 +40,8 @@ impl WtmApp {
         // override once the panel is hidden by an explicit user choice, and
         // leaving it set would let a *later* reopen at a wide width (which
         // needs no override at all) carry a stale one for no reason.
-        self.detail_panel_narrow_override = self.detail_panel_visible
-            && f32::from(window.viewport_size().width) < layout::DETAIL_PANEL_BREAKPOINT;
+        self.detail_panel_narrow_override =
+            self.detail_panel_visible && width < layout::DETAIL_PANEL_BREAKPOINT;
         self.save_prefs();
         if self.detail_panel_visible {
             self.ensure_visible_panel_loaded(cx);
@@ -49,9 +57,7 @@ impl WtmApp {
     /// write failure is surfaced: a papercut worth telling the user about,
     /// never a reason to interrupt what they were doing.
     pub(super) fn save_prefs(&mut self) {
-        self.prefs_save_gen.fetch_add(1, Ordering::AcqRel);
-        let _guard = PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(e) = prefs::save(&self.prefs) {
+        if let Err(e) = save_prefs_sync(&self.prefs) {
             self.set_status(format!("could not save preferences: {e}"), true);
         }
     }
@@ -126,10 +132,10 @@ impl WtmApp {
     // Settings sheet
     // -------------------------------------------------------------
 
-    pub(super) fn on_open_settings(
+    pub(crate) fn on_open_settings(
         &mut self,
         _: &OpenSettings,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.overlay_open() {
@@ -137,7 +143,19 @@ impl WtmApp {
         }
         self.settings_config_paths = settings::ConfigPathsStatus::probe(self.active.as_ref());
         self.settings_open = true;
+        self.refresh_editors(window, cx);
         cx.notify();
+        cx.spawn(async move |this, cx| {
+            let newer = cx
+                .background_spawn(async { wtm::update::refresh_blocking() })
+                .await;
+            this.update(cx, |this, cx| {
+                this.newer_version = newer;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     // -------------------------------------------------------------
@@ -159,7 +177,14 @@ impl WtmApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.overlay_open() || self.fetching {
+        if !self.overlay_open() {
+            self.fetch_active(cx);
+        }
+    }
+
+    /// The fetch itself, also behind the create form's Fetch button.
+    pub(super) fn fetch_active(&mut self, cx: &mut Context<Self>) {
+        if self.fetching {
             // `self.fetching` is the real guard: every trigger for this
             // action funnels through this one method, so checking it here
             // — not just disabling the toolbar button's appearance — is
@@ -181,7 +206,9 @@ impl WtmApp {
                 .background_spawn(async move {
                     let outcome = data::fetch(&repo, None);
                     let meta = if outcome.is_ok() {
-                        Some(data::refresh_repo_metadata(&repo))
+                        let (default_base, remote_urls) = data::refresh_repo_metadata(&repo);
+                        let default_base_label = data::default_base_label(&repo.ctx, &repo.config);
+                        Some((default_base, default_base_label, remote_urls))
                     } else {
                         None
                     };
@@ -189,15 +216,16 @@ impl WtmApp {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                if let (Some((default_base, remote_urls)), Some(active)) =
+                if let (Some((default_base, default_base_label, remote_urls)), Some(active)) =
                     (refreshed_meta, this.active.as_mut())
                 {
                     if active.path() == repo_path {
                         active.default_base = default_base;
+                        active.default_base_label = default_base_label;
                         active.remote_urls = remote_urls;
                     }
                 }
-                this.apply_fetch_result(outcome, cx)
+                this.apply_fetch_result(&repo_path, outcome, cx)
             })
             .ok();
         })
@@ -211,12 +239,21 @@ impl WtmApp {
     /// doc comment) — a failed fetch never reloads on this path, but the
     /// same guarantee also protects the error from being wiped by anything
     /// else that reloads afterward (a manual ⌘R, the filesystem watcher).
-    fn apply_fetch_result(
+    pub(super) fn apply_fetch_result(
         &mut self,
+        repo_path: &Path,
         result: Result<data::FetchOutcome, String>,
         cx: &mut Context<Self>,
     ) {
         self.fetching = false;
+        let same_repo = self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.path() == repo_path);
+        if !same_repo {
+            cx.notify();
+            return;
+        }
         match result {
             Ok(outcome) => {
                 let message = if outcome.updated_refs > 0 {
@@ -230,9 +267,14 @@ impl WtmApp {
                     format!("fetched {} · already up to date", outcome.remote)
                 };
                 self.set_info(message, cx);
+                self.load_create_dialog_refs(cx);
                 self.reload(cx);
             }
-            Err(e) => self.set_error(format!("fetch failed: {e}"), cx),
+            Err(e) => {
+                let message = format!("fetch failed: {e}");
+                self.set_create_error(Some(message.clone()), cx);
+                self.set_error(message, cx);
+            }
         }
         cx.notify();
     }
@@ -424,7 +466,7 @@ impl WtmApp {
     ) {
         let info = self.rows.iter().find(|row| row.path == path).cloned();
         match id {
-            "open-editor" => self.open_path_in_editor(path.to_path_buf(), cx),
+            "open-editor" => self.open_path_in_editor(path.to_path_buf(), window, cx),
             "run-command" => {
                 if let Some(info) = info {
                     self.open_run_command_dialog(info, window, cx);
@@ -630,6 +672,9 @@ impl WtmApp {
     /// host. A no-op with nothing selected, matching every other
     /// single-target action's guard in this file.
     pub(super) fn open_remote_selected(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay_open() {
+            return;
+        }
         let Some(info) = self.selected_row().cloned() else {
             return;
         };
@@ -671,36 +716,16 @@ impl WtmApp {
         .detach();
     }
 
-    pub(super) fn open_row_in_editor(&mut self, row_ix: usize, cx: &mut Context<Self>) {
+    pub(super) fn open_row_in_editor(
+        &mut self,
+        row_ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(path) = self.rows.get(row_ix).map(|info| info.path.clone()) else {
             return;
         };
-        self.open_path_in_editor(path, cx);
-    }
-
-    /// Open `path` in the configured editor. Shared by "open selected row"
-    /// and the create dialog's "Open in Editor" button — the latter can't
-    /// go through `open_row_in_editor` because the new worktree isn't in
-    /// `self.rows` yet the moment creation finishes; `reload` hasn't landed.
-    pub(super) fn open_path_in_editor(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let Some(repo) = self.active.clone() else {
-            return;
-        };
-
-        cx.spawn(async move |this, cx| {
-            let outcome = cx
-                .background_spawn({
-                    let path = path.clone();
-                    async move { data::open_in_editor(&repo, &path) }
-                })
-                .await;
-            this.update(cx, |this, cx| match outcome {
-                Ok(()) => this.set_info(format!("opened {}", path.display()), cx),
-                Err(e) => this.set_error(format!("open failed: {e}"), cx),
-            })
-            .ok();
-        })
-        .detach();
+        self.open_path_in_editor(path, window, cx);
     }
 
     pub(super) fn on_reload(&mut self, _: &Reload, _window: &mut Window, cx: &mut Context<Self>) {
@@ -714,7 +739,7 @@ impl WtmApp {
     pub(super) fn on_open_selected(
         &mut self,
         _: &OpenSelected,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // A dialog's own Enter binding (submit the form, or nothing for
@@ -724,17 +749,26 @@ impl WtmApp {
             return;
         }
         if let Some(row_ix) = self.selected {
-            self.open_row_in_editor(row_ix, cx);
+            self.open_row_in_editor(row_ix, window, cx);
         }
     }
 
     pub(super) fn on_toggle_sidebar(
         &mut self,
         _: &ToggleSidebar,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.sidebar_visible = !self.sidebar_visible;
+        if self.panes(window).sidebar {
+            self.sidebar_visible = false;
+        } else {
+            self.sidebar_visible = true;
+            if !self.panes(window).sidebar {
+                // Files or Changes took the sidebar's room. Leaving that tab is
+                // what brings it back.
+                self.detail_tab = DetailTab::Details;
+            }
+        }
         self.prefs.sidebar_visible = self.sidebar_visible;
         self.save_prefs();
         if self.detail_panel_visible {
@@ -750,6 +784,7 @@ impl WtmApp {
     /// never orphans an in-flight listing for the currently active repo, and
     /// a background watcher/⌘R reload never silently drops the user's click.
     pub(super) fn select_repo(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.stop_looking();
         if self.active.as_ref().is_some_and(|r| r.path() == path) {
             self.open_generation += 1;
             return;
@@ -892,88 +927,6 @@ impl WtmApp {
             },
             cx,
         );
-    }
-
-    // -------------------------------------------------------------
-    // Add repository
-    // -------------------------------------------------------------
-
-    /// Open a native folder picker and add whatever repository the user
-    /// chooses — the mouse-driven answer to "how do I add more repos (no
-    /// plus button)?": the sidebar's `+` button, its empty state, the
-    /// `⌘⇧O` binding, and the empty-space context menu's "Add
-    /// Repository…" all funnel through this one handler.
-    pub(super) fn on_add_repository(
-        &mut self,
-        _: &AddRepository,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.overlay_open() {
-            return;
-        }
-        let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Add".into()),
-        });
-        cx.spawn(async move |this, cx| {
-            // Three ways this resolves to "nothing to do": the oneshot
-            // channel was dropped (outer `Err`), the platform call itself
-            // failed (inner `Err`), or the user cancelled the picker
-            // (`Ok(None)`) — none of them are errors worth a status
-            // message, they are all just "never mind".
-            let Ok(Ok(Some(paths))) = paths.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-            this.update(cx, |this, cx| this.finish_add_repository(path, cx))
-                .ok();
-        })
-        .detach();
-    }
-
-    /// Resolve `path` to its repository and add it. `activate_repo` already
-    /// records the repository in the registry (`wtm::registry::remember`,
-    /// called from `begin_activate_repo`) and selects it — exactly the "add
-    /// to the registry, then select it" this affordance promises, reusing
-    /// the same path a sidebar click already takes rather than duplicating
-    /// its registry bookkeeping here.
-    ///
-    /// `pub(super)` (rather than private) so `integration_tests` can call it
-    /// directly: gpui 0.2.2's `TestAppContext` has no way to simulate the
-    /// platform's `prompt_for_paths` (unlike `prompt_for_new_path`, which
-    /// `simulate_new_path_selection` drives — see that test module's doc
-    /// comment on `add_repository_resolves_and_activates_chosen_directory`
-    /// for the full explanation), so this is the testable core of "Add
-    /// Repository" reached directly, skipping only the picker itself.
-    pub(super) fn finish_add_repository(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        self.open_generation += 1;
-        let open_gen = self.open_generation;
-        cx.spawn(async move |this, cx| {
-            let open_path = path.clone();
-            let result = cx
-                .background_spawn(async move { data::open_repo(&open_path) })
-                .await;
-            this.update(cx, |this, cx| {
-                if this.open_generation != open_gen {
-                    return;
-                }
-                match result {
-                    Ok(repo) => this.activate_repo(repo, cx),
-                    Err(e) => this.set_error(
-                        format!("{} is not a git repository: {e}", path.display()),
-                        cx,
-                    ),
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
     }
 }
 

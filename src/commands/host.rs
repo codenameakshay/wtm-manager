@@ -58,10 +58,18 @@ fn add(name: &str, destination: &str, roots: Vec<String>, global: &GlobalArgs) -
     if !global.quiet {
         warn_about_locally_expanded_roots(&host.roots);
     }
-    let (name, destination) = (host.name.clone(), host.destination.clone());
-    remote::upsert_host(host)?;
+    remote::upsert_host(host.clone())?;
+    let (name, destination) = (&host.name, &host.destination);
     if !global.quiet {
-        eprintln!("saved host {name} ({destination})");
+        eprintln!("saved host {name} ({destination}), connecting…");
+    }
+    match remote::check(&host) {
+        Ok(()) if global.quiet => {}
+        Ok(()) => eprintln!("connected; list its worktrees with `wtm host scan {name}`"),
+        // Saved on purpose: the machine may be off, or need a key first.
+        Err(e) => eprintln!(
+            "warning: {name} is saved, but wtm can't use it yet\n{e}\nTest it again with `wtm host scan {name}`."
+        ),
     }
     Ok(())
 }
@@ -124,6 +132,15 @@ fn scan(name: &str, json: bool, no_size: bool, global: &GlobalArgs) -> Result<()
     let with_sizes = !no_size;
     let mut repos = remote::scan(&host, with_sizes)?;
     remote::sort_by_size(&mut repos);
+
+    if !global.quiet {
+        for message in repos
+            .iter()
+            .filter_map(|r| r.protected_branches.as_ref().err())
+        {
+            eprintln!("warning: {message}");
+        }
+    }
 
     if json {
         output::print_json(&repos);
@@ -248,6 +265,9 @@ fn status_summary(w: &RemoteWorktree) -> String {
         if status.merged {
             labels.push("merged".to_string());
         }
+        if status.new {
+            labels.push("new".to_string());
+        }
     }
     if labels.is_empty() {
         if info.status.is_some() {
@@ -327,13 +347,13 @@ fn prune(
 
     let mut plan: Vec<(&RemoteRepo, Vec<PruneCandidate>, Vec<PruneCandidate>)> = Vec::new();
     for repo in &repos_all {
-        let candidates = remote::prune_candidates(repo, merged, gone, detached);
+        let candidates = remote::prune_candidates(repo, merged, gone, detached)?;
         let (kept, skipped) = if force {
             (candidates, Vec::new())
         } else {
             candidates
                 .into_iter()
-                .partition(|c| !c.info.status.as_ref().is_some_and(|s| s.dirty))
+                .partition(|c| c.kept_because().is_none())
         };
         plan.push((repo, kept, skipped));
     }
@@ -413,9 +433,10 @@ fn prune(
                 }
                 for c in skipped {
                     println!(
-                        "  skip {} ({}): uncommitted changes (use --force)",
+                        "  skip {} ({}): {} (use --force)",
                         c.info.display_name(),
-                        c.info.path.display()
+                        c.info.path.display(),
+                        c.kept_because().unwrap_or_default()
                     );
                 }
             }

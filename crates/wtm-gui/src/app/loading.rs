@@ -108,11 +108,28 @@ impl WtmApp {
         self.reload(cx);
     }
 
+    /// Drop every modal overlay (except the context menu, which callers
+    /// manage directly) so switching repositories or hosts never leaves a
+    /// dialog prepared for the previous project on top of the new one.
+    pub(super) fn clear_overlays(&mut self) {
+        self.dialog = None;
+        self.bulk_remove = None;
+        self.run_command = None;
+        self.palette = None;
+        self.host_dialog = None;
+        self.editor_prompt = None;
+        if self.settings_open {
+            self.settings_open = false;
+            self.settings_config_paths = settings::ConfigPathsStatus::default();
+            self.save_prefs();
+        }
+    }
+
     /// The bookkeeping every activation needs regardless of how its listing
     /// gets loaded: record the repo in the registry, drop state that
     /// referenced the previous one, and reset the row set.
     pub(super) fn begin_activate_repo(&mut self, repo: OpenRepo, cx: &mut Context<Self>) {
-        self.dialog = None;
+        self.clear_overlays();
         // Preserve a sidebar right-click menu opened for the very repository
         // being activated asynchronously (see `commands::open_repo_context_menu`).
         let keep_repo_menu = matches!(
@@ -124,7 +141,6 @@ impl WtmApp {
             self.context_menu_target = None;
         }
         self.host = None;
-        self.host_dialog = None;
         // Update the sidebar list and `last_repo` synchronously in memory so
         // frame 1 (and tests) see the new repository immediately without
         // blocking the UI thread on two atomic JSON temp-write+renames and
@@ -148,10 +164,12 @@ impl WtmApp {
         self.repos = sidebar_sorted(std::mem::take(&mut self.repos));
         self.missing_repos.remove(&repo_path);
         self.prefs.last_repo = Some(repo_path.clone());
+        if !repo.config.problems.is_empty() {
+            self.show_config_problems(&repo);
+        }
 
         let forgotten_gen = forgotten_gen_for(&repo_path);
-        let save_gen = self.prefs_save_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        let prefs_save_gen = Arc::clone(&self.prefs_save_gen);
+        let save_gen = PREFS_SAVE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
         let prefs_snapshot = self.prefs.clone();
         cx.spawn(async move |this, cx| {
             let (reg_res, prefs_res) = cx
@@ -162,7 +180,7 @@ impl WtmApp {
                     } else {
                         Ok(())
                     };
-                    let prefs_res = if prefs_save_gen.load(Ordering::Acquire) == save_gen {
+                    let prefs_res = if PREFS_SAVE_GEN.load(Ordering::Acquire) == save_gen {
                         prefs::save(&prefs_snapshot)
                     } else {
                         Ok(())
@@ -191,6 +209,8 @@ impl WtmApp {
         self.activity.clear();
         self.on_rows_changed(cx);
         self.selected = None;
+        self.multi_selected.clear();
+        self.pending_select = None;
         self.last_reload_at = None;
         self.single_refresh_tasks.clear();
         self.detail_cache.clear();
@@ -201,6 +221,9 @@ impl WtmApp {
     /// Close the active repository: its rows, selection, and detail data no
     /// longer describe anything on screen.
     pub(super) fn clear_active_repo(&mut self, cx: &mut Context<Self>) {
+        self.clear_overlays();
+        self.context_menu.close();
+        self.context_menu_target = None;
         self.active = None;
         self.rows.clear();
         self.activity.clear();
@@ -228,6 +251,21 @@ impl WtmApp {
                 self.reload_impl(false, cx);
             }
             Err(_) => self.reload(cx),
+        }
+    }
+
+    /// Say which config entry is being skipped, or clear that message once
+    /// the file is fixed.
+    fn show_config_problems(&mut self, repo: &OpenRepo) {
+        match repo.config.problems.first() {
+            Some(problem) => self.set_status(
+                format!(
+                    "ignored a setting in {} (details in Settings)",
+                    problem.place()
+                ),
+                true,
+            ),
+            None => self.status = None,
         }
     }
 
@@ -268,16 +306,29 @@ impl WtmApp {
             }
 
             let repo_path = repo.path().to_path_buf();
-            let (full, (default_base, remote_urls)) = cx
-                .background_spawn(async move { data::list_worktrees_refreshing_metadata(&repo) })
+            let (config, default_base_label, (full, (default_base, remote_urls))) = cx
+                .background_spawn(async move {
+                    let repo = repo.reread_config();
+                    let label = data::default_base_label(&repo.ctx, &repo.config);
+                    let listing = data::list_worktrees_refreshing_metadata(&repo);
+                    (repo.config, label, listing)
+                })
                 .await;
             this.update(cx, |this, cx| {
                 if generation == this.generation {
+                    let mut reworded = None;
                     if let Some(active) = this.active.as_mut() {
                         if active.path() == repo_path {
                             active.default_base = default_base;
+                            active.default_base_label = default_base_label;
                             active.remote_urls = remote_urls;
+                            let changed = active.config.problems != config.problems;
+                            active.config = config;
+                            reworded = changed.then(|| active.clone());
                         }
+                    }
+                    if let Some(repo) = reworded {
+                        this.show_config_problems(&repo);
                     }
                 }
                 this.apply_rows(generation, full, true, cx);
@@ -368,7 +419,7 @@ impl WtmApp {
                         self.context_menu_target = None;
                     }
                 }
-                if with_status && self.status.as_ref().is_some_and(|s| !s.error) {
+                if with_status && self.status.as_ref().is_some_and(|s| !s.error && !s.keep) {
                     self.status = None;
                 }
             }

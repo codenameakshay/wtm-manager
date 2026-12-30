@@ -47,10 +47,7 @@ impl AppLauncher {
             #[cfg(target_os = "macos")]
             AppLauncher::Bundle(path) => {
                 let mut c = Command::new("open");
-                c.arg("-a").arg(path);
-                if let Some(repo) = repo {
-                    c.arg("--args").arg(repo);
-                }
+                c.args(open_arguments(path, repo));
                 c
             }
             AppLauncher::Binary(path) => {
@@ -96,6 +93,25 @@ impl AppLauncher {
         }
         Ok(())
     }
+}
+
+/// Arguments for `open`. `--args` only reaches an app that is starting, so
+/// the repository also goes in as a document, which macOS delivers to a
+/// running app too. App versions before 0.13 read only `--args`.
+///
+/// `open` refuses to do anything when a document does not exist, so a folder
+/// that is gone goes in `--args` alone and the app itself reports it.
+#[cfg(target_os = "macos")]
+fn open_arguments(bundle: &Path, repo: Option<&Path>) -> Vec<std::ffi::OsString> {
+    let mut args = vec!["-a".into(), bundle.into()];
+    if let Some(repo) = repo {
+        if repo.is_dir() {
+            args.push(repo.into());
+        }
+        args.push("--args".into());
+        args.push(repo.into());
+    }
+    args
 }
 
 /// Find the installed desktop app, if there is one.
@@ -160,7 +176,10 @@ pub fn try_launch(global: &GlobalArgs) -> Result<bool> {
     // is not a repository is not fatal — the app opens on its sidebar.
     let repo = match crate::repo::discover(global.repo.as_deref()) {
         Ok(ctx) => Some(ctx.main_root),
-        Err(_) => global.repo.clone(),
+        Err(_) => match &global.repo {
+            Some(path) => Some(std::path::absolute(path)?),
+            None => None,
+        },
     };
 
     launcher.launch(repo.as_deref())?;
@@ -228,6 +247,28 @@ mod tests {
         std::fs::create_dir(&bundle).unwrap();
 
         assert_eq!(classify(&bundle), Some(AppLauncher::Bundle(bundle)));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_running_bundle_is_sent_the_repository_as_a_document() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle = Path::new("/Apps/WTM.app");
+        let gone = tmp.path().join("gone");
+
+        assert_eq!(open_arguments(bundle, None), ["-a", "/Apps/WTM.app"]);
+        assert_eq!(
+            open_arguments(bundle, Some(tmp.path()))[2..],
+            [
+                tmp.path().as_os_str(),
+                "--args".as_ref(),
+                tmp.path().as_os_str()
+            ]
+        );
+        assert_eq!(
+            open_arguments(bundle, Some(&gone))[2..],
+            ["--args".as_ref(), gone.as_os_str()]
+        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! `wtm open` — open a worktree in the editor, or run a command inside it.
 
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Child, Stdio};
 
 use crate::cli::{GlobalArgs, OpenArgs};
 use crate::config::Config;
@@ -42,28 +42,34 @@ fn run_command_in(cmd: &str, worktree: &Path) -> Result<()> {
     }
 }
 
-/// Launch the editor on `path` without waiting for it to exit.
-///
-/// Editor resolution order: config `editor` > `$VISUAL` > `$EDITOR`. The
-/// editor value may contain arguments, so it runs through `sh -c` with the
-/// path passed safely as `$0`.
-pub fn spawn_editor(config: &Config, path: &Path) -> Result<()> {
-    crate::platform::ensure_local(path)?;
-    let editor = config
-        .editor
-        .clone()
-        .or_else(|| env_nonempty("VISUAL"))
-        .or_else(|| env_nonempty("EDITOR"))
-        .ok_or_else(|| {
-            Error::Config(
-                "no editor configured (set `editor` in your wtm config, or export $VISUAL/$EDITOR)"
-                    .to_string(),
-            )
-        })?;
-    #[cfg(windows)]
-    let editor = shell_editor_command(&editor);
+/// The configured editor command and where it comes from: config `editor` >
+/// `$VISUAL` > `$EDITOR`.
+pub fn configured_editor(config: &Config) -> Option<(String, &'static str)> {
+    let config_editor = config.editor.clone().map(|e| (e, "the wtm config"));
+    config_editor
+        .or_else(|| env_nonempty("VISUAL").map(|e| (e, "$VISUAL")))
+        .or_else(|| env_nonempty("EDITOR").map(|e| (e, "$EDITOR")))
+}
 
-    let program = first_shell_word(&editor).ok_or_else(|| {
+/// Launch the [`configured_editor`] on `path` without waiting for it to exit.
+pub fn spawn_editor(config: &Config, path: &Path) -> Result<()> {
+    let (editor, _) = configured_editor(config).ok_or_else(|| {
+        Error::Config(
+            "no editor configured (set `editor` in your wtm config, or export $VISUAL/$EDITOR)"
+                .to_string(),
+        )
+    })?;
+    launch_editor(&editor, path).map(drop)
+}
+
+/// Start the `editor` command on `path`. The command may contain arguments, so
+/// it runs through `sh -c` with the path passed safely as `$0`.
+pub fn launch_editor(editor: &str, path: &Path) -> Result<Child> {
+    crate::platform::ensure_local(path)?;
+    #[cfg(windows)]
+    let editor = &shell_editor_command(editor);
+
+    let program = first_shell_word(editor).ok_or_else(|| {
         Error::Config("editor command is empty or has invalid quoting".to_string())
     })?;
     // Literal commands can be checked without running them. Rich shell forms
@@ -77,15 +83,14 @@ pub fn spawn_editor(config: &Config, path: &Path) -> Result<()> {
 
     // `sh -c '<editor> "$0"' <path>` keeps paths with spaces intact without
     // hand-rolled quoting.
-    crate::platform::shell()
+    Ok(crate::platform::shell()
         .arg("-c")
         .arg(format!("{editor} \"$0\""))
         .arg(path)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
-        .spawn()?;
-    Ok(())
+        .spawn()?)
 }
 
 /// Windows editor settings are often native paths, unquoted and with
@@ -147,7 +152,7 @@ fn preflight_program_available(program: &str) -> Result<bool> {
         return Ok(is_executable_file(Path::new(program)));
     }
 
-    let Some(path_var) = std::env::var_os("PATH") else {
+    let Some(path_var) = crate::shell_env::var("PATH") else {
         return preflight_via_shell(program);
     };
 
@@ -255,10 +260,18 @@ fn is_literal_program(program: &str) -> bool {
     !assignment && !program.starts_with('~') && !program.contains('$') && !program.contains('`')
 }
 
+/// Extract the executable token from an editor command, normalizing native
+/// Windows drive paths first.
+pub fn editor_program(editor: &str) -> Option<String> {
+    #[cfg(windows)]
+    let editor = &shell_editor_command(editor);
+    first_shell_word(editor)
+}
+
 /// Extract the executable token without executing shell expansions. This
 /// covers ordinary commands and quoted executable paths while keeping the
 /// availability check side-effect free.
-fn first_shell_word(command: &str) -> Option<String> {
+pub fn first_shell_word(command: &str) -> Option<String> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Quote {
         None,
@@ -324,7 +337,8 @@ fn first_shell_word(command: &str) -> Option<String> {
 
 /// A non-empty environment variable, if set.
 fn env_nonempty(key: &str) -> Option<String> {
-    std::env::var(key).ok().filter(|v| !v.trim().is_empty())
+    let value = crate::shell_env::var(key)?.into_string().ok()?;
+    Some(value).filter(|v| !v.trim().is_empty())
 }
 
 #[cfg(test)]

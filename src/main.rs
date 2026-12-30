@@ -7,10 +7,12 @@ use std::ffi::OsString;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 
+use clap::error::{ContextKind, ContextValue};
 use clap::Parser;
 use owo_colors::OwoColorize;
 
 use wtm::cli::{Cli, Command, GlobalArgs, ListArgs, PathArgs, SwitchArgs};
+use wtm::error::Error;
 use wtm::output::{self, ColorMode};
 
 enum FastPath {
@@ -28,11 +30,11 @@ fn main() {
             return;
         }
         Some(FastPath::Cli(cli)) => cli,
-        None => Cli::parse_from(args),
+        None => Cli::try_parse_from(&args).unwrap_or_else(|err| without_delete_tips(err).exit()),
     };
 
     if let Err(err) = wtm::commands::dispatch(&cli) {
-        if matches!(err, wtm::error::Error::Cancelled) {
+        if matches!(err, Error::Cancelled) {
             return;
         }
         let message = format!("error: {err}");
@@ -42,7 +44,63 @@ fn main() {
         } else {
             eprintln!("{message}");
         }
+        if let Some(hint) = hint(&err, &cli) {
+            eprintln!("hint: {hint}");
+        }
         std::process::exit(1);
+    }
+
+    if !matches!(
+        cli.command,
+        Some(Command::Upgrade | Command::Init(_) | Command::Completions(_))
+    ) {
+        wtm::update::after_command(&args, cli.global.quiet);
+    }
+}
+
+/// Drop the commands that delete worktrees from clap's "similar subcommand"
+/// tips. Clap compares spelling only, so `wtm upgrade` would suggest `prune`.
+fn without_delete_tips(mut err: clap::Error) -> clap::Error {
+    const DELETES: [&str; 4] = ["remove", "rm", "prune", "clean"];
+    let names = match err.remove(ContextKind::SuggestedSubcommand) {
+        Some(ContextValue::String(name)) => vec![name],
+        Some(ContextValue::Strings(names)) => names,
+        _ => return err,
+    };
+    let names: Vec<String> = names
+        .into_iter()
+        .filter(|name| !DELETES.contains(&name.as_str()))
+        .collect();
+    if names.is_empty() {
+        // Clap prints an empty line for this list even when nothing is in it.
+        if matches!(err.get(ContextKind::Suggested), Some(ContextValue::StyledStrs(tips)) if tips.is_empty())
+        {
+            err.remove(ContextKind::Suggested);
+        }
+    } else {
+        err.insert(
+            ContextKind::SuggestedSubcommand,
+            ContextValue::Strings(names),
+        );
+    }
+    err
+}
+
+/// The next step to show under `err`, when there is a useful one.
+fn hint(err: &Error, cli: &Cli) -> Option<String> {
+    match err {
+        Error::RepoNotFound(_) if cli.global.repo.is_some() => {
+            Some("`-C` needs a folder inside a git repository, like `-C ~/code/my-app`".into())
+        }
+        Error::RepoNotFound(_) => {
+            Some("go to a project first, like `cd ~/code/my-app`, then run `wtm` again".into())
+        }
+        Error::BranchWithoutWorktree(branch)
+            if !matches!(cli.command, Some(Command::Remove(_))) =>
+        {
+            Some(format!("create its worktree with `wtm add {branch} --cd`"))
+        }
+        _ => None,
     }
 }
 

@@ -219,6 +219,15 @@ impl TestRepo {
         self.git(worktree, &["commit", "-m", &format!("add {name}")]);
     }
 
+    /// Commit on the branch checked out at `worktree` and merge it into `main`.
+    /// Without a commit of its own a branch is new, not merged.
+    pub fn commit_and_merge(&self, worktree: &Path) {
+        let branch = self.git(worktree, &["branch", "--show-current"]);
+        let branch = branch.trim();
+        self.commit_file_in(worktree, &format!("{branch}.txt"), "work\n");
+        self.git(self.root(), &["merge", "--no-ff", "-m", "merge", branch]);
+    }
+
     /// Raw `git worktree add -b <branch> <path>` — deliberately NOT via wtm,
     /// to exercise registry-based detection.
     pub fn add_worktree_raw(&self, branch: &str, path: &Path) {
@@ -336,4 +345,99 @@ pub fn write_fake_ssh(base: &Path) -> PathBuf {
     let path = base.join("fake-ssh");
     write_executable_script(&path, "#!/bin/sh\nexec sh -s\n");
     path
+}
+
+/// Open a `(master, slave)` PTY pair with `FD_CLOEXEC` set on both descriptors,
+/// so commands that other tests start at the same time do not keep them open.
+#[cfg(unix)]
+pub fn open_pty(rows: u16, cols: u16) -> (fs::File, std::os::fd::OwnedFd) {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let (mut main_fd, mut child_fd) = (0, 0);
+    let mut size = libc::winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: openpty fills both descriptors; each gets one owner immediately
+    // and FD_CLOEXEC prevents leaking either descriptor across exec.
+    unsafe {
+        let opened = libc::openpty(
+            &mut main_fd,
+            &mut child_fd,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &raw mut size,
+        );
+        assert_eq!(opened, 0, "openpty: {}", std::io::Error::last_os_error());
+        let master = fs::File::from_raw_fd(main_fd);
+        let slave = OwnedFd::from_raw_fd(child_fd);
+        for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
+            assert_eq!(
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC),
+                0,
+                "F_SETFD(FD_CLOEXEC): {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        (master, slave)
+    }
+}
+
+/// Result of one bounded read from a PTY master descriptor.
+#[cfg(unix)]
+pub enum PtyRead {
+    Data(usize),
+    Eof,
+    Timeout,
+}
+
+/// Wait up to `deadline` and read one chunk from `master`.
+///
+/// Retries `EINTR` and treats both `Ok(0)` (macOS/BSD) and `EIO` (Linux once
+/// the last slave descriptor closes) as [`PtyRead::Eof`].
+#[cfg(unix)]
+pub fn read_pty_chunk(
+    master: &mut fs::File,
+    buf: &mut [u8],
+    deadline: std::time::Instant,
+) -> PtyRead {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            return PtyRead::Timeout;
+        };
+        if remaining.is_zero() {
+            return PtyRead::Timeout;
+        }
+        let timeout_ms = remaining.as_millis().clamp(1, libc::c_int::MAX as u128) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd: master.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to one valid `pollfd`.
+        let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if ready < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            panic!("poll pty master: {err}");
+        }
+        if ready == 0 {
+            return PtyRead::Timeout;
+        }
+        match master.read(buf) {
+            Ok(0) => return PtyRead::Eof,
+            Ok(n) => return PtyRead::Data(n),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            // Linux reports EIO once every copy of the slave is closed.
+            Err(err) if err.raw_os_error() == Some(libc::EIO) => return PtyRead::Eof,
+            Err(err) => panic!("read pty master: {err}"),
+        }
+    }
 }

@@ -13,12 +13,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 
-use wtm::commands::{add, open, prune, remove};
+use wtm::commands::add::{self, Created, DefaultBase};
+use wtm::commands::{prune, remove};
 use wtm::config::{self, Config};
-use wtm::gitcmd;
 use wtm::model::{WorktreeInfo, WorktreeStatus};
 use wtm::repo::{self, RepoContext};
-use wtm::setup::SetupEvent;
+use wtm::setup::{self, EnvCopy, SetupEvent};
 use wtm::worktree::{self, CommitLine, ListOptions, WorktreeDetails};
 
 /// Cached remote URL templates resolved once when opening a repository so
@@ -92,6 +92,8 @@ pub struct OpenRepo {
     /// Resolved default base for merged detection (configured `default_base`,
     /// or `origin/HEAD` / `origin/main` / `origin/master` if present).
     pub default_base: Option<String>,
+    /// The base new branches start from, as Settings shows it.
+    pub default_base_label: String,
     /// Cached remote base URLs and branch->remote mappings.
     pub remote_urls: RemoteUrlCache,
 }
@@ -107,10 +109,12 @@ impl OpenRepo {
             ),
             Err(_) => (config.default_base.clone(), RemoteUrlCache::default()),
         };
+        let default_base_label = default_base_label(&ctx, &config);
         Self {
             ctx,
             config,
             default_base,
+            default_base_label,
             remote_urls,
         }
     }
@@ -123,6 +127,27 @@ impl OpenRepo {
     /// Absolute path of the main working tree.
     pub fn path(&self) -> &Path {
         &self.ctx.main_root
+    }
+
+    /// Every removal asks this first: `Err` when a config entry that wtm had
+    /// to skip may have held the protected branches.
+    pub fn require_protected_branches(&self) -> Result<(), String> {
+        match self.config.hides_protected_branches() {
+            None => Ok(()),
+            Some(problem) => Err(format!(
+                "nothing deleted: can't tell which branches are protected. Fix {} (details in Settings)",
+                problem.place()
+            )),
+        }
+    }
+
+    /// The same repository with its config as it is on disk now. A dialog can
+    /// stay open while the file changes.
+    pub fn reread_config(&self) -> Self {
+        Self {
+            config: config::load(&self.ctx),
+            ..self.clone()
+        }
     }
 
     /// Pure in-memory browsable remote URL for `branch`.
@@ -138,8 +163,16 @@ impl OpenRepo {
 /// the registry keys on.
 pub fn open_repo(path: &Path) -> Result<OpenRepo, String> {
     let ctx = repo::discover(Some(path)).map_err(|e| e.to_string())?;
-    let config = config::load(&ctx.main_root).map_err(|e| e.to_string())?;
+    let config = config::load(&ctx);
     Ok(OpenRepo::from_ctx_and_config(ctx, config))
+}
+
+/// Label for the repo's default base, as Settings and the create form show it.
+pub(crate) fn default_base_label(ctx: &RepoContext, config: &Config) -> String {
+    match &config.default_base {
+        Some(configured) => configured.clone(),
+        None => format!("{} (default)", add::default_base(ctx, config).name),
+    }
 }
 
 /// Re-read cached repository metadata (`default_base` and `remote_urls`) after
@@ -152,13 +185,6 @@ pub fn refresh_repo_metadata(repo: &OpenRepo) -> (Option<String>, RemoteUrlCache
         ),
         Err(_) => (repo.default_base.clone(), repo.remote_urls.clone()),
     }
-}
-
-/// Resolve the repository containing the current working directory, if any.
-/// Used when the app is launched from a terminal inside a repo.
-pub fn open_repo_from_cwd() -> Option<OpenRepo> {
-    let cwd = std::env::current_dir().ok()?;
-    open_repo(&cwd).ok()
 }
 
 /// List worktrees for a repository.
@@ -239,24 +265,25 @@ pub fn refresh_worktree_status(repo: &OpenRepo, row: &WorktreeInfo) -> Option<Wo
             .map(|c| c.id());
     }
 
-    let merged = if row.is_main {
-        false
-    } else if let Some(prev) = &row.status {
-        // Working-tree dirty changes do not change commit ancestry; if a
-        // previous status already computed `merged`, reuse it unless HEAD
-        // tip actually changed.
-        let head_unchanged = row
-            .head
-            .as_deref()
-            .zip(tip)
-            .is_some_and(|(h, oid)| oid.to_string().starts_with(h));
-        if head_unchanged {
-            prev.merged
-        } else {
-            compute_merged_for_tip(repo, &wt_repo, row.branch.as_deref(), tip)
+    // Editing files does not change what is merged. Judge again only when the
+    // tip or its upstream did.
+    let same_commit = row
+        .head
+        .as_deref()
+        .zip(tip)
+        .is_some_and(|(head, oid)| oid.to_string().starts_with(head));
+    let previous = row
+        .status
+        .as_ref()
+        .filter(|prev| same_commit && prev.upstream_gone == upstream_gone);
+    let (merged, new, unique_commits) = match (previous, tip) {
+        (Some(prev), _) => (prev.merged, prev.new, prev.unique_commits),
+        (None, Some(tip)) => {
+            let base = repo.default_base.as_deref();
+            let verdict = worktree::judge_one(&repo.ctx, row, tip, upstream_gone, base);
+            (verdict.merged, verdict.new, verdict.unique_commits)
         }
-    } else {
-        compute_merged_for_tip(repo, &wt_repo, row.branch.as_deref(), tip)
+        (None, None) => (false, false, None),
     };
 
     Some(WorktreeStatus {
@@ -266,56 +293,9 @@ pub fn refresh_worktree_status(repo: &OpenRepo, row: &WorktreeInfo) -> Option<Wo
         behind,
         upstream_gone,
         merged,
+        new,
+        unique_commits,
     })
-}
-
-fn compute_merged_for_tip(
-    repo: &OpenRepo,
-    wt_repo: &git2::Repository,
-    branch: Option<&str>,
-    tip: Option<git2::Oid>,
-) -> bool {
-    let Some(tip_oid) = tip else {
-        return false;
-    };
-    let Ok(main_repo) = repo.ctx.open_main() else {
-        return false;
-    };
-    let (base_oid, base_names) = if let Some(spec) = repo.default_base.as_deref() {
-        let Ok((oid, reference)) = worktree::resolve_base_commit(&main_repo, spec) else {
-            return false;
-        };
-        let mut names = vec![spec.to_string()];
-        if let Some(short) = reference.as_ref().and_then(|r| r.shorthand().ok()) {
-            if short != spec {
-                names.push(short.to_string());
-            }
-        }
-        (oid, names)
-    } else {
-        let Ok(head) = main_repo.head() else {
-            return false;
-        };
-        let Some(oid) = head.peel_to_commit().ok().map(|c| c.id()) else {
-            return false;
-        };
-        let mut names = Vec::new();
-        if head.is_branch() {
-            if let Ok(short) = head.shorthand() {
-                names.push(short.to_string());
-            }
-        }
-        (oid, names)
-    };
-
-    let is_base_itself = branch.is_some_and(|name| base_names.iter().any(|n| n == name));
-    if is_base_itself {
-        return false;
-    }
-    tip_oid == base_oid
-        || wt_repo
-            .graph_descendant_of(base_oid, tip_oid)
-            .unwrap_or(false)
 }
 
 /// Detail-pane data (recent commits, upstream, dirty count) for one worktree.
@@ -374,14 +354,19 @@ pub fn worktree_details(path: &Path) -> Option<WorktreeDetails> {
 /// Create a worktree for `branch`, reporting post-create setup progress
 /// through `sink` as it happens instead of running it silently — for a
 /// create-dialog progress view that has to show something during a slow
-/// `npm install` rather than freezing until it finishes.
+/// `npm install` rather than freezing until it finishes. `Err` means no
+/// worktree was created; a failed setup step is in [`Created::failed_step`].
+///
+/// `copy_env` is the person's answer to the form's env-file question: files
+/// to copy now and into every later worktree. Empty when they did not agree.
 pub fn create_worktree_streaming(
     repo: &OpenRepo,
     branch: &str,
     base: Option<&str>,
     run_setup: bool,
+    copy_env: &[String],
     sink: &mut dyn FnMut(SetupEvent),
-) -> Result<PathBuf, String> {
+) -> Result<Created, String> {
     let request = add::CreateRequest {
         branch,
         unique: false,
@@ -390,21 +375,45 @@ pub fn create_worktree_streaming(
         path_override: None,
         cd: false,
         run_setup,
+        ask_env_copy: false,
         announce: false,
         quiet: true,
         verbose: false,
     };
-    add::create_streaming(&repo.ctx, &repo.config, &request, sink).map_err(|e| e.to_string())
+    add::create_streaming(&repo.ctx, &repo.config, &request, copy_env, sink)
+        .map_err(|e| e.to_string())
 }
 
-/// Remove a worktree through the safety-checked core (main worktree and
-/// dirty checks still apply). The GUI does not apply the CLI/TUI cwd
-/// guard: this process's working directory is not the user's shell.
-pub fn remove_worktree(repo: &OpenRepo, info: &WorktreeInfo, force: bool) -> Result<(), String> {
-    remove::remove_worktree(&repo.ctx, info, force, true).map_err(|e| e.to_string())
+/// Remove a worktree, and its branch when `with_branch`, through the
+/// safety-checked core: the main worktree, protected branches, uncommitted
+/// changes and commits that exist nowhere else are all refused there or here.
+/// The config is read again first: it may have changed while the dialog was
+/// open. The GUI does not apply the CLI/TUI cwd guard: this process's working
+/// directory is not the user's shell.
+pub fn remove_worktree(
+    repo: &OpenRepo,
+    info: &WorktreeInfo,
+    force: bool,
+    with_branch: bool,
+) -> Result<remove::Removed, wtm::error::Error> {
+    let config = config::load(&repo.ctx);
+    config.require_protected_branches()?;
+    let protected = &config.prune.protected_branches;
+    if let Some(branch) = info.branch.as_ref().filter(|_| with_branch) {
+        if protected.contains(branch) {
+            return Err(wtm::error::Error::ProtectedBranch(branch.clone()));
+        }
+    }
+    let options = remove::RemoveOptions {
+        force,
+        with_branch,
+        quiet: true,
+    };
+    remove::remove(&repo.ctx, &info.clone().into(), &options)
 }
 
 /// Which worktrees `prune` would sweep, given the repo's protected branches.
+/// None while those can't be read.
 pub fn prune_candidates(
     repo: &OpenRepo,
     rows: &[WorktreeInfo],
@@ -412,6 +421,9 @@ pub fn prune_candidates(
     gone: bool,
     detached: bool,
 ) -> Vec<prune::PruneCandidate> {
+    if repo.require_protected_branches().is_err() {
+        return Vec::new();
+    }
     prune::candidates(
         rows,
         &repo.config.prune.protected_branches,
@@ -422,28 +434,33 @@ pub fn prune_candidates(
     )
 }
 
-/// Prune candidates the user has explicitly selected in the table.
+/// Prune candidates the user has explicitly selected in the table. None while
+/// the protected branches can't be read.
 pub fn selection_candidates(
     repo: &OpenRepo,
     rows: Vec<WorktreeInfo>,
 ) -> Vec<prune::PruneCandidate> {
+    if repo.require_protected_branches().is_err() {
+        return Vec::new();
+    }
     prune::selection_candidates(rows, &repo.config.prune.protected_branches)
 }
 
-/// Execute a prune over already-confirmed candidates.
+/// Execute a prune over already-confirmed candidates. The config is read
+/// again first: it may have changed while the confirmation was open.
 pub fn run_prune(
     repo: &OpenRepo,
     candidates: &[prune::PruneCandidate],
     force: bool,
     progress: &(dyn Fn(usize) + Sync),
 ) -> prune::PruneReport {
-    prune::execute(&repo.ctx, candidates, force, false, progress)
-}
-
-/// Open a worktree in the configured editor (config `editor` > `$VISUAL` >
-/// `$EDITOR`). This is what activating a row in the app does.
-pub fn open_in_editor(repo: &OpenRepo, path: &Path) -> Result<(), String> {
-    open::spawn_editor(&repo.config, path).map_err(|e| e.to_string())
+    match prune::still_allowed(&config::load(&repo.ctx), candidates.to_vec()) {
+        Ok(candidates) => prune::execute(&repo.ctx, &candidates, force, false, progress),
+        Err(e) => prune::PruneReport {
+            failures: vec![e.to_string()],
+            ..Default::default()
+        },
+    }
 }
 
 /// Reveal a path in the platform's file manager: Finder on macOS via
@@ -612,6 +629,12 @@ const LINUX_TERMINAL_CANDIDATES: &[&str] = &[
     "xterm",
 ];
 
+/// `$WTM_TERMINAL`, also when only the user's shell startup files set it.
+fn env_terminal() -> Option<String> {
+    let value = wtm::shell_env::var("WTM_TERMINAL")?.into_string().ok()?;
+    Some(value).filter(|t| !t.is_empty())
+}
+
 /// `app` (`Prefs::terminal`) resolved against `$WTM_TERMINAL` and the
 /// platform default, same precedence [`open_in_terminal`] launches with:
 /// `app` if non-empty, else `$WTM_TERMINAL` if non-empty, else the platform
@@ -622,7 +645,7 @@ pub fn effective_terminal(app: Option<&str>) -> String {
     let explicit = app
         .filter(|t| !t.is_empty())
         .map(str::to_string)
-        .or_else(|| std::env::var("WTM_TERMINAL").ok().filter(|t| !t.is_empty()));
+        .or_else(env_terminal);
     if let Some(explicit) = explicit {
         return explicit;
     }
@@ -654,7 +677,7 @@ pub fn effective_terminal(app: Option<&str>) -> String {
 /// itself doesn't need this since it just tries each candidate in turn.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn on_path(name: &str) -> bool {
-    std::env::var_os("PATH")
+    wtm::shell_env::var("PATH")
         .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(name).is_file()))
 }
 
@@ -675,6 +698,7 @@ fn on_path(name: &str) -> bool {
 /// here would block for as long as the user keeps the terminal open.
 pub fn open_in_terminal(path: &Path, app: Option<&str>) -> Result<(), String> {
     wtm::platform::ensure_local(path).map_err(|e| e.to_string())?;
+    let _ = wtm::shell_env::wait();
     #[cfg(target_os = "macos")]
     {
         let terminal = effective_terminal(app);
@@ -697,7 +721,7 @@ pub fn open_in_terminal(path: &Path, app: Option<&str>) -> Result<(), String> {
         let explicit = app
             .filter(|t| !t.is_empty())
             .map(str::to_string)
-            .or_else(|| std::env::var("WTM_TERMINAL").ok().filter(|t| !t.is_empty()));
+            .or_else(env_terminal);
         if let Some(explicit) = explicit {
             return spawn_terminal(&explicit, path);
         }
@@ -716,7 +740,7 @@ pub fn open_in_terminal(path: &Path, app: Option<&str>) -> Result<(), String> {
         let explicit = app
             .filter(|t| !t.is_empty())
             .map(str::to_string)
-            .or_else(|| std::env::var("WTM_TERMINAL").ok().filter(|t| !t.is_empty()));
+            .or_else(env_terminal);
         if let Some(explicit) = explicit {
             return spawn_terminal(&explicit, path);
         }
@@ -885,6 +909,9 @@ pub struct BranchInfo {
 pub struct CreateDialogRefs {
     pub branches: Vec<BranchInfo>,
     pub base_refs: Vec<RefInfo>,
+    /// Where a new branch starts when Base is left empty.
+    pub default_base: DefaultBase,
+    pub env_copy: EnvCopy,
 }
 
 /// Fast 7-char hex prefix of a commit OID without running an ODB uniqueness
@@ -944,6 +971,18 @@ pub fn list_create_dialog_refs(
     }
     locals.sort_by(|a, b| a.name.cmp(&b.name));
 
+    let mut remote_names: Vec<String> = git_repo
+        .remotes()
+        .ok()
+        .into_iter()
+        .flat_map(|r| {
+            r.iter()
+                .filter_map(|name| name.ok().flatten().map(str::to_owned))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    remote_names.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+
     let mut remotes: Vec<BranchInfo> = Vec::new();
     for entry in git_repo
         .branches(Some(git2::BranchType::Remote))
@@ -953,7 +992,16 @@ pub fn list_create_dialog_refs(
         let Some(full_name) = branch.name().map_err(|e| e.to_string())?.map(str::to_owned) else {
             continue;
         };
-        let Some((remote, short)) = full_name.split_once('/') else {
+        let Some((remote, short)) = remote_names
+            .iter()
+            .find_map(|r| {
+                Some((
+                    r.as_str(),
+                    full_name.strip_prefix(r.as_str())?.strip_prefix('/')?,
+                ))
+            })
+            .or_else(|| full_name.split_once('/'))
+        else {
             continue; // Not `<remote>/<name>` shaped; skip rather than guess.
         };
         if short == "HEAD" {
@@ -980,12 +1028,12 @@ pub fn list_create_dialog_refs(
     remotes.sort_by(|a, b| a.name.cmp(&b.name).then(a.from_remote.cmp(&b.from_remote)));
     locals.extend(remotes);
 
-    let default_base = repo.config.default_base.as_deref();
+    let default_base = add::default_base(&repo.ctx, &repo.config);
     let mut base_refs = assemble_ref_order(
         raw_refs,
         current_branch,
         &checked_out_elsewhere,
-        default_base,
+        Some(&default_base.name),
     );
 
     // Fill commit info only for any synthesized entry (at most one, e.g.
@@ -1001,6 +1049,12 @@ pub fn list_create_dialog_refs(
     Ok(CreateDialogRefs {
         branches: locals,
         base_refs,
+        env_copy: if repo.config.setup.copy.is_empty() {
+            setup::env_copy(&repo.ctx)
+        } else {
+            EnvCopy::None
+        },
+        default_base,
     })
 }
 
@@ -1035,23 +1089,6 @@ pub fn list_branches(repo: &OpenRepo) -> Result<Vec<BranchInfo>, String> {
     .filter_map(|info| info.branch)
     .collect();
     list_create_dialog_refs(repo, &checked_out, None).map(|r| r.branches)
-}
-
-/// Delete a local branch, refusing the repo's protected branches (mirrors
-/// `wtm prune`'s and `wtm rm --with-branch`'s safety rule).
-pub fn delete_branch(repo: &OpenRepo, branch: &str) -> Result<(), String> {
-    if repo
-        .config
-        .prune
-        .protected_branches
-        .iter()
-        .any(|p| p == branch)
-    {
-        return Err(format!(
-            "branch '{branch}' is protected and will not be touched"
-        ));
-    }
-    gitcmd::branch_delete(&repo.ctx.main_root, &[branch]).map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------
@@ -2555,17 +2592,10 @@ mod tests {
         let remote = refs.iter().find(|r| r.name == "origin/main").unwrap();
         assert_eq!(
             remote.kind,
-            RefKind::Remote {
-                remote: "origin".to_string()
-            }
+            RefKind::Default,
+            "with no default_base configured, new branches start here"
         );
-
-        // default_base is unset -> synthesized "HEAD" entry, distinct from
-        // "main" since HEAD is resolved as its own ref, not folded into the
-        // branch it happens to point at.
-        let default = refs.iter().find(|r| r.kind == RefKind::Default).unwrap();
-        assert_eq!(default.name, "HEAD");
-        assert!(default.subject.is_some());
+        assert!(!refs.iter().any(|r| r.name == "HEAD"));
     }
 
     #[test]
@@ -3099,6 +3129,53 @@ mod tests {
         assert_eq!(
             url,
             "https://github.com/codenameakshay/wtm-manager/tree/main"
+        );
+    }
+
+    #[test]
+    fn list_create_dialog_refs_splits_remote_names_with_slashes() {
+        let (tmp, main) = fixture();
+        let bare = tmp.path().join("corp.git");
+        std::fs::create_dir(&bare).unwrap();
+        git(&bare, &["init", "--bare", "-b", "main"]);
+        git(
+            &main,
+            &["remote", "add", "corp/origin", bare.to_str().unwrap()],
+        );
+        git(&main, &["checkout", "-b", "fix/pay"]);
+        std::fs::write(main.join("pay.txt"), "pay\n").unwrap();
+        git(&main, &["add", "pay.txt"]);
+        git(&main, &["commit", "-m", "pay"]);
+        git(&main, &["push", "corp/origin", "main", "fix/pay"]);
+        git(&main, &["remote", "set-head", "corp/origin", "main"]);
+        git(&main, &["checkout", "main"]);
+        git(&main, &["branch", "-D", "fix/pay"]);
+
+        let repo = test_repo(&main);
+        let checked_out = HashSet::from(["main".to_string()]);
+        let refs = list_create_dialog_refs(&repo, &checked_out, Some("main")).unwrap();
+
+        let pay = refs
+            .branches
+            .iter()
+            .find(|b| b.from_remote.as_deref() == Some("corp/origin/fix/pay"))
+            .expect("slashed remote branch must be listed");
+        assert_eq!(pay.name, "fix/pay");
+        assert!(
+            !refs.branches.iter().any(|b| b.name.ends_with("HEAD")),
+            "symbolic remote HEAD must be skipped even for slashed remotes: {:?}",
+            refs.branches
+        );
+        let base_pay = refs
+            .base_refs
+            .iter()
+            .find(|r| r.name == "corp/origin/fix/pay")
+            .expect("base_refs must include corp/origin/fix/pay");
+        assert_eq!(
+            base_pay.kind,
+            RefKind::Remote {
+                remote: "corp/origin".to_string()
+            }
         );
     }
 }

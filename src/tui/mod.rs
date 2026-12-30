@@ -86,7 +86,10 @@ pub fn run(global: &GlobalArgs) -> Result<()> {
     }
 
     let ctx = repo::discover(global.repo.as_deref())?;
-    let config = config::load(&ctx.main_root)?;
+    let config = config::load(&ctx);
+    for problem in &config.problems {
+        eprintln!("warning: {problem}");
+    }
 
     // Fast first paint: list without status before the terminal is even
     // entered, then kick off the full-status load in the background.
@@ -98,9 +101,21 @@ pub fn run(global: &GlobalArgs) -> Result<()> {
         },
     )?;
     let mut app = App::new(
-        config.default_base.clone(),
+        add::default_base(&ctx, &config),
         config.prune.protected_branches.clone(),
     );
+    app.current = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| worktree::containing_light(&ctx, &cwd).ok().flatten())
+        .map(|worktree| worktree.path);
+    app.delete_blocked = config
+        .require_protected_branches()
+        .err()
+        .map(|e| e.to_string());
+    app.message = config.problems.first().map(|problem| app::Message {
+        text: problem.to_string(),
+        error: true,
+    });
     let mut pending = app.update(Msg::RowsLoaded {
         generation: 0,
         rows,
@@ -114,21 +129,16 @@ pub fn run(global: &GlobalArgs) -> Result<()> {
     let result = event_loop(&mut app, &mut terminal, &ctx, &config, pending);
     drop(terminal);
     drop(guard);
+    // Printed here, where the text can still be read and copied later.
+    for branch in &app.deleted_branches {
+        eprintln!("Deleted branch {branch}");
+    }
 
     // Terminal is restored; now the switch target (if any) can be handled.
     if let Some(path) = result? {
         if !cdfile::request(&path)? {
             println!("{}", path.display());
-            #[cfg(windows)]
-            eprintln!(
-                "hint: add `wtm init powershell | Out-String | Invoke-Expression` to your \
-                 $PROFILE to cd automatically"
-            );
-            #[cfg(not(windows))]
-            eprintln!(
-                "hint: install the shell wrapper with `eval \"$(command wtm init zsh)\"` \
-                 (or bash) to cd automatically"
-            );
+            eprintln!("{}", crate::commands::init::NO_WRAPPER_HINT);
         }
     }
     Ok(())
@@ -170,6 +180,10 @@ fn event_loop(
 
         // Drain background results (status listings, detail loads).
         while let Ok(msg) = rx.try_recv() {
+            // Fetch reports back here; the create form shows its age.
+            if matches!(msg, Msg::ActionOutcome { .. }) {
+                app.default_base = add::default_base(ctx, config);
+            }
             effects.extend(app.update(msg));
             needs_draw = true;
         }
@@ -189,6 +203,9 @@ fn event_loop(
             // and this Acquire load, its result is already queued in `rx` —
             // pick it up immediately instead of sleeping for `POLL_IDLE`.
             if let Ok(msg) = rx.try_recv() {
+                if matches!(msg, Msg::ActionOutcome { .. }) {
+                    app.default_base = add::default_base(ctx, config);
+                }
                 effects.extend(app.update(msg));
                 needs_draw = true;
                 continue;
@@ -279,10 +296,11 @@ fn run_effect(
                     branch: &branch,
                     unique: false,
                     detach: false,
-                    base_override: Some(&base),
+                    base_override: base.as_deref(),
                     path_override: None,
                     cd: false,
                     run_setup: true,
+                    ask_env_copy: add::can_prompt(),
                     announce: false,
                     quiet: false,
                     verbose: false,
@@ -290,12 +308,24 @@ fn run_effect(
                 add::create(ctx, config, &request)
             })?;
             Ok(Some(match outcome {
-                Ok(dest) => Msg::ActionOutcome {
-                    text: format!("created worktree '{branch}' at {}", dest.display()),
-                    error: false,
-                    refresh: true,
-                },
-                // A setup failure still leaves the worktree in place.
+                Ok(created) => {
+                    let mut text = format!(
+                        "created worktree '{}' at {}",
+                        created.name,
+                        created.path.display()
+                    );
+                    if let Some(base) = &created.base {
+                        text.push_str(&format!(" from {base}"));
+                    }
+                    if let Some(failed) = &created.failed_step {
+                        text.push_str(&format!("; {}", failed.error));
+                    }
+                    Msg::ActionOutcome {
+                        text,
+                        error: created.failed_step.is_some(),
+                        refresh: true,
+                    }
+                }
                 Err(e) => Msg::ActionOutcome {
                     text: format!("create failed: {e}"),
                     error: true,
@@ -304,7 +334,8 @@ fn run_effect(
             }))
         }
         Effect::Remove { info, force } => {
-            let msg = if remove::contains_cwd(&info.path) {
+            let inside = remove::contains_cwd(&info.path);
+            let msg = if inside && crate::cdfile::cd_file().is_none() {
                 Msg::ActionOutcome {
                     text: format!(
                         "refusing to remove '{}': it contains the current directory (cd elsewhere first)",
@@ -314,7 +345,19 @@ fn run_effect(
                     refresh: false,
                 }
             } else {
-                match remove::remove_worktree(ctx, &info, force, true) {
+                let removed = config::load(ctx)
+                    .require_protected_branches()
+                    .and_then(|()| remove::remove_worktree(ctx, &info, force, true))
+                    .and_then(|()| {
+                        // The shell setup moves the user to the main worktree
+                        // when the TUI exits.
+                        if inside {
+                            std::env::set_current_dir(&ctx.main_root)?;
+                            crate::cdfile::request(&ctx.main_root)?;
+                        }
+                        Ok(())
+                    });
+                match removed {
                     Ok(()) => Msg::ActionOutcome {
                         text: format!("removed worktree '{}'", info.display_name()),
                         error: false,
@@ -330,20 +373,18 @@ fn run_effect(
             Ok(Some(msg))
         }
         Effect::Prune { candidates, force } => {
-            let report = prune::execute(ctx, &candidates, force, false, &|_| {});
-            let mut text = format!("pruned {} worktree(s)", report.removed);
-            if !report.skipped.is_empty() {
-                text.push_str(&format!("; skipped (dirty): {}", report.skipped.join(", ")));
-            }
-            if !report.failures.is_empty() {
-                text.push_str(&format!("; failed: {}", report.failures.join("; ")));
-            }
-            let msg = Msg::ActionOutcome {
-                text,
-                error: !report.failures.is_empty(),
-                refresh: true,
+            let candidates = match prune::still_allowed(&config::load(ctx), candidates) {
+                Ok(candidates) => candidates,
+                Err(e) => {
+                    return Ok(Some(Msg::ActionOutcome {
+                        text: e.to_string(),
+                        error: true,
+                        refresh: false,
+                    }))
+                }
             };
-            Ok(Some(msg))
+            let report = prune::execute(ctx, &candidates, force, false, &|_| {});
+            Ok(Some(Msg::Pruned(report)))
         }
         Effect::OpenEditor { path } => {
             let msg = match open::spawn_editor(config, &path) {

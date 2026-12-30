@@ -25,7 +25,9 @@ cd "$(wtm path <name>)"
 | Remove a remote worktree | `wtm host rm <name> <path> --json` |
 
 `--json` on add/remove/prune prints one object on stdout. Failures print
-`error:` on stderr and exit 1; there is no JSON error envelope.
+`error:` on stderr and exit 1; there is no JSON error envelope. One
+exception: when `wtm add` created the worktree but its setup failed, the
+object is still printed, with `"ok": false`, `path` and `failed_step`.
 
 The canonical skill is `skills/wtm/` in this repo (JSON field names live in
 `skills/wtm/reference.md`). Copy that folder; do not fork a second copy.

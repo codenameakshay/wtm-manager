@@ -240,6 +240,12 @@ pub(crate) fn status_pill_specs(status: &WorktreeStatus, theme: &Theme) -> Vec<P
             color: Some(theme.success_muted),
         });
     }
+    if status.new {
+        specs.push(PillSpec {
+            label: "new".to_string(),
+            color: Some(theme.info),
+        });
+    }
     specs
 }
 
@@ -657,7 +663,7 @@ pub fn render_no_repo(action: AnyElement, cx: &App) -> impl IntoElement {
     ui::empty_state(
         icons::FOLDER_OPEN,
         "No repository open",
-        "Run `wtm` inside a git repository to add it here.",
+        "Choose the folder that holds your Git repositories, or drop it here.",
         Some(action),
         &theme,
     )
@@ -821,6 +827,8 @@ mod sort_tests {
             behind: None,
             upstream_gone: false,
             merged: false,
+            new: false,
+            unique_commits: None,
         }
     }
 

@@ -30,6 +30,8 @@ const STATUS_FIELDS: &[&str] = &[
     "behind",
     "upstream_gone",
     "merged",
+    "new",
+    "unique_commits",
 ];
 
 #[test]
@@ -255,11 +257,8 @@ fn prune_json_non_dry_run_emits_only_valid_json_and_prunes_merged() {
     let wt_a = repo.default_worktree_path("merged-a");
     let wt_b = repo.default_worktree_path("merged-b");
 
-    repo.commit_file_in(&wt_a, "a.txt", "a\n");
-    repo.git(
-        repo.root(),
-        &["merge", "--no-ff", "-m", "merge a", "merged-a"],
-    );
+    repo.commit_and_merge(&wt_a);
+    repo.commit_and_merge(&wt_b);
 
     let assert = repo
         .wtm()
