@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.13.0] - 2026-12-29
+## [0.13.0] - 2026-12-30
 
 0.12.0 was tagged but never published, so this is the first release with the
 0.12.0 changes too. The full list is in the
@@ -145,8 +145,10 @@ The ones you are most likely to notice:
 
 - **A committed `.worktree.local.toml` can't run commands.** It can no longer
   set `editor` or `setup.commands` for people who clone the repository.
-- **zbus 5.19.1.** On Linux, one D-Bus message with an unknown header field
-  could cut the app off from the desktop bus (RUSTSEC-2026-0724).
+- **zbus 5.19.2 and zvariant 5.15.2.** On Linux, another program on the same
+  computer could send the app a D-Bus message that cut it off from the desktop
+  bus, crashed it or used up memory (RUSTSEC-2026-0724, RUSTSEC-2026-0740 and
+  RUSTSEC-2026-0741).
 
 ## [0.12.0] - 2026-12-19
 
