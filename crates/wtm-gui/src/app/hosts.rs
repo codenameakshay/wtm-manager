@@ -429,8 +429,7 @@ fn plural(n: usize) -> &'static str {
     }
 }
 
-/// Text already truncated in Rust (gpui 0.2.2's `.truncate()` is broken, see
-/// `detail_panel::LABEL_WIDTH`). It never shrinks, so its natural width is
+/// Text already truncated in Rust (see `detail_panel::LABEL_WIDTH`). It never shrinks, so its natural width is
 /// the right one; a width from `ui::CHAR_WIDTH_APPROX`, a small-monospace
 /// estimate, would clip larger or bold text.
 fn text_box(text: String) -> Div {

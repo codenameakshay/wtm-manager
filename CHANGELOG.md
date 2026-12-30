@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **The app works with screen readers.** Every control has a name,
+  a role and its state, and errors, progress and search results are read out.
+  What VoiceOver, Orca and Narrator receive was checked, but not yet with the
+  screen readers themselves.
+  See [`docs/app.md`](docs/app.md#screen-readers).
+- **Shift-F10 opens the context menu** of the focused repository or host, or
+  of the selected worktree.
+
+### Changed
+
+- The app is built with GPUI 0.3.0, which needs Rust 1.100 to build. The
+  command line tool still builds with Rust 1.88.
+- Closing a dialog returns the keyboard to the control that opened it, when
+  you opened it from the keyboard.
+
+### Fixed
+
+- **Arrow keys in the command palette**, in context menus and in the list
+  under Base did nothing. Neither did Escape in a context menu.
+- Enter on a focused button opened the selected worktree in the editor. It
+  now presses the button.
+- Tab skipped the options in dialogs, the Details, Files and Changes tabs and
+  Reload, and did not follow the order on screen.
+- Branch names with wide letters were cut in the middle of a letter.
+
 ## [0.13.0] - 2026-12-30
 
 0.12.0 was tagged but never published, so this is the first release with the
