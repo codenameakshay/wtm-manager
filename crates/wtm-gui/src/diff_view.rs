@@ -588,7 +588,7 @@ mod tests {
     // behavior `TestAppContext` cannot drive.
 
     use gpui::{
-        point, size, Render, ScrollDelta, ScrollHandle, ScrollWheelEvent, TestAppContext, Window,
+        point, size, Render, ScrollDelta, ScrollEvent, ScrollHandle, TestAppContext, Window,
     };
 
     /// Mirrors the real nesting this bug lives in: an outer vertically-
@@ -634,24 +634,25 @@ mod tests {
                 outer: outer.clone(),
                 inner: inner.clone(),
             })
+            .into_any_element()
         });
 
         // Sanity-check the fixture actually overflows on both axes — a
         // false pass from a fixture that never needed to scroll would prove
         // nothing.
         assert!(
-            outer.max_offset().height > px(0.),
+            outer.max_offset().y > px(0.),
             "fixture bug: outer has nothing to scroll vertically"
         );
         assert!(
-            inner.max_offset().width > px(0.),
+            inner.max_offset().x > px(0.),
             "fixture bug: inner has nothing to scroll horizontally"
         );
 
         // A pure vertical wheel gesture (delta.x == 0) landing on the inner
         // (horizontally-scrolling) element — same as a diff body filling
         // the panel under the user's cursor.
-        cx.simulate_event(ScrollWheelEvent {
+        cx.simulate_event(ScrollEvent {
             position: point(px(50.), px(50.)),
             delta: ScrollDelta::Pixels(point(px(0.), px(-40.))),
             ..Default::default()

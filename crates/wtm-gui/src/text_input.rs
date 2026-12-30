@@ -42,7 +42,7 @@ use gpui::prelude::*;
 use gpui::{
     actions, div, fill, point, px, size, App, Bounds, ClipboardItem, Context, CursorStyle,
     ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
-    Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    Focusable, GlobalElementId, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, Subscription, Task,
     TextRun, UTF16Selection, UnderlineStyle, Window,
 };
@@ -255,27 +255,25 @@ impl TextInput {
             return;
         }
         cx.set_global(KeymapRegistered);
-        // `ui::keystroke` maps the macOS `cmd-` spelling to Ctrl on Windows.
-        let key = crate::ui::keystroke;
         cx.bind_keys([
-            KeyBinding::new("backspace", Backspace, Some("TextInput")),
-            KeyBinding::new("delete", Delete, Some("TextInput")),
-            KeyBinding::new("left", Left, Some("TextInput")),
-            KeyBinding::new("right", Right, Some("TextInput")),
-            KeyBinding::new("shift-left", SelectLeft, Some("TextInput")),
-            KeyBinding::new("shift-right", SelectRight, Some("TextInput")),
-            KeyBinding::new(&key("cmd-a"), SelectAll, Some("TextInput")),
-            KeyBinding::new(&key("cmd-c"), Copy, Some("TextInput")),
-            KeyBinding::new(&key("cmd-v"), Paste, Some("TextInput")),
-            KeyBinding::new(&key("cmd-x"), Cut, Some("TextInput")),
-            KeyBinding::new("home", Home, Some("TextInput")),
-            KeyBinding::new("end", End, Some("TextInput")),
+            ui::key_binding("backspace", Backspace, Some("TextInput")),
+            ui::key_binding("delete", Delete, Some("TextInput")),
+            ui::key_binding("left", Left, Some("TextInput")),
+            ui::key_binding("right", Right, Some("TextInput")),
+            ui::key_binding("shift-left", SelectLeft, Some("TextInput")),
+            ui::key_binding("shift-right", SelectRight, Some("TextInput")),
+            ui::key_binding("cmd-a", SelectAll, Some("TextInput")),
+            ui::key_binding("cmd-c", Copy, Some("TextInput")),
+            ui::key_binding("cmd-v", Paste, Some("TextInput")),
+            ui::key_binding("cmd-x", Cut, Some("TextInput")),
+            ui::key_binding("home", Home, Some("TextInput")),
+            ui::key_binding("end", End, Some("TextInput")),
             // The macOS convention for "line start/end" is cmd+left/right;
             // there is only one line here, so it is identical to Home/End.
-            KeyBinding::new(&key("cmd-left"), Home, Some("TextInput")),
-            KeyBinding::new(&key("cmd-right"), End, Some("TextInput")),
-            KeyBinding::new("enter", Submit, Some("TextInput")),
-            KeyBinding::new("escape", Cancel, Some("TextInput")),
+            ui::key_binding("cmd-left", Home, Some("TextInput")),
+            ui::key_binding("cmd-right", End, Some("TextInput")),
+            ui::key_binding("enter", Submit, Some("TextInput")),
+            ui::key_binding("escape", Cancel, Some("TextInput")),
         ]);
     }
 
@@ -725,14 +723,6 @@ struct PrepaintState {
     selection: Option<PaintQuad>,
 }
 
-impl IntoElement for TextElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for TextElement {
     type RequestLayoutState = ();
     type PrepaintState = PrepaintState;
@@ -885,8 +875,15 @@ impl Element for TextElement {
             window.paint_quad(selection)
         }
         let line = prepaint.line.take().unwrap();
-        line.paint(bounds.origin, window.line_height(), window, cx)
-            .unwrap();
+        line.paint(
+            bounds.origin,
+            window.line_height(),
+            gpui::TextAlign::Left,
+            None,
+            window,
+            cx,
+        )
+        .unwrap();
 
         // Not a let-chain: this crate targets edition 2021, where those are
         // unstable.
@@ -1065,8 +1062,8 @@ mod tests {
 
         // 2. Focusing in an active window starts the blink timer and flips
         // `cursor_visible` on interval.
-        input.update_in(cx, |ti, window, _cx| {
-            window.focus(&ti.focus_handle);
+        input.update_in(cx, |ti, window, cx| {
+            window.focus(&ti.focus_handle, cx);
         });
         cx.run_until_parked();
         input.read_with(cx, |ti, _| {
@@ -1113,8 +1110,8 @@ mod tests {
 
         // 5. Blurring cancels the timer immediately and restores visible caret.
         let other_focus = cx.update(|_window, cx| cx.focus_handle());
-        cx.update(|window, _cx| {
-            window.focus(&other_focus);
+        cx.update(|window, cx| {
+            window.focus(&other_focus, cx);
         });
         cx.run_until_parked();
         input.read_with(cx, |ti, _| {

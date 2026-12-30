@@ -113,10 +113,7 @@ fn report_problem_url() -> String {
 }
 
 fn menus() -> Vec<Menu> {
-    let menu = |name: &str, items| Menu {
-        name: name.to_string().into(),
-        items,
-    };
+    let menu = |name: &'static str, items| Menu::new(name).items(items);
     vec![
         menu(
             "wtm",
@@ -267,9 +264,9 @@ mod tests {
                 assert!(binding.keystrokes()[0].modifiers().platform);
             }
 
-            let mut list_ctx = KeyContext::new_with_defaults();
+            let mut list_ctx = KeyContext::new_with_defaults(gpui::OperatingSystem::Mac);
             list_ctx.add("WtmApp");
-            let mut input_ctx = KeyContext::new_with_defaults();
+            let mut input_ctx = KeyContext::new_with_defaults(gpui::OperatingSystem::Mac);
             input_ctx.add("TextInput");
             let cmd_c = [gpui::Keystroke::parse("cmd-c").unwrap()];
             let (list_matches, _) = keymap.bindings_for_input(&cmd_c, &[list_ctx.clone()]);

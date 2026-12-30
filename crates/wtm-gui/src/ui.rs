@@ -29,9 +29,9 @@ use std::sync::OnceLock;
 
 use gpui::prelude::*;
 use gpui::{
-    div, linear_color_stop, linear_gradient, point, px, svg, AnyElement, AnyView, App, Context,
-    Div, ElementId, Font, FontWeight, Hsla, Modifiers, Render, ScrollHandle, SharedString,
-    Stateful, Window,
+    div, linear_color_stop, linear_gradient, point, px, svg, Action, AnyElement, AnyView, App,
+    Context, Div, ElementId, Font, FontWeight, Hsla, KeyBinding, Modifiers, Render, ScrollHandle,
+    SharedString, Stateful, Window,
 };
 
 use crate::motion;
@@ -366,6 +366,12 @@ pub fn keystroke(spec: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// A key binding written in macOS terms (see [`keystroke`]). gpui keeps the
+/// text for as long as the app runs, and each binding is made once at startup.
+pub fn key_binding<A: Action>(keys: &str, action: A, context: Option<&str>) -> KeyBinding {
+    KeyBinding::new(keystroke(keys).leak(), action, context)
 }
 
 /// A shortcut label (`⌘⇧P`, `⇧-click extends`) in the words the platform
@@ -1063,7 +1069,7 @@ pub fn scrollbar(id: impl Into<ElementId>, handle: &ScrollHandle) -> AnyElement 
     let max = handle.max_offset();
     let off = handle.offset();
     let viewport = f32::from(bounds.size.height);
-    let max_offset = f32::from(max.height);
+    let max_offset = f32::from(max.y);
     let offset = f32::from(off.y);
 
     let Some(geometry) = scrollbar_thumb(viewport, max_offset, offset) else {
@@ -1115,7 +1121,7 @@ pub fn scrollbar(id: impl Into<ElementId>, handle: &ScrollHandle) -> AnyElement 
             let track_len = f32::from(track_bounds.size.height);
             let track_origin = f32::from(track_bounds.origin.y);
             let cursor = f32::from(event.event.position.y);
-            let max_offset = f32::from(drag.handle.max_offset().height);
+            let max_offset = f32::from(drag.handle.max_offset().y);
             let Some(new_offset) =
                 scrollbar_drag_offset(track_len, track_origin, cursor, max_offset)
             else {

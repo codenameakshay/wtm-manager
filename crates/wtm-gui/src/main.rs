@@ -52,8 +52,8 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    point, px, size, App, Application, AsyncApp, Bounds, Context, KeyBinding, Pixels,
-    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowOptions,
+    point, px, size, App, AsyncApp, Bounds, Context, Global, KeyBinding, Pixels, TitlebarOptions,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowOptions,
 };
 // Only the client-side-decoration request below (`request_decorations`) uses
 // this. macOS makes no such request, and Windows has no client-side
@@ -81,7 +81,7 @@ macro_rules! key_bindings {
         /// cheap unit structs) rather than cached, since `cx.bind_keys` only
         /// ever needs this once at startup.
         pub(crate) fn registered_key_bindings() -> Vec<KeyBinding> {
-            vec![$( KeyBinding::new(&ui::keystroke($keys), $action, $ctx) ),*]
+            vec![$( ui::key_binding($keys, $action, $ctx) ),*]
         }
 
         /// Display mirror of `registered_key_bindings`; see the macro doc
@@ -308,18 +308,37 @@ fn main_window(cx: &App) -> Option<WindowHandle<WtmApp>> {
 /// `folders` in it.
 pub(crate) fn show_window(folders: Vec<PathBuf>, cx: &mut App) {
     cx.activate(true);
-    let Some(window) = main_window(cx) else {
+    if main_window(cx).is_none() && !cx.has_global::<OpeningWindow>() {
         open_window(folders, cx);
         return;
-    };
-    window
-        .update(cx, |app, window, cx| {
-            window.activate_window();
-            if !folders.is_empty() {
-                app.open_folders(folders, window, cx);
-            }
-        })
-        .ok();
+    }
+    update_window(cx, |app, window, cx| {
+        window.activate_window();
+        if !folders.is_empty() {
+            app.open_folders(folders, window, cx);
+        }
+    });
+}
+
+type WindowUpdate = Box<dyn FnOnce(&mut WtmApp, &mut Window, &mut Context<WtmApp>)>;
+
+/// Set while the window opens, which gpui finishes on a later turn. Holds the
+/// menu actions and folders that arrive in between.
+#[derive(Default)]
+struct OpeningWindow(Vec<WindowUpdate>);
+
+impl Global for OpeningWindow {}
+
+/// Run `f` on the window, or as soon as it has opened.
+fn update_window(
+    cx: &mut App,
+    f: impl FnOnce(&mut WtmApp, &mut Window, &mut Context<WtmApp>) + 'static,
+) {
+    if let Some(window) = main_window(cx) {
+        window.update(cx, f).ok();
+    } else if cx.has_global::<OpeningWindow>() {
+        cx.global_mut::<OpeningWindow>().0.push(Box::new(f));
+    }
 }
 
 /// Run `f` on the window, showing it first. Deferred, because a menu action
@@ -330,9 +349,7 @@ pub(crate) fn with_window(
 ) {
     cx.defer(move |cx| {
         show_window(Vec::new(), cx);
-        if let Some(window) = main_window(cx) {
-            window.update(cx, f).ok();
-        }
+        update_window(cx, f);
     });
 }
 
@@ -354,7 +371,7 @@ fn main() {
     wtm::shell_env::load_in_background();
 
     let requests = Rc::new(RefCell::new(OpenRequests::default()));
-    let application = Application::new().with_assets(Assets);
+    let application = gpui_platform::application().with_assets(Assets);
     application.on_open_urls({
         let requests = requests.clone();
         move |urls| requests.borrow_mut().receive(&urls)
@@ -367,7 +384,7 @@ fn main() {
             // theme and menus.
             if requests.borrow().app.is_some() {
                 cx.spawn(async move |cx| {
-                    cx.update(|cx| show_window(Vec::new(), cx)).ok();
+                    cx.update(|cx| show_window(Vec::new(), cx));
                 })
                 .detach();
             }
@@ -474,9 +491,7 @@ impl LaterLaunches {
         } = self;
         cx.spawn(async move |cx| {
             while let Some(folders) = folders.next().await {
-                if cx.update(|cx| show_window(folders, cx)).is_err() {
-                    return;
-                }
+                cx.update(|cx| show_window(folders, cx));
             }
         })
         .detach();
@@ -539,7 +554,8 @@ fn open_window(folders: Vec<PathBuf>, cx: &mut App) {
         ..Default::default()
     };
 
-    cx.open_window(options, |window, cx| {
+    cx.set_global(OpeningWindow::default());
+    let opening = cx.open_window(options, |window, cx| {
         let view = cx.new(|cx| WtmApp::new(initial, prefs, window, cx));
         view.update(cx, |app, cx| app.report_shell_env(cx));
 
@@ -613,13 +629,25 @@ fn open_window(folders: Vec<PathBuf>, cx: &mut App) {
             }
         });
 
-        if !unresolved.is_empty() {
-            view.update(cx, |app, cx| app.open_folders(unresolved, window, cx));
-        }
+        let waiting = cx.remove_global::<OpeningWindow>().0;
+        view.update(cx, |app, cx| {
+            if !unresolved.is_empty() {
+                app.open_folders(unresolved, window, cx);
+            }
+            for update in waiting {
+                update(app, window, cx);
+            }
+        });
 
         view
+    });
+    cx.spawn(async move |cx| {
+        if let Err(e) = opening.await {
+            eprintln!("wtm: could not open the window: {e:#}");
+            cx.update(|cx| cx.quit());
+        }
     })
-    .expect("failed to open the wtm window");
+    .detach();
 }
 
 #[cfg(test)]

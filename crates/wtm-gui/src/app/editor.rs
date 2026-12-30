@@ -122,7 +122,7 @@ impl WtmApp {
         self.editor_prompt = Some(EditorPrompt { path, problem });
         // On the root, not on a button: the Enter key that opened this dialog
         // may still be down, and releasing it would press the button.
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
@@ -221,7 +221,7 @@ impl WtmApp {
         let Some(prompt) = self.editor_prompt.take() else {
             return;
         };
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         self.open_with_editor(prompt.path, Some(command), window, cx);
     }
 

@@ -72,7 +72,7 @@ fn typing_a_command_in_the_dialog_and_pressing_enter_opens(cx: &mut TestAppConte
     cx.run_until_parked();
 
     view.update_in(cx, |app, window, cx| {
-        window.focus(&app.editor_input.focus_handle(cx));
+        window.focus(&app.editor_input.focus_handle(cx), cx);
     });
     cx.simulate_input(&recording_editor(&opened));
     view.read_with(cx, |app, _| {

@@ -63,7 +63,7 @@ impl WtmApp {
         let state = CreateState::new(&repo, self.create_load_id, window, cx);
         let branch_focus = state.branch_input.focus_handle(cx);
         self.dialog = Some(Dialog::Create(state));
-        window.focus(&branch_focus);
+        window.focus(&branch_focus, cx);
         self.load_create_dialog_refs(cx);
         cx.notify();
     }
@@ -123,7 +123,7 @@ impl WtmApp {
         }
         let state = RemoveState::new(info, &repo.config.prune.protected_branches);
         self.dialog = Some(Dialog::Remove(state));
-        window.focus(&self.dialog_safe_focus);
+        window.focus(&self.dialog_safe_focus, cx);
         cx.notify();
     }
 
@@ -151,7 +151,7 @@ impl WtmApp {
         let mut state = PruneState::new();
         state.recompute(&repo, &self.rows);
         self.dialog = Some(Dialog::Prune(state));
-        window.focus(&self.dialog_safe_focus);
+        window.focus(&self.dialog_safe_focus, cx);
         cx.notify();
     }
 
@@ -223,7 +223,7 @@ impl WtmApp {
             || closed_host_dialog
             || closed_editor_prompt
         {
-            window.focus(&self.focus_handle);
+            window.focus(&self.focus_handle, cx);
             cx.notify();
             return;
         }
@@ -558,7 +558,7 @@ impl WtmApp {
         if let Some(Dialog::Create(state)) = &mut self.dialog {
             let input = state.branch_input.clone();
             input.update(cx, |input, cx| input.set_value(name, window, cx));
-            window.focus(&input.focus_handle(cx));
+            window.focus(&input.focus_handle(cx), cx);
         }
         self.set_create_error(None, cx);
     }
@@ -619,7 +619,7 @@ impl WtmApp {
         // the dialog is still open — it just means Escape (bound at the
         // root) keeps closing the dialog while the create streams in,
         // instead of focus dangling on an unmounted element.
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         cx.notify();
 
         // `create_worktree_streaming` is blocking and calls its sink from a
@@ -658,7 +658,7 @@ impl WtmApp {
                     // Back in the form, so typing goes to the name again.
                     let focus = branch_focus.clone();
                     cx.defer(move |cx| {
-                        let _ = window_handle.update(cx, |_, window, _| window.focus(&focus));
+                        let _ = window_handle.update(cx, |_, window, cx| window.focus(&focus, cx));
                     });
                 }
             },
@@ -1059,13 +1059,13 @@ impl WtmApp {
         let state = PaletteState::new(window, cx);
         let input_focus = state.input.focus_handle(cx);
         self.palette = Some(state);
-        window.focus(&input_focus);
+        window.focus(&input_focus, cx);
         cx.notify();
     }
 
     pub(crate) fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.palette.take().is_some() {
-            window.focus(&self.focus_handle);
+            window.focus(&self.focus_handle, cx);
             cx.notify();
         }
     }
@@ -1297,7 +1297,7 @@ impl WtmApp {
             return;
         }
         self.bulk_remove = Some(BulkRemoveState::new(candidates));
-        window.focus(&self.dialog_safe_focus);
+        window.focus(&self.dialog_safe_focus, cx);
         cx.notify();
     }
 
@@ -1367,7 +1367,7 @@ impl WtmApp {
         let state = RunCommandState::new(info, window, cx);
         let input_focus = state.command_input.focus_handle(cx);
         self.run_command = Some(state);
-        window.focus(&input_focus);
+        window.focus(&input_focus, cx);
         cx.notify();
     }
 
@@ -1422,7 +1422,7 @@ impl WtmApp {
         // phase replaces it, taking its focus with it — hand focus back to
         // the root explicitly, the same reasoning
         // `submit_create_dialog` documents for the identical situation.
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         cx.notify();
 
         if let Some(repo_key) = self.active.as_ref().map(|r| r.path().to_path_buf()) {

@@ -107,7 +107,7 @@ impl WtmApp {
             return;
         }
         let focus = self.filter_input.focus_handle(cx);
-        window.focus(&focus);
+        window.focus(&focus, cx);
         cx.notify();
     }
 
@@ -118,7 +118,7 @@ impl WtmApp {
         self.filter_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.clamp_selection_to_filter(cx);
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
@@ -360,9 +360,9 @@ impl WtmApp {
         &mut self,
         _: &FocusNext,
         window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
-        window.focus_next();
+        window.focus_next(cx);
     }
 
     /// Shift-Tab counterpart to [`Self::on_focus_next`].
@@ -370,9 +370,9 @@ impl WtmApp {
         &mut self,
         _: &FocusPrev,
         window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
-        window.focus_prev();
+        window.focus_prev(cx);
     }
 
     // -------------------------------------------------------------

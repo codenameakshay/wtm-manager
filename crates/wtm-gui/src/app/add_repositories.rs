@@ -333,7 +333,7 @@ impl WtmApp {
             repos,
             cut_short,
         }));
-        window.focus(&self.dialog_safe_focus);
+        window.focus(&self.dialog_safe_focus, cx);
         cx.notify();
     }
 

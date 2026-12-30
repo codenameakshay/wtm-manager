@@ -266,6 +266,40 @@ fn switching_project_closes_every_overlay_and_resets_repo_state(cx: &mut TestApp
     });
 }
 
+/// Runs tasks only until the window is open, so what it queued is still waiting.
+fn opened_window(cx: &mut TestAppContext) -> gpui::WindowHandle<WtmApp> {
+    while cx.windows().is_empty() {
+        assert!(cx.executor().tick(), "the window never opened");
+    }
+    cx.windows()[0].downcast::<WtmApp>().unwrap()
+}
+
+/// gpui opens a window on a later turn. A second launch or a menu action that
+/// arrives before that uses the window that is opening.
+#[gpui::test]
+fn requests_while_the_window_opens_reach_it(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let second = fx.sibling_repo("second");
+    super::integration_tests::disable_watcher_for_tests();
+
+    cx.update(|cx| {
+        theme::init(cx);
+        crate::show_window(vec![fx.root().to_path_buf()], cx);
+        crate::show_window(vec![second.clone()], cx);
+        crate::with_window(cx, |app, _, _| app.detail_tab = DetailTab::Changes);
+    });
+    cx.run_until_parked();
+
+    assert_eq!(cx.windows().len(), 1);
+    let window = cx.windows()[0].downcast::<WtmApp>().unwrap();
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.active.as_ref().unwrap().path(), second);
+            assert_eq!(app.detail_tab, DetailTab::Changes);
+        })
+        .unwrap();
+}
+
 /// Closing a window saves its frame and invalidates any earlier background
 /// `prefs::save` from `begin_activate_repo`, and a closed window's stale save
 /// can never overwrite a reopened window's newer preferences.
@@ -281,14 +315,14 @@ fn closed_window_cannot_overwrite_newer_preferences(cx: &mut TestAppContext) {
     });
     // Close BEFORE parking background tasks so Window 1's `begin_activate_repo`
     // background save is still queued when `close_window` saves the frame.
-    let window1 = cx.windows()[0].downcast::<WtmApp>().unwrap();
+    let window1 = opened_window(cx);
     window1
         .update(cx, |app, window, _| menus::close_window(app, window))
         .unwrap();
 
     // Immediately reopen Window 2 on `second` and change appearance to Dark.
     cx.update(|cx| crate::show_window(vec![second.clone()], cx));
-    let window2 = cx.windows()[0].downcast::<WtmApp>().unwrap();
+    let window2 = opened_window(cx);
     window2
         .update(cx, |app, window, cx| {
             app.set_appearance(Appearance::Dark, window, cx);

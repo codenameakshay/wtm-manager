@@ -698,7 +698,7 @@ impl WtmApp {
         let state = AddHostState::new(window, cx);
         let name_focus = state.name.focus_handle(cx);
         self.host_dialog = Some(HostDialog::Add(state));
-        window.focus(&name_focus);
+        window.focus(&name_focus, cx);
         cx.notify();
     }
 
@@ -834,7 +834,7 @@ impl WtmApp {
             groups,
             force: false,
         }));
-        window.focus(&self.dialog_safe_focus);
+        window.focus(&self.dialog_safe_focus, cx);
         cx.notify();
     }
 
@@ -1172,7 +1172,7 @@ impl WtmApp {
         let list_handle = view.scroll.0.borrow().base_handle.clone();
         let edges = ui::scroll_edges(
             f32::from(list_handle.offset().y),
-            f32::from(list_handle.max_offset().height),
+            f32::from(list_handle.max_offset().y),
         );
         div()
             .relative()
@@ -1219,7 +1219,7 @@ impl WtmApp {
                             .collect()
                     }),
                 )
-                .track_scroll(view.scroll.clone())
+                .track_scroll(&view.scroll)
                 .flex_1()
                 .px(px(theme::SPACE_8))
                 .pb(px(theme::SPACE_8)),

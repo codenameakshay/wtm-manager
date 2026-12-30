@@ -397,7 +397,7 @@ fn render_progress(
                                 .collect()
                         }),
                     )
-                    .track_scroll(progress.scroll.clone())
+                    .track_scroll(&progress.scroll)
                     .flex_1()
                     .px(px(SPACE_8))
                     .py(px(SPACE_8)),

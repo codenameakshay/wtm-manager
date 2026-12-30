@@ -734,7 +734,7 @@ impl WtmApp {
                         let list_handle = self.list_scroll.0.borrow().base_handle.clone();
                         let edges = ui::scroll_edges(
                             f32::from(list_handle.offset().y),
-                            f32::from(list_handle.max_offset().height),
+                            f32::from(list_handle.max_offset().y),
                         );
                         div()
                             .relative()
@@ -862,7 +862,7 @@ impl WtmApp {
                                         },
                                     ),
                                 )
-                                .track_scroll(self.list_scroll.clone())
+                                .track_scroll(&self.list_scroll)
                                 .flex_1()
                                 .px(px(theme::SPACE_8))
                                 .on_mouse_down(MouseButton::Right, empty_space_menu),
@@ -1484,7 +1484,7 @@ impl WtmApp {
                             .collect()
                     }),
                 )
-                .track_scroll(self.files_tree_scroll.clone())
+                .track_scroll(&self.files_tree_scroll)
                 .flex_1()
                 .py(px(6.0))
                 .into_any_element()
@@ -1522,7 +1522,7 @@ impl WtmApp {
                             .collect()
                     }),
                 )
-                .track_scroll(self.files_diff_scroll.clone())
+                .track_scroll(&self.files_diff_scroll)
                 .flex_1()
                 .p(px(14.0))
                 .into_any_element()
@@ -1577,7 +1577,7 @@ impl WtmApp {
                             .collect()
                     }),
                 )
-                .track_scroll(self.changes_scroll.clone())
+                .track_scroll(&self.changes_scroll)
                 .flex_1()
                 .p(px(14.0))
                 .into_any_element()
@@ -1585,7 +1585,7 @@ impl WtmApp {
         };
         let edges = ui::scroll_edges(
             f32::from(changes_handle.offset().y),
-            f32::from(changes_handle.max_offset().height),
+            f32::from(changes_handle.max_offset().y),
         );
         div()
             .relative()

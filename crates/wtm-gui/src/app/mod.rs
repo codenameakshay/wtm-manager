@@ -849,7 +849,7 @@ impl Render for WtmApp {
         // `submit_create_dialog` return focus to the root explicitly
         // instead of leaning on this check to notice.
         if !self.overlay_open() && !self.focus_handle.contains_focused(window, cx) {
-            window.focus(&self.focus_handle);
+            window.focus(&self.focus_handle, cx);
         }
 
         // At most one of the dialog / settings / palette / bulk-remove

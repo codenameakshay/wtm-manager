@@ -23,7 +23,7 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    anchored, deferred, div, px, AnyElement, App, Corner, FocusHandle, KeyDownEvent, MouseButton,
+    anchored, deferred, div, px, Anchor, AnyElement, App, FocusHandle, KeyDownEvent, MouseButton,
     Pixels, Point, SharedString, Window,
 };
 
@@ -226,8 +226,8 @@ impl ContextMenu {
             .absolute()
             .inset_0()
             .occlude()
-            .on_mouse_down(MouseButton::Left, move |_event, window, _cx| {
-                Self::dismiss(&catcher_state, window);
+            .on_mouse_down(MouseButton::Left, move |_event, window, cx| {
+                Self::dismiss(&catcher_state, window, cx);
             });
 
         let key_state = self.state.clone();
@@ -257,7 +257,7 @@ impl ContextMenu {
                 div().absolute().inset_0().child(catcher).child(
                     anchored()
                         .position(position)
-                        .anchor(Corner::TopLeft)
+                        .anchor(Anchor::TopLeft)
                         .snap_to_window_with_margin(px(SPACE_8))
                         .child(panel),
                 ),
@@ -282,7 +282,7 @@ impl ContextMenu {
         drop(handle_slot);
         drop(borrow);
         if !handle.is_focused(window) {
-            window.focus(&handle);
+            window.focus(&handle, cx);
         }
         Some(handle)
     }
@@ -291,11 +291,11 @@ impl ContextMenu {
     /// focus preceded it. Every internal dismissal path — outside click,
     /// Escape, selection — goes through this, which is what lets the menu
     /// close itself without the host's cooperation.
-    fn dismiss(state: &Rc<RefCell<Option<OpenState>>>, window: &mut Window) {
+    fn dismiss(state: &Rc<RefCell<Option<OpenState>>>, window: &mut Window, cx: &mut App) {
         let old = state.borrow_mut().take();
         if let Some(old) = old {
             if let Some(previous) = old.previous_focus.into_inner() {
-                window.focus(&previous);
+                window.focus(&previous, cx);
             }
         }
         window.refresh();
@@ -326,7 +326,7 @@ impl ContextMenu {
         if !allowed {
             return;
         }
-        Self::dismiss(state, window);
+        Self::dismiss(state, window, cx);
         on_select(id, window, cx);
     }
 
@@ -338,7 +338,7 @@ impl ContextMenu {
         cx: &mut App,
     ) {
         match event.keystroke.key.as_str() {
-            "escape" => Self::dismiss(state, window),
+            "escape" => Self::dismiss(state, window, cx),
             "down" => Self::move_highlight(state, 1, window),
             "up" => Self::move_highlight(state, -1, window),
             "enter" => Self::activate_highlighted(state, on_select, window, cx),
@@ -381,7 +381,7 @@ impl ContextMenu {
             }
             item.id.clone()
         };
-        Self::dismiss(state, window);
+        Self::dismiss(state, window, cx);
         on_select(id.as_ref(), window, cx);
     }
 
