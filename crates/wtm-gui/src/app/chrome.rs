@@ -584,12 +584,8 @@ impl WtmApp {
         let multi_count = self.multi_selected.len();
         // While the filter has the keyboard, it stays the focused control, so
         // the row that ↑/↓ and Enter act on is read out instead.
-        let filtering = self
-            .filter_input
-            .focus_handle(cx)
-            .is_focused(window)
-            .then(|| self.selected_branch())
-            .flatten();
+        let filtering = self.filter_input.focus_handle(cx).is_focused(window);
+        let filter_selected = self.selected_branch().filter(|_| filtering);
 
         // A bounded content column: on a wide window, full-width rows strand
         // the status pills a screen away from the branch they describe.
@@ -625,6 +621,7 @@ impl WtmApp {
                                 shown,
                                 total,
                                 self.loading,
+                                filtering,
                                 cx,
                             )))
                             .child(
@@ -917,7 +914,7 @@ impl WtmApp {
                             })
                             .child(ui::scrollbar("worktree-list-scrollbar", &list_handle))
                     })
-                    .when_some(filtering, |this, branch| {
+                    .when_some(filter_selected, |this, branch| {
                         this.child(ui::announcement("filter-selected", branch))
                     }),
             )

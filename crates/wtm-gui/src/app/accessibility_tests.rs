@@ -239,7 +239,10 @@ fn the_main_window_names_every_control(cx: &mut TestAppContext) {
         rows.iter().find(|r| r.starts_with(&start)).unwrap()
     };
     let feature = row("feature-x, 1 dirty, new, ");
-    assert!(feature.contains("repo-worktrees/feature-x"), "{feature}");
+    let folder = Path::new("repo-worktrees").join("feature-x");
+    // `describe` prints a Windows `\\` escaped.
+    let folder = format!("{:?}", folder.display().to_string());
+    assert!(feature.contains(folder.trim_matches('"')), "{feature}");
     assert!(feature.ends_with(" selected"), "{feature}");
     assert!(row("main, main worktree, clean, ").contains("repo"));
     row("locked-one, locked, new, ");

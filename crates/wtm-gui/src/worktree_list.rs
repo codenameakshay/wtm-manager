@@ -626,7 +626,16 @@ pub fn render_row(
 /// the exact wording the type-to-filter feature promises, so the header
 /// itself is proof the filter is doing something rather than the list
 /// simply being short.
-pub fn render_header(shown: usize, total: usize, loading: bool, cx: &App) -> impl IntoElement {
+///
+/// `announce` is for typing in the filter. Otherwise the count would be read
+/// out again each time a dialog closes and the list comes back.
+pub fn render_header(
+    shown: usize,
+    total: usize,
+    loading: bool,
+    announce: bool,
+    cx: &App,
+) -> impl IntoElement {
     let theme = Theme::of(cx);
     let count_text = if shown == total {
         match total {
@@ -651,9 +660,13 @@ pub fn render_header(shown: usize, total: usize, loading: bool, cx: &App) -> imp
         .text_size(px(ui::TEXT_SM))
         .text_color(theme.text_faint)
         .child(
-            ui::announces(div(), "worktree-count", count_text.clone(), false)
-                .flex_none()
-                .child(count_text),
+            if announce {
+                ui::announces(div(), "worktree-count", count_text.clone(), false)
+            } else {
+                ui::reads_as(div(), "worktree-count", count_text.clone())
+            }
+            .flex_none()
+            .child(count_text),
         )
         .when(loading, |this| {
             this.child(

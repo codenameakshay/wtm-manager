@@ -60,12 +60,11 @@ pub enum DetailTab {
 
 /// # Why fact/commit values below use a *definite* pixel width, not `flex_1`
 ///
-/// gpui 0.2.2 has a text-measurement caching bug that makes `.truncate()`
+/// gpui 0.2.2 had a text-measurement caching bug that made `.truncate()`
 /// silently never ellipsize inside a flex chain that gets measured more
 /// than once during layout (nearly every real chain, once panels/rows nest
-/// a couple of levels deep). It is not fixed in a newer release either:
-/// 0.2.2 is the newest `gpui` on crates.io as of this writing, so there is
-/// no upgrade path out of it.
+/// a couple of levels deep). 0.3.0 fixes it; the widths stay because they are
+/// exact here (see DESIGN.md, "Text is shortened by hand").
 ///
 /// The mechanism (`gpui-0.2.2/src/elements/text.rs`,
 /// `TextLayout::layout`'s measured-layout closure): the text element caches
