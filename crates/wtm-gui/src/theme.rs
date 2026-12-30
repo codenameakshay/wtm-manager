@@ -776,12 +776,14 @@ impl Theme {
                 offset: point(px(0.0), px(2.0)),
                 blur_radius: px(4.0),
                 spread_radius: px(0.0),
+                inset: false,
             },
             BoxShadow {
                 color: hsla(0.0, 0.0, 0.0, a2),
                 offset: point(px(0.0), px(8.0)),
                 blur_radius: px(24.0),
                 spread_radius: px(0.0),
+                inset: false,
             },
         ]
     }
@@ -798,12 +800,14 @@ impl Theme {
                 offset: point(px(0.0), px(4.0)),
                 blur_radius: px(8.0),
                 spread_radius: px(0.0),
+                inset: false,
             },
             BoxShadow {
                 color: hsla(0.0, 0.0, 0.0, a2),
                 offset: point(px(0.0), px(16.0)),
                 blur_radius: px(48.0),
                 spread_radius: px(0.0),
+                inset: false,
             },
         ]
     }

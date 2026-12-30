@@ -122,9 +122,10 @@ pub(super) struct AddHostState {
 
 impl AddHostState {
     fn new(window: &mut Window, cx: &mut Context<WtmApp>) -> Self {
-        let (name, name_sub) = host_field("vps", window, cx);
-        let (destination, destination_sub) = host_field("vps or ubuntu@1.2.3.4", window, cx);
-        let (roots, roots_sub) = host_field("~ (default)", window, cx);
+        let (name, name_sub) = host_field("Name", "vps", window, cx);
+        let (destination, destination_sub) =
+            host_field("SSH destination", "vps or ubuntu@1.2.3.4", window, cx);
+        let (roots, roots_sub) = host_field(ROOTS_LABEL, "~ (default)", window, cx);
         Self {
             name,
             destination,
@@ -135,12 +136,16 @@ impl AddHostState {
     }
 }
 
+/// Label of the roots field, also what a screen reader calls it.
+const ROOTS_LABEL: &str = "Roots (comma-separated, optional)";
+
 fn host_field(
+    name: &'static str,
     placeholder: &'static str,
     window: &mut Window,
     cx: &mut Context<WtmApp>,
 ) -> (Entity<TextInput>, Subscription) {
-    let input = cx.new(|cx| TextInput::new(placeholder, window, cx));
+    let input = cx.new(|cx| TextInput::new(name, placeholder, window, cx));
     let sub = cx.subscribe_in(&input, window, {
         move |app: &mut WtmApp, _input, event, window, cx| match event {
             InputEvent::Submit => app.submit_add_host(window, cx),
@@ -424,8 +429,7 @@ fn plural(n: usize) -> &'static str {
     }
 }
 
-/// Text already truncated in Rust (gpui 0.2.2's `.truncate()` is broken, see
-/// `detail_panel::LABEL_WIDTH`). It never shrinks, so its natural width is
+/// Text already truncated in Rust (see `detail_panel::LABEL_WIDTH`). It never shrinks, so its natural width is
 /// the right one; a width from `ui::CHAR_WIDTH_APPROX`, a small-monospace
 /// estimate, would clip larger or bold text.
 fn text_box(text: String) -> Div {
@@ -621,6 +625,9 @@ impl WtmApp {
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        if self.overlay_open() {
+            return;
+        }
         let items = vec![
             MenuItem::action("rescan", "Rescan").icon(icons::REFRESH),
             MenuItem::action("copy-destination", "Copy Destination").icon(icons::COPY),
@@ -698,7 +705,7 @@ impl WtmApp {
         let state = AddHostState::new(window, cx);
         let name_focus = state.name.focus_handle(cx);
         self.host_dialog = Some(HostDialog::Add(state));
-        window.focus(&name_focus);
+        self.focus_overlay(&name_focus, window, cx);
         cx.notify();
     }
 
@@ -834,7 +841,7 @@ impl WtmApp {
             groups,
             force: false,
         }));
-        window.focus(&self.dialog_safe_focus);
+        self.focus_overlay(&self.dialog_safe_focus.clone(), window, cx);
         cx.notify();
     }
 
@@ -945,13 +952,22 @@ impl WtmApp {
                     .pb(px(theme::SPACE_2))
                     .text_size(px(ui::TEXT_XS))
                     .text_color(theme.text_ghost)
-                    .child("Hosts"),
+                    .child(ui::text("Hosts")),
             )
-            .children(self.hosts.iter().map(|host| {
-                self.render_host_row(host, shown == Some(host.name.as_str()), theme, cx)
-            }))
             .child(
-                ui::action_row("add-host", icons::PLUS, "Add Host…", None, theme).on_click(
+                div()
+                    .id("hosts")
+                    .role(Role::ListBox)
+                    .aria_label("Hosts")
+                    .flex()
+                    .flex_col()
+                    .gap(px(theme::SPACE_2))
+                    .children(self.hosts.iter().map(|host| {
+                        self.render_host_row(host, shown == Some(host.name.as_str()), theme, cx)
+                    })),
+            )
+            .child(
+                ui::action_row("add-host", icons::PLUS, "Add Host…", None, theme).on_press(
                     cx.listener(|this, _, window, cx| this.open_add_host_dialog(window, cx)),
                 ),
             )
@@ -966,6 +982,7 @@ impl WtmApp {
     ) -> impl IntoElement {
         ui::row(
             SharedString::from(format!("host-{}", host.name)),
+            format!("{}, {}", host.name, host.destination),
             is_shown,
             theme,
         )
@@ -984,7 +1001,7 @@ impl WtmApp {
                 .text_size(px(ui::TEXT_SM))
                 .text_color(theme.text_muted),
         )
-        .on_click(cx.listener({
+        .on_press(cx.listener({
             let host = host.clone();
             move |this, _, _window, cx| this.select_host(host.clone(), cx)
         }))
@@ -997,6 +1014,12 @@ impl WtmApp {
                 }
             }),
         )
+        .on_action(cx.listener({
+            let name = host.name.clone();
+            move |this, _: &ShowContextMenu, _, cx| {
+                this.open_host_context_menu(name.clone(), KEYBOARD_MENU_POSITION, cx);
+            }
+        }))
     }
 
     // -------------------------------------------------------------
@@ -1049,11 +1072,18 @@ impl WtmApp {
                     .gap(px(theme::SPACE_8))
                     .text_size(px(ui::TEXT_SM))
                     .child(
-                        text_box(truncate_tail(&view.host.destination, 40))
-                            .font_family(theme.font_mono)
-                            .text_color(theme.text_muted),
+                        ui::reads_as(
+                            text_box(truncate_tail(&view.host.destination, 40)),
+                            "host-destination",
+                            view.host.destination.clone(),
+                        )
+                        .font_family(theme.font_mono)
+                        .text_color(theme.text_muted),
                     )
-                    .child(text_box(summary).text_color(theme.text_faint)),
+                    .child(
+                        ui::announces(text_box(summary.clone()), "host-summary", summary, false)
+                            .text_color(theme.text_faint),
+                    ),
             )
             .child(
                 ui::toolbar_button(
@@ -1067,7 +1097,7 @@ impl WtmApp {
                     ButtonVariant::Secondary,
                     &theme,
                 )
-                .on_click(cx.listener(|this, _, _window, cx| this.scan_host(cx))),
+                .on_press(cx.listener(|this, _, _window, cx| this.scan_host(cx))),
             );
 
         let body: AnyElement = match &view.repos {
@@ -1139,7 +1169,7 @@ impl WtmApp {
                                         ButtonVariant::Secondary,
                                         &theme,
                                     )
-                                    .on_click(
+                                    .on_press(
                                         cx.listener(|this, _, _window, cx| this.scan_host(cx)),
                                     ),
                                 ),
@@ -1172,9 +1202,12 @@ impl WtmApp {
         let list_handle = view.scroll.0.borrow().base_handle.clone();
         let edges = ui::scroll_edges(
             f32::from(list_handle.offset().y),
-            f32::from(list_handle.max_offset().height),
+            f32::from(list_handle.max_offset().y),
         );
         div()
+            .id("host-worktrees")
+            .role(Role::ListBox)
+            .aria_label("Worktrees on this host")
             .relative()
             .flex_1()
             .min_h_0()
@@ -1219,7 +1252,7 @@ impl WtmApp {
                             .collect()
                     }),
                 )
-                .track_scroll(view.scroll.clone())
+                .track_scroll(&view.scroll)
                 .flex_1()
                 .px(px(theme::SPACE_8))
                 .pb(px(theme::SPACE_8)),
@@ -1265,10 +1298,10 @@ impl WtmApp {
         .flex_1()
         .min_w_0();
         let row = if worktree.info.is_main {
-            row
+            ui::disabled(row)
         } else {
             let path = worktree.info.path.clone();
-            row.on_click(cx.listener(move |this, _, _window, cx| {
+            row.on_press(cx.listener(move |this, _, _window, cx| {
                 this.toggle_host_selection(path.clone(), cx);
             }))
         };
@@ -1332,6 +1365,13 @@ impl WtmApp {
                     .overflow_hidden()
                     .child(
                         text_box(name)
+                            .id(("host-repo", repo_ix))
+                            .role(Role::Heading)
+                            .aria_label(format!(
+                                "{}, {}, {stats}",
+                                repo.name,
+                                ui::display_path(&repo.path)
+                            ))
                             .text_size(px(ui::TEXT_BASE))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(theme.text),
@@ -1357,7 +1397,8 @@ impl WtmApp {
                                 ButtonVariant::Secondary,
                                 theme,
                             )
-                            .on_click(cx.listener(
+                            .aria_label(format!("Clean Up {}", repo.name))
+                            .on_press(cx.listener(
                                 move |this, _, window, cx| {
                                     this.open_host_cleanup(&repo_path, window, cx);
                                 },
@@ -1405,20 +1446,16 @@ impl WtmApp {
                 state.destination.clone(),
                 theme,
             ))
-            .child(labeled_field(
-                "Roots (comma-separated, optional)",
-                state.roots.clone(),
-                theme,
-            ))
+            .child(labeled_field(ROOTS_LABEL, state.roots.clone(), theme))
             .child(
                 div()
                     .text_size(px(ui::TEXT_XS))
                     .text_color(theme.text_ghost)
-                    .child(format!(
+                    .child(ui::text(format!(
                         "Key-based login only: wtm never asks for a password. \
                          “ssh {destination}” must connect without asking for \
                          anything. The host is saved even if it can't connect yet."
-                    )),
+                    ))),
             )
             .when_some(state.error.clone(), |this, error| {
                 this.child(ui::inline_error(error, theme))
@@ -1427,7 +1464,7 @@ impl WtmApp {
                 ui::modal_footer(theme)
                     .child(
                         ui::button("add-host-cancel", "Cancel", ButtonVariant::Secondary, theme)
-                            .on_click(
+                            .on_press(
                                 cx.listener(|this, _, window, cx| this.close_dialog(window, cx)),
                             ),
                     )
@@ -1438,15 +1475,13 @@ impl WtmApp {
                             ButtonVariant::Primary,
                             theme,
                         )
-                        .on_click(
+                        .on_press(
                             cx.listener(|this, _, window, cx| this.submit_add_host(window, cx)),
                         ),
                     ),
             );
 
-        let card = ui::modal_card(440.0, theme)
-            .id("add-host-dialog-card")
-            .on_click(|_, _, cx| cx.stop_propagation())
+        let card = ui::modal_card("add-host-dialog-card", "Add Host", 440.0, theme)
             .child(ui::modal_header(
                 "Add Host",
                 Some("List and clean up repositories on another machine over SSH"),
@@ -1510,10 +1545,10 @@ impl WtmApp {
                 div()
                     .text_size(px(ui::TEXT_BASE))
                     .text_color(theme.text_muted)
-                    .child(format!(
+                    .child(ui::text(format!(
                         "{count} worktree{} will be removed:",
                         plural(count)
-                    )),
+                    ))),
             );
 
         if any_at_risk {
@@ -1530,7 +1565,7 @@ impl WtmApp {
                         false,
                         theme,
                     )
-                    .on_click(cx.listener(|this, _, _window, cx| this.toggle_host_force(cx))),
+                    .on_press(cx.listener(|this, _, _window, cx| this.toggle_host_force(cx))),
                 );
         }
 
@@ -1542,20 +1577,35 @@ impl WtmApp {
                 .gap(px(theme::SPACE_4))
                 .max_h(px(260.0))
                 .overflow_y_scroll()
-                .children(state.groups.iter().flat_map(move |(repo_path, entries)| {
-                    std::iter::once(
-                        div()
-                            .pt(px(theme::SPACE_4))
-                            .font_family(theme.font_mono)
-                            .text_size(px(ui::TEXT_XS))
-                            .text_color(theme.text_ghost)
-                            .child(truncate_path_tail(&ui::display_path(repo_path), 56))
-                            .into_any_element(),
-                    )
-                    .chain(entries.iter().map(move |(c, _)| {
-                        dialogs::render_candidate_row(c, force, theme).into_any_element()
-                    }))
-                })),
+                .children(state.groups.iter().enumerate().flat_map(
+                    move |(group_ix, (repo_path, entries))| {
+                        std::iter::once(
+                            div()
+                                .pt(px(theme::SPACE_4))
+                                .font_family(theme.font_mono)
+                                .text_size(px(ui::TEXT_XS))
+                                .text_color(theme.text_ghost)
+                                .id(("host-confirm-group", group_ix))
+                                .role(Role::Label)
+                                .aria_value(ui::display_path(repo_path))
+                                .child(truncate_path_tail(&ui::display_path(repo_path), 56))
+                                .into_any_element(),
+                        )
+                        .chain(entries.iter().enumerate().map(
+                            move |(entry_ix, (c, _))| {
+                                dialogs::render_candidate_row(
+                                    SharedString::from(format!(
+                                        "host-candidate-{group_ix}-{entry_ix}"
+                                    )),
+                                    c,
+                                    force,
+                                    theme,
+                                )
+                                .into_any_element()
+                            },
+                        ))
+                    },
+                )),
         );
 
         if freed > 0 {
@@ -1563,16 +1613,24 @@ impl WtmApp {
                 div()
                     .text_size(px(ui::TEXT_SM))
                     .text_color(theme.text_muted)
-                    .child(format!("Frees about {}.", remote::format_size(freed))),
+                    .child(ui::text(format!(
+                        "Frees about {}.",
+                        remote::format_size(freed)
+                    ))),
             );
         }
         body = body.child(destructive_count_line(going, "remove", theme));
         if busy {
             body = body.child(
-                div()
-                    .text_size(px(ui::TEXT_SM))
-                    .text_color(theme.text_muted)
-                    .child(format!("Removing on {host_name}…")),
+                ui::announces(
+                    div(),
+                    "host-removing",
+                    format!("Removing on {host_name}…"),
+                    false,
+                )
+                .text_size(px(ui::TEXT_SM))
+                .text_color(theme.text_muted)
+                .child(format!("Removing on {host_name}…")),
             );
         }
 
@@ -1586,7 +1644,7 @@ impl WtmApp {
             ui::disabled(confirm.opacity(0.4)).into_any_element()
         } else {
             confirm
-                .on_click(cx.listener(|this, _, _window, cx| this.confirm_host_dialog(cx)))
+                .on_press(cx.listener(|this, _, _window, cx| this.confirm_host_dialog(cx)))
                 .into_any_element()
         };
         body = body.child(
@@ -1600,14 +1658,13 @@ impl WtmApp {
                         theme,
                     )
                     .track_focus(&self.dialog_safe_focus)
-                    .on_click(cx.listener(|this, _, window, cx| this.close_dialog(window, cx))),
+                    .on_press(cx.listener(|this, _, window, cx| this.close_dialog(window, cx))),
                 )
                 .child(confirm),
         );
 
-        let card = ui::modal_card(440.0, theme)
-            .id("host-confirm-dialog-card")
-            .on_click(|_, _, cx| cx.stop_propagation())
+        let card = ui::modal_card("host-confirm-dialog-card", title, 440.0, theme)
+            .role(gpui::Role::AlertDialog)
             .child(ui::modal_header(title, Some(&subtitle), theme))
             .child(body);
         present_modal("host-confirm-dialog", card, cx)

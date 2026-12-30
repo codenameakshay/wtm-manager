@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::prelude::*;
-use gpui::{div, px, svg, AnyElement, App, Div, Hsla, SharedString, Stateful};
+use gpui::{div, px, svg, AnyElement, App, Div, Hsla, Role, SharedString, Stateful};
 
 use crate::assets::icons;
 use crate::data::{FileEntry, FileStatus};
@@ -500,7 +500,19 @@ pub fn render_flat_row(
         }
     });
 
-    ui::row(id, is_selected, theme)
+    let name = match (row.status, row.dir.as_ref()) {
+        (Some(status), _) => format!("{}, {}", row.name, status_label(status)),
+        (None, Some(dir)) if expanded && dir.loading => format!("{}, loading", row.name),
+        (None, Some(FlatDirState { error: Some(e), .. })) if expanded => {
+            format!("{}, could not be read: {e}", row.name)
+        }
+        _ => row.name.to_string(),
+    };
+
+    ui::row(id, name.clone(), is_selected, theme)
+        .role(Role::TreeItem)
+        .aria_level(row.depth + 1)
+        .when(row.is_dir, |this| ui::expandable(this, &name, expanded))
         // `ui::row` already rounds at `RADIUS_ROW` internally — no need to
         // restate it here.
         .h(px(ROW_HEIGHT))

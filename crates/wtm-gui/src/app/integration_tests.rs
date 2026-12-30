@@ -420,6 +420,10 @@ fn open_app_with_prefs(
     // and confirming `main.rs` already performs the equivalent activation
     // at real startup, before any user interaction is possible.
     cx.update(|window, _| window.activate_window());
+    // As if a screen reader were running. In debug builds gpui then panics on
+    // two elements with the same id and on focus it cannot report, so every
+    // test in this crate checks for those.
+    cx.simulate_accessibility_activation();
     (view, cx)
 }
 
@@ -449,13 +453,13 @@ pub(super) fn run_until<T: 'static>(
     // move the virtual clock to the next timer instead of failing; a state
     // that never arrives still fails with a message, not a hang.
     let executor = cx.executor().clone();
-    let dispatcher = executor.dispatcher.as_test().unwrap();
+    let dispatcher = executor.dispatcher().as_test().unwrap();
     let mut nudges = 0;
     while !view.read_with(cx, |v, _| predicate(v)) {
         if !executor.tick() {
             nudges += 1;
             assert!(
-                nudges < 100_000 && dispatcher.advance_clock_to_next_delayed(),
+                nudges < 100_000 && dispatcher.advance_clock_to_next_timer(),
                 "dispatcher fully parked before the expected state was ever reached"
             );
         }
@@ -907,7 +911,7 @@ fn base_ref_picker_lists_filters_and_chosen_base_is_honored(cx: &mut TestAppCont
             panic!("dialog must be open");
         };
         let handle = state.base_input.focus_handle(cx);
-        window.focus(&handle);
+        window.focus(&handle, cx);
     });
     cx.run_until_parked();
 
@@ -1897,7 +1901,7 @@ fn escape_closes_picker_then_dialog_then_is_a_noop(cx: &mut TestAppContext) {
             panic!("dialog must be open");
         };
         let handle = state.base_input.focus_handle(cx);
-        window.focus(&handle);
+        window.focus(&handle, cx);
     });
     cx.run_until_parked();
     view.read_with(cx, |app, _| {
@@ -2659,7 +2663,7 @@ fn settings_terminal_field_escape_closes_and_typing_updates_prefs(cx: &mut TestA
     view.update_in(cx, |app, window, cx| {
         app.on_open_settings(&OpenSettings, window, cx);
         let handle = app.terminal_input.focus_handle(cx);
-        window.focus(&handle);
+        window.focus(&handle, cx);
     });
     view.read_with(cx, |app, _| {
         assert!(app.settings_open, "settings must be open")

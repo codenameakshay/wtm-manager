@@ -24,4 +24,4 @@ Status values: TODO | IN PROGRESS | DONE | BLOCKED | REJECTED
 - **Apple notarization.** Real Gatekeeper friction, but it is an Apple Developer ID / CI secrets problem, not a feature. Track as 0.11 ops.
 - **Path-prefix guessing** (`t3code-*`, `.claude/worktrees/`, `cursor/`) as creator labels. Layouts change; false labels are worse than none.
 - **Changing `wtm add <branch>` to auto-suffix on `BranchInUse`.** Silent extra branches would surprise the GUI/TUI, which share `create_core`. Unique create must be an explicit flag.
-- **`ink`/`hairline` gpui truncation workarounds.** DESIGN.md documents these as required around gpui 0.2.2 bugs. Do not "clean them up."
+- **`ink`/`hairline` gpui truncation workarounds.** DESIGN.md documents these as required around old gpui 0.2.2 bugs. Do not "clean them up."

@@ -591,7 +591,7 @@ Interactive picker cancellation is a silent success. No other logic.
 ## crates/wtm-gui/src/{theme,motion,ui}.rs — visual system
 
 A separate crate from everything above (`crates/wtm-gui/`, the desktop app;
-depends on `gpui = "0.2.2"` from crates.io, not a Zed git fork). The `src/`
+depends on `gpui = "0.3.0"` from crates.io, not a Zed git fork). The `src/`
 convention at the top of this file (`crate::error::Result`) does not apply
 here — `wtm-gui` is a `gpui::App` with its own error handling. This section
 is the contract for its token/motion system, the thing most likely to be
@@ -682,14 +682,19 @@ collapsing the animation's duration to zero; call sites never branch on it
 themselves. `reduce_motion` is a real, persisted `Prefs` field, applied at
 startup and on toggle exactly like `appearance`.
 
-### The two gpui 0.2.2 text bugs
+### Text is shortened by hand
 
-The single easiest way to reintroduce a real defect here is to "clean up"
-the manual truncation below back into a plain `.truncate()`. Don't — gpui
-0.2.2 has two independent text bugs, neither fixed in a later release
-(0.2.2 is the newest `gpui` on crates.io as of this writing, so there is no
-upgrade path out of either). Full mechanism trace lives on
-`detail_panel.rs`'s `LABEL_WIDTH` doc; summary:
+gpui 0.2.2 had two text bugs, described below, so this crate shortens text
+itself. 0.3.0 measures text again when the width changes and draws a real
+"…". The hand-made shortening stays: it keeps the end of a path, and it
+decides what to drop from a row first. Don't replace it with a plain
+`.truncate()` without looking at the real window at several widths.
+
+Because `.truncate()` now adds "…" too, never put it on a box with an
+*estimated* width: text a pixel wider than the estimate gets shortened.
+`worktree_list.rs` gives the branch name and path a maximum instead. The
+old bugs, for reference (`detail_panel.rs`'s `LABEL_WIDTH` doc has the full
+trace):
 
 1. **Measurement caching.** The text element caches its measured size keyed
    on `wrap_width`, but `wrap_width` is *unconditionally* `None` for

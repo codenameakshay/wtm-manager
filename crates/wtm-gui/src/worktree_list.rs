@@ -422,6 +422,46 @@ fn line2_layout(
     }
 }
 
+/// What a screen reader says for a row: everything the card shows, with the
+/// full path, and without the colors that carry meaning on screen.
+fn row_name(info: &WorktreeInfo, awaiting_status: bool, trailing: Option<&str>) -> String {
+    let mut parts = vec![info.display_name().to_string()];
+    if info.is_main {
+        parts.push("main worktree".to_string());
+    }
+    if info.is_locked {
+        parts.push("locked".to_string());
+    }
+    parts.push(status_text(info, awaiting_status));
+    parts.push(ui::display_path(&info.path));
+    parts.extend(trailing.map(str::to_string));
+    parts.join(", ")
+}
+
+/// The status pills in words.
+pub(crate) fn status_text(info: &WorktreeInfo, awaiting_status: bool) -> String {
+    let Some(status) = info.status.as_ref().filter(|_| !info.is_missing) else {
+        return match (info.is_missing, awaiting_status) {
+            (true, _) => "folder missing",
+            (false, true) => "status loading",
+            (false, false) => "status unknown",
+        }
+        .to_string();
+    };
+    let specs = status_pill_specs(status, &Theme::dark());
+    if specs.is_empty() {
+        return "clean".to_string();
+    }
+    let words: Vec<&str> = specs
+        .iter()
+        .map(|spec| match spec.label.as_str() {
+            "gone" => "upstream gone",
+            label => label,
+        })
+        .collect();
+    words.join(", ")
+}
+
 /// One worktree card. Returns a stateful element so the caller can attach
 /// click handling without this module knowing about the app's state.
 ///
@@ -468,27 +508,26 @@ pub fn render_row(
 
     let name_max_chars = line1_max_chars(inner_width, info.is_main, info.is_locked);
     let display_name = truncate_tail(info.display_name(), name_max_chars);
-    // The box is sized to the *shown* text's own estimated width, not to
-    // the full budget — a short name (e.g. "main") gets a snug box, so the
-    // badge/lock beside it sit right next to the text instead of trailing
-    // a wide gap sized for a name this row doesn't actually have.
-    // `CHAR_WIDTH_APPROX` is a mono-face estimate reused here for this
-    // proportional branch name too, deliberately conservatively: a
-    // proportional glyph usually runs a little narrower, so this slightly
-    // overestimates the width, which is the safe direction to be wrong in.
-    let name_box_width = display_name.chars().count() as f32 * ui::CHAR_WIDTH_APPROX;
+    // `CHAR_WIDTH_APPROX` is a guess for this proportional face, so the text
+    // takes the width it needs, up to the room the line has.
+    let name_max_width = name_max_chars as f32 * ui::CHAR_WIDTH_APPROX;
 
     let specs = pill_specs(info, awaiting_status, &theme);
     let sha = info.head.as_deref();
     let layout = line2_layout(inner_width, &specs, sha, trailing.as_deref());
     let path_text = display_path(info, layout.path_max_chars);
-    let path_box_width = path_text.chars().count() as f32 * ui::CHAR_WIDTH_APPROX;
+    // Same reason as `name_max_width`: `CHAR_WIDTH_APPROX` is an estimate
+    // (and fallback glyphs like `…`, CJK, or emoji can be wider), so cap the
+    // path with `max_w` instead of a fixed `.w(...)` that would clip the tail
+    // `display_path` just preserved.
+    let path_max_width = layout.path_max_chars as f32 * ui::CHAR_WIDTH_APPROX;
 
     // A two-line card at `LIST_ROW_HEIGHT`: `ui::row` owns the radius and
     // the hover/selection wash; this function only lays out the two lines
     // inside it and centers them in the fixed height, since neither line
     // alone fills it.
-    ui::row(("worktree", row_ix), selected, &theme)
+    let name = row_name(info, awaiting_status, trailing.as_deref());
+    ui::row(("worktree", row_ix), name, selected, &theme)
         .h(px(LIST_ROW_HEIGHT))
         .flex()
         .flex_col()
@@ -507,18 +546,12 @@ pub fn render_row(
                     // card ever shows. Truncated names still get their full
                     // text via a tooltip.
                     //
-                    // A definite `.w(px(..))` (not `flex_1`/`min_w_0`) is
-                    // what actually avoids gpui 0.2.2's text-measurement
-                    // caching bug (`detail_panel::LABEL_WIDTH`'s doc) —
-                    // `.truncate()` stays on as the backstop that doc
-                    // describes, not the primary truncation mechanism; the
-                    // string is already shortened to `name_max_chars`
-                    // before it ever reaches gpui. `.id(..)` because
+                    // `.id(..)` because
                     // `.tooltip(..)` is `StatefulInteractiveElement`-only.
                     div()
                         .id(("worktree-name", row_ix))
                         .flex_none()
-                        .w(px(name_box_width))
+                        .max_w(px(name_max_width))
                         .truncate()
                         .text_size(px(ui::TEXT_BASE))
                         .font_weight(FontWeight::MEDIUM)
@@ -558,8 +591,9 @@ pub fn render_row(
                         .child(
                             div()
                                 .flex_none()
-                                .w(px(path_box_width))
+                                .max_w(px(path_max_width))
                                 .truncate()
+                                .debug_selector(|| "worktree-path-text".to_string())
                                 .font_family(theme.font_mono)
                                 .text_color(theme.text_muted)
                                 .child(path_text),
@@ -597,7 +631,16 @@ pub fn render_row(
 /// the exact wording the type-to-filter feature promises, so the header
 /// itself is proof the filter is doing something rather than the list
 /// simply being short.
-pub fn render_header(shown: usize, total: usize, loading: bool, cx: &App) -> impl IntoElement {
+///
+/// `announce` is for typing in the filter. Otherwise the count would be read
+/// out again each time a dialog closes and the list comes back.
+pub fn render_header(
+    shown: usize,
+    total: usize,
+    loading: bool,
+    announce: bool,
+    cx: &App,
+) -> impl IntoElement {
     let theme = Theme::of(cx);
     let count_text = if shown == total {
         match total {
@@ -621,14 +664,22 @@ pub fn render_header(shown: usize, total: usize, loading: bool, cx: &App) -> imp
         .gap(px(SPACE_8))
         .text_size(px(ui::TEXT_SM))
         .text_color(theme.text_faint)
-        .child(div().flex_none().child(count_text))
+        .child(
+            if announce {
+                ui::announces(div(), "worktree-count", count_text.clone(), false)
+            } else {
+                ui::reads_as(div(), "worktree-count", count_text.clone())
+            }
+            .flex_none()
+            .child(count_text),
+        )
         .when(loading, |this| {
             this.child(
                 div()
                     .min_w_0()
                     .truncate()
                     .text_color(theme.text_ghost)
-                    .child("· loading status…"),
+                    .child(ui::text("· loading status…")),
             )
         })
 }
@@ -942,5 +993,52 @@ mod sort_tests {
                 "main must sort first under {mode:?}"
             );
         }
+    }
+
+    #[gpui::test]
+    fn path_box_is_not_clipped_below_its_shaped_width(cx: &mut gpui::TestAppContext) {
+        struct RowHarness {
+            info: WorktreeInfo,
+        }
+
+        impl Render for RowHarness {
+            fn render(
+                &mut self,
+                _window: &mut gpui::Window,
+                cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let theme = Theme::of(cx);
+                div().w(px(600.0)).child(render_row(
+                    &self.info, 0, false, false, None, 600.0, &theme, cx,
+                ))
+            }
+        }
+
+        // Emoji glyphs measure wider than `CHAR_WIDTH_APPROX` (13.2px vs 7.2px
+        // in gpui's test text system). With `.w(chars * CHAR_WIDTH_APPROX)`,
+        // the path box is forced narrower than its shaped text and clipped;
+        // with `.max_w(path_max_chars * CHAR_WIDTH_APPROX)`, it takes the width
+        // the text actually needs.
+        let path = PathBuf::from("/tmp/🚀/🚀/🚀/🚀/🚀");
+        let char_estimate =
+            path.display().to_string().chars().count() as f32 * ui::CHAR_WIDTH_APPROX;
+        let mut info = wt("feat", false, Some(clean()));
+        info.path = path;
+
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            crate::theme::init(cx);
+            RowHarness { info }
+        });
+        cx.run_until_parked();
+
+        let bounds = cx
+            .debug_bounds("worktree-path-text")
+            .expect("path text bounds recorded");
+        assert!(
+            f32::from(bounds.size.width) > char_estimate + 10.0,
+            "path box width {} should grow past the char estimate {}",
+            f32::from(bounds.size.width),
+            char_estimate
+        );
     }
 }

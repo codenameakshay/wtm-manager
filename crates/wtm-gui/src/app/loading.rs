@@ -118,6 +118,7 @@ impl WtmApp {
         self.palette = None;
         self.host_dialog = None;
         self.editor_prompt = None;
+        self.focus_before_overlay = None;
         if self.settings_open {
             self.settings_open = false;
             self.settings_config_paths = settings::ConfigPathsStatus::default();

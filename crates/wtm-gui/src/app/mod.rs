@@ -11,6 +11,8 @@
 //! `overlay_open`, and `render_modal_backdrop` stay here because nearly
 //! every submodule calls them.
 
+#[cfg(test)]
+mod accessibility_tests;
 mod add_repositories;
 mod chrome;
 #[cfg(test)]
@@ -40,7 +42,7 @@ use gpui::prelude::*;
 use gpui::{
     actions, deferred, div, px, uniform_list, AnyElement, App, ClickEvent, Context, Decorations,
     Div, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point,
-    ScrollHandle, ScrollStrategy, SharedString, Stateful, Subscription, Task,
+    Role, ScrollHandle, ScrollStrategy, SharedString, Stateful, Subscription, Task,
     UniformListScrollHandle, Window, WindowAppearance,
 };
 use wtm::commands::prune::{PruneCandidate, PruneReport};
@@ -70,10 +72,11 @@ use crate::run_panel::{self, RunCommandState};
 use crate::settings;
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme::{self, Theme};
-use crate::ui::{self, ButtonVariant};
+use crate::ui::{self, ButtonVariant, Press as _};
 use crate::watcher::{RepoWatcher, WatchEvent, WatchTarget};
 use crate::window_frame;
 use crate::worktree_list::{self, SortMode};
+use commands::KEYBOARD_MENU_POSITION;
 use editor::EditorPrompt;
 use hosts::{CachedHostScan, HostDialog, HostView};
 use loading::DetailLruCache;
@@ -145,6 +148,9 @@ actions!(
         /// Move keyboard focus to the previous Tab stop — the Shift-Tab
         /// counterpart to [`FocusNext`].
         FocusPrev,
+        /// Open the context menu of the focused sidebar row, or else of the
+        /// selected worktree. Same menu as a right-click.
+        ShowContextMenu,
     ]
 );
 
@@ -259,6 +265,12 @@ pub struct WtmApp {
     /// their existing plain, `cx`-free unit tests) don't need to grow a
     /// `Context<WtmApp>` parameter just to mint a `FocusHandle`.
     dialog_safe_focus: FocusHandle,
+    /// Tracked by the card of a dialog that has no better place for the
+    /// focus: Settings, the editor question, and running commands. Not a Tab
+    /// stop, so Tab goes on to the first control in the card.
+    dialog_focus: FocusHandle,
+    /// Where the keyboard was when an overlay opened, to return to it.
+    focus_before_overlay: Option<FocusHandle>,
     /// The one modal dialog that may be open at a time — see
     /// [`crate::dialogs::Dialog`].
     dialog: Option<Dialog>,
@@ -293,6 +305,9 @@ pub struct WtmApp {
     /// set `repository_stale` and the operation's completion reloads once.
     prune_in_flight: bool,
     _activation_sub: Subscription,
+    /// Reclaims focus onto the root list when the focused control disappears
+    /// from the tree (for example, hiding the sidebar or dismissing a banner).
+    _focus_lost_sub: Subscription,
     detail_panel_visible: bool,
     /// True once the user has explicitly reopened the detail panel
     /// (`commands::on_toggle_detail_panel`) while the window was too narrow
@@ -541,7 +556,7 @@ impl WtmApp {
             recent.truncate(run_panel::MAX_RECENT_STORED);
         }
 
-        let filter_input = cx.new(|cx| TextInput::new("Filter", window, cx));
+        let filter_input = cx.new(|cx| TextInput::new("Filter worktrees", "Filter", window, cx));
         // Only ever calls back through `WtmApp`'s own methods — same
         // discipline `dialogs::CreateState::new` and `palette::PaletteState::new`
         // follow; see the latter's comment for why.
@@ -555,6 +570,7 @@ impl WtmApp {
 
         let terminal_input = cx.new(|cx| {
             TextInput::new(
+                "Terminal app",
                 data::effective_terminal(prefs.terminal.as_deref()),
                 window,
                 cx,
@@ -575,7 +591,8 @@ impl WtmApp {
             }
         });
 
-        let editor_input = cx.new(|cx| TextInput::new("e.g. code --new-window", window, cx));
+        let editor_input =
+            cx.new(|cx| TextInput::new("Editor command", "e.g. code --new-window", window, cx));
         let editor_sub = cx.subscribe_in(&editor_input, window, {
             move |app: &mut WtmApp, _input, event, window, cx| {
                 app.on_editor_input(event, window, cx)
@@ -603,6 +620,8 @@ impl WtmApp {
             loading: false,
             focus_handle: cx.focus_handle(),
             dialog_safe_focus: cx.focus_handle().tab_stop(true).tab_index(0),
+            dialog_focus: cx.focus_handle(),
+            focus_before_overlay: None,
             dialog: None,
             pending_select: None,
             watcher: None,
@@ -614,6 +633,12 @@ impl WtmApp {
             prune_in_flight: false,
             _activation_sub: cx.observe_window_activation(window, |app, window, cx| {
                 app.on_window_activation(window, cx)
+            }),
+            _focus_lost_sub: cx.on_focus_lost(window, |app, window, cx| {
+                if !app.overlay_open() {
+                    window.focus(&app.focus_handle, cx);
+                    cx.notify();
+                }
             }),
             detail_panel_visible: prefs.detail_panel_visible,
             detail_panel_narrow_override: false,
@@ -788,6 +813,7 @@ impl WtmApp {
 /// `run_panel::render` — which lives outside `app` and so cannot be a
 /// method on `WtmApp` the way the dialog-rendering methods are — can reuse
 /// it too.
+#[expect(clippy::disallowed_methods, reason = "not a control")]
 pub(crate) fn render_modal_backdrop(cx: &mut Context<WtmApp>) -> Stateful<Div> {
     ui::modal_backdrop()
         .id("dialog-backdrop")
@@ -840,16 +866,19 @@ impl Render for WtmApp {
             layout::narrow_override_after_resize(viewport_width, self.detail_panel_narrow_override);
 
         // The list is the window's subject, so it holds focus by default —
-        // but only when no overlay is open. Gated on `overlay_open()`, not
-        // just `contains_focused`: that check resolves against the
-        // last-painted frame, which doesn't yet contain a focus
-        // handle an overlay just opened this render, so an unconditional
-        // reclaim would steal it back before the new frame (which does
-        // contain it) is ever committed. `close_dialog` and
-        // `submit_create_dialog` return focus to the root explicitly
-        // instead of leaning on this check to notice.
-        if !self.overlay_open() && !self.focus_handle.contains_focused(window, cx) {
-            window.focus(&self.focus_handle);
+        // but only when no overlay is open. When an overlay closes without a
+        // window handle (async completion of Remove/Prune/BulkRemove/Host),
+        // `focus_before_overlay` waits here until the next render.
+        if !self.overlay_open() {
+            if let Some(target) = self.focus_before_overlay.take() {
+                if target.is_rendered(window) {
+                    window.focus(&target, cx);
+                } else {
+                    window.focus(&self.focus_handle, cx);
+                }
+            } else if !self.focus_handle.contains_focused(window, cx) {
+                window.focus(&self.focus_handle, cx);
+            }
         }
 
         // At most one of the dialog / settings / palette / bulk-remove
@@ -866,6 +895,7 @@ impl Render for WtmApp {
                 self.render_editor_setting(&theme, cx),
                 self.terminal_input.clone(),
                 &self.settings_scroll,
+                &self.dialog_focus,
                 cx,
             ))
         } else if self.palette.is_some() {
@@ -887,10 +917,19 @@ impl Render for WtmApp {
 
         let root = div()
             .id("wtm-root")
+            .role(Role::Application)
+            .aria_label("wtm")
             .key_context("WtmApp")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_reload))
-            .on_action(cx.listener(Self::on_open_selected))
+            .on_action(cx.listener(|this, action: &OpenSelected, window, cx| {
+                // Enter belongs to the focused control, if there is one.
+                if this.overlay_open() || !this.focus_handle.is_focused(window) {
+                    cx.propagate();
+                } else {
+                    this.on_open_selected(action, window, cx);
+                }
+            }))
             .on_action(cx.listener(Self::on_select_next))
             .on_action(cx.listener(Self::on_select_prev))
             .on_action(cx.listener(Self::on_toggle_sidebar))
@@ -913,6 +952,11 @@ impl Render for WtmApp {
             .on_action(cx.listener(Self::on_run_command))
             .on_action(cx.listener(Self::on_focus_next))
             .on_action(cx.listener(Self::on_focus_prev))
+            .on_action(cx.listener(|this, _: &ShowContextMenu, _, cx| {
+                if let (Some(ix), None) = (this.selected, &this.host) {
+                    this.open_worktree_context_menu(ix, KEYBOARD_MENU_POSITION, cx);
+                }
+            }))
             .on_action(
                 cx.listener(|this, _: &AddHost, window, cx| this.open_add_host_dialog(window, cx)),
             )
@@ -947,20 +991,26 @@ impl Render for WtmApp {
                 this.child(self.render_sidebar(cx))
             })
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .bg(theme.bg)
-                    .child(self.render_titlebar(window, cx))
-                    .child(if self.host.is_some() {
-                        self.render_host_pane(window, cx)
-                    } else {
-                        self.render_list(cx).into_any_element()
-                    })
-                    .child(self.render_footer(window, cx)),
+                ui::region(
+                    div(),
+                    "main-pane",
+                    Role::Main,
+                    "Worktrees",
+                    self.overlay_open(),
+                )
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .bg(theme.bg)
+                .child(self.render_titlebar(window, cx))
+                .child(if self.host.is_some() {
+                    self.render_host_pane(window, cx)
+                } else {
+                    self.render_list(window, cx).into_any_element()
+                })
+                .child(self.render_footer(window, cx)),
             )
             .child(self.render_detail_panel(window, cx))
             .child(self.render_drop_target(&theme, cx))

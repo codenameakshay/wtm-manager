@@ -33,6 +33,7 @@ impl WtmApp {
                     state,
                     &repo_name,
                     self.fetching,
+                    &self.dialog_focus,
                     &theme,
                     cx,
                 ))
@@ -62,9 +63,11 @@ impl WtmApp {
         state: &mut CreateState,
         repo_name: &str,
         fetching: bool,
+        dialog_focus: &FocusHandle,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let progress = matches!(state.phase, CreatePhase::Progress(_));
         let body: AnyElement = match &state.phase {
             CreatePhase::Form => {
                 Self::render_create_form(state, fetching, theme, cx).into_any_element()
@@ -74,9 +77,8 @@ impl WtmApp {
             }
         };
 
-        let card = ui::modal_card(440.0, theme)
-            .id("create-dialog-card")
-            .on_click(|_, _, cx| cx.stop_propagation())
+        let card = ui::modal_card("create-dialog-card", "New Worktree", 440.0, theme)
+            .when(progress, |this| this.track_focus(dialog_focus))
             // Catches Up/Down for the Base field's ref picker — see
             // `WtmApp::on_create_dialog_key_down`'s doc comment for
             // why this lives here rather than on `TextInput`'s own
@@ -109,7 +111,8 @@ impl WtmApp {
         match state.name_note(cx) {
             NameNote::Empty => None,
             NameNote::Problem { why, fix } => Some(
-                row.child(ui::inline_error(why, theme))
+                row.id("create-name-note")
+                    .child(ui::inline_error(why, theme))
                     .when_some(fix, |this, name| {
                         this.child(
                             ui::button(
@@ -118,7 +121,7 @@ impl WtmApp {
                                 ButtonVariant::Secondary,
                                 theme,
                             )
-                            .on_click(cx.listener(
+                            .on_press(cx.listener(
                                 move |this, _, window, cx| {
                                     this.use_suggested_name(name.clone(), window, cx)
                                 },
@@ -139,13 +142,13 @@ impl WtmApp {
                             ui::disabled(button).into_any_element()
                         } else {
                             button
-                                .on_click(cx.listener(|this, _, _, cx| this.fetch_active(cx)))
+                                .on_press(cx.listener(|this, _, _, cx| this.fetch_active(cx)))
                                 .into_any_element()
                         }
                     });
                 Some(
                     row.text_color(theme.text_muted)
-                        .child(div().flex_1().min_w_0().child(text))
+                        .child(div().flex_1().min_w_0().child(ui::text(text)))
                         .children(fetch)
                         .into_any_element(),
                 )
@@ -177,6 +180,8 @@ impl WtmApp {
             .child(
                 div()
                     .id("create-branch-list")
+                    .role(Role::ListBox)
+                    .aria_label("Branches")
                     .flex()
                     .flex_col()
                     .gap(px(SPACE_2))
@@ -197,7 +202,7 @@ impl WtmApp {
                                 } else {
                                     let name = branch.name.clone();
                                     let from_remote = branch.from_remote.clone();
-                                    row.on_click(cx.listener(move |this, _, window, cx| {
+                                    row.on_press(cx.listener(move |this, _, window, cx| {
                                         this.select_branch_in_create(
                                             name.clone(),
                                             from_remote.clone(),
@@ -221,7 +226,7 @@ impl WtmApp {
                 );
                 if state.setup_available {
                     toggle
-                        .on_click(cx.listener(|this, _, _window, cx| this.toggle_run_setup(cx)))
+                        .on_press(cx.listener(|this, _, _window, cx| this.toggle_run_setup(cx)))
                         .into_any_element()
                 } else {
                     toggle.into_any_element()
@@ -238,7 +243,7 @@ impl WtmApp {
                 );
                 this.child(if enabled {
                     toggle
-                        .on_click(cx.listener(|this, _, _window, cx| this.toggle_copy_env(cx)))
+                        .on_press(cx.listener(|this, _, _window, cx| this.toggle_copy_env(cx)))
                         .into_any_element()
                 } else {
                     toggle.into_any_element()
@@ -254,7 +259,9 @@ impl WtmApp {
                         div()
                             .text_size(px(TEXT_XS))
                             .text_color(theme.text_ghost)
-                            .child("This repo configures no setup commands or files to copy."),
+                            .child(ui::text(
+                                "This repo configures no setup commands or files to copy.",
+                            )),
                     )
                 },
             )
@@ -262,7 +269,7 @@ impl WtmApp {
                 ui::modal_footer(theme)
                     .child(
                         ui::button("create-cancel", "Cancel", ButtonVariant::Secondary, theme)
-                            .on_click(
+                            .on_press(
                                 cx.listener(|this, _, window, cx| this.close_dialog(window, cx)),
                             ),
                     )
@@ -271,7 +278,7 @@ impl WtmApp {
                             ui::button("create-confirm", "Create", ButtonVariant::Primary, theme);
                         if can_submit {
                             button
-                                .on_click(cx.listener(|this, _, window, cx| {
+                                .on_press(cx.listener(|this, _, window, cx| {
                                     this.submit_create_dialog(window, cx)
                                 }))
                                 .into_any_element()
@@ -296,8 +303,24 @@ impl WtmApp {
         let picker = state
             .base_picker_open
             .then(|| Self::render_base_picker(state, theme, cx));
+        let filtered = state.cached_ref_indices();
+        let highlighted = dialogs::clamp_highlight(state.base_picker_highlight, filtered.len());
+        let announced = filtered
+            .get(highlighted)
+            .filter(|_| state.base_picker_open && !state.base_refs_loading)
+            .map(|&ix| {
+                format!(
+                    "{}, {} of {}",
+                    dialogs::ref_name(&state.base_refs[ix]),
+                    highlighted + 1,
+                    filtered.len()
+                )
+            });
         labeled_field("Base", state.base_input.clone(), theme)
             .when_some(picker, |this, picker| this.child(picker))
+            .when_some(announced, |this, text| {
+                this.child(ui::announcement("base-highlighted", text))
+            })
     }
 
     /// The Base field's ref picker itself: `ui::popover` — the same
@@ -331,6 +354,8 @@ impl WtmApp {
 
         ui::popover(theme)
             .id("base-ref-picker")
+            .role(Role::ListBox)
+            .aria_label("Base")
             .mt(px(SPACE_4))
             .gap(px(SPACE_2))
             .max_h(px(220.0))
@@ -351,7 +376,7 @@ impl WtmApp {
                     .map(|(ix, &ref_ix)| {
                         let r = &state.base_refs[ref_ix];
                         let name = r.name.clone();
-                        dialogs::render_ref_row(r, ix == highlighted, theme)
+                        dialogs::render_ref_row(ref_ix, r, ix == highlighted, theme)
                             // Not a Tab stop: this list is arrow-key
                             // navigated (`on_create_dialog_key_down`'s
                             // Up/Down) and mouse-clickable, the same
@@ -375,7 +400,7 @@ impl WtmApp {
                                     this.set_base_picker_highlight(ix, cx);
                                 }
                             }))
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                            .on_press(cx.listener(move |this, _, window, cx| {
                                 this.select_base_ref_in_create(name.clone(), window, cx);
                             }))
                             .into_any_element()
@@ -401,7 +426,7 @@ impl WtmApp {
                     .flex_col()
                     .gap(px(SPACE_2))
                     .child(
-                        div()
+                        ui::announces(div(), "create-progress", progress.title.clone(), false)
                             .text_size(px(TEXT_BASE))
                             .text_color(theme.text)
                             .child(progress.title.clone()),
@@ -416,6 +441,9 @@ impl WtmApp {
                 let log_len = progress.log.len();
                 let log_handle = progress.scroll.0.borrow().base_handle.clone();
                 div()
+                    .id("create-output")
+                    .role(Role::Log)
+                    .aria_label("Setup output")
                     .relative()
                     .h(px(200.0))
                     .rounded(px(RADIUS_CONTROL))
@@ -436,15 +464,14 @@ impl WtmApp {
                                 let theme = Theme::of(cx);
                                 range
                                     .filter_map(|ix| {
-                                        progress
-                                            .log
-                                            .get(ix)
-                                            .map(|entry| dialogs::render_log_entry(entry, &theme))
+                                        progress.log.get(ix).map(|entry| {
+                                            dialogs::render_log_entry(ix, entry, &theme)
+                                        })
                                     })
                                     .collect()
                             }),
                         )
-                        .track_scroll(progress.scroll.clone())
+                        .track_scroll(&progress.scroll)
                         .flex_1()
                         .px(px(SPACE_8))
                         .py(px(SPACE_8)),
@@ -472,14 +499,14 @@ impl WtmApp {
                 div()
                     .text_size(px(TEXT_XS))
                     .text_color(theme.text_ghost)
-                    .child("Working…"),
+                    .child(ui::text("Working…")),
             ),
             Some(_) => {
                 let path = progress.destination.clone().unwrap_or_default();
                 footer
                     .child(
                         ui::button("create-close", "Close", ButtonVariant::Secondary, theme)
-                            .on_click(
+                            .on_press(
                                 cx.listener(|this, _, window, cx| this.close_dialog(window, cx)),
                             ),
                     )
@@ -490,7 +517,7 @@ impl WtmApp {
                             ButtonVariant::Primary,
                             theme,
                         )
-                        .on_click(cx.listener(
+                        .on_press(cx.listener(
                             move |this, _, window, cx| {
                                 this.close_dialog(window, cx);
                                 this.open_path_in_editor(path.clone(), window, cx);
@@ -544,7 +571,7 @@ impl WtmApp {
                 };
                 body = body.child(
                     dialogs::render_toggle("remove-force", label, state.force, false, theme)
-                        .on_click(cx.listener(|this, _, _window, cx| this.toggle_remove_force(cx))),
+                        .on_press(cx.listener(|this, _, _window, cx| this.toggle_remove_force(cx))),
                 );
             }
 
@@ -561,7 +588,7 @@ impl WtmApp {
                 delete_branch_row.into_any_element()
             } else {
                 delete_branch_row
-                    .on_click(
+                    .on_press(
                         cx.listener(|this, _, _window, cx| this.toggle_remove_delete_branch(cx)),
                     )
                     .into_any_element()
@@ -571,7 +598,7 @@ impl WtmApp {
                     div()
                         .text_size(px(TEXT_XS))
                         .text_color(theme.text_ghost)
-                        .child(reason.clone()),
+                        .child(ui::text(reason.clone())),
                 );
             }
 
@@ -591,13 +618,13 @@ impl WtmApp {
             // button) is where focus lands.
             ui::button("remove-cancel", "Cancel", ButtonVariant::Secondary, theme)
                 .track_focus(dialog_safe_focus)
-                .on_click(cx.listener(|this, _, window, cx| this.close_dialog(window, cx))),
+                .on_press(cx.listener(|this, _, window, cx| this.close_dialog(window, cx))),
         );
         if !is_main {
             let confirm = ui::button("remove-confirm", "Remove", ButtonVariant::Danger, theme);
             let confirm = if state.can_confirm() {
                 confirm
-                    .on_click(cx.listener(|this, _, _window, cx| this.confirm_remove_dialog(cx)))
+                    .on_press(cx.listener(|this, _, _window, cx| this.confirm_remove_dialog(cx)))
                     .into_any_element()
             } else {
                 ui::disabled(confirm.opacity(0.4)).into_any_element()
@@ -606,9 +633,8 @@ impl WtmApp {
         }
         body = body.child(footer);
 
-        let card = ui::modal_card(400.0, theme)
-            .id("remove-dialog-card")
-            .on_click(|_, _, cx| cx.stop_propagation())
+        let card = ui::modal_card("remove-dialog-card", "Remove Worktree", 400.0, theme)
+            .role(gpui::Role::AlertDialog)
             .child(ui::modal_header(
                 "Remove Worktree",
                 Some(state.target.display_name()),
@@ -638,11 +664,11 @@ impl WtmApp {
                     false,
                     theme,
                 )
-                .on_click(cx.listener(|this, _, _window, cx| this.toggle_prune_merged(cx))),
+                .on_press(cx.listener(|this, _, _window, cx| this.toggle_prune_merged(cx))),
             )
             .child(
                 dialogs::render_toggle("prune-gone", "Upstream gone", state.gone, false, theme)
-                    .on_click(cx.listener(|this, _, _window, cx| this.toggle_prune_gone(cx))),
+                    .on_press(cx.listener(|this, _, _window, cx| this.toggle_prune_gone(cx))),
             )
             .child(
                 dialogs::render_toggle(
@@ -652,7 +678,7 @@ impl WtmApp {
                     false,
                     theme,
                 )
-                .on_click(cx.listener(|this, _, _window, cx| this.toggle_prune_detached(cx))),
+                .on_press(cx.listener(|this, _, _window, cx| this.toggle_prune_detached(cx))),
             )
             .child(
                 dialogs::render_toggle(
@@ -662,7 +688,7 @@ impl WtmApp {
                     false,
                     theme,
                 )
-                .on_click(cx.listener(|this, _, _window, cx| this.toggle_prune_force(cx))),
+                .on_press(cx.listener(|this, _, _window, cx| this.toggle_prune_force(cx))),
             )
             .child(
                 // The affected list gets real room — a proud
@@ -681,9 +707,15 @@ impl WtmApp {
                         state
                             .candidates
                             .iter()
-                            .map(|c| {
-                                dialogs::render_candidate_row(c, state.force, theme)
-                                    .into_any_element()
+                            .enumerate()
+                            .map(|(ix, c)| {
+                                dialogs::render_candidate_row(
+                                    ("prune-candidate", ix),
+                                    c,
+                                    state.force,
+                                    theme,
+                                )
+                                .into_any_element()
                             })
                             .collect()
                     }),
@@ -701,12 +733,12 @@ impl WtmApp {
                     // comment.
                     ui::button("prune-cancel", "Cancel", ButtonVariant::Secondary, theme)
                         .track_focus(dialog_safe_focus)
-                        .on_click(cx.listener(|this, _, window, cx| this.close_dialog(window, cx))),
+                        .on_press(cx.listener(|this, _, window, cx| this.close_dialog(window, cx))),
                 );
                 let confirm = ui::button("prune-confirm", "Prune", ButtonVariant::Danger, theme);
                 let confirm = if state.going() > 0 && !state.busy {
                     confirm
-                        .on_click(cx.listener(|this, _, _window, cx| this.confirm_prune_dialog(cx)))
+                        .on_press(cx.listener(|this, _, _window, cx| this.confirm_prune_dialog(cx)))
                         .into_any_element()
                 } else {
                     ui::disabled(confirm.opacity(0.4)).into_any_element()
@@ -714,9 +746,8 @@ impl WtmApp {
                 footer.child(confirm)
             });
 
-        let card = ui::modal_card(420.0, theme)
-            .id("prune-dialog-card")
-            .on_click(|_, _, cx| cx.stop_propagation())
+        let card = ui::modal_card("prune-dialog-card", "Prune Worktrees", 420.0, theme)
+            .role(gpui::Role::AlertDialog)
             .child(ui::modal_header(
                 "Prune Worktrees",
                 Some("Sweeps missing and already-prunable worktrees; the toggles below add more"),
@@ -756,10 +787,10 @@ impl WtmApp {
                 div()
                     .text_size(px(TEXT_BASE))
                     .text_color(theme.text_muted)
-                    .child(format!(
+                    .child(ui::text(format!(
                         "{count} worktree{} will be removed:",
                         if count == 1 { "" } else { "s" }
-                    )),
+                    ))),
             );
 
         if any_at_risk {
@@ -776,7 +807,7 @@ impl WtmApp {
                         false,
                         theme,
                     )
-                    .on_click(
+                    .on_press(
                         cx.listener(|this, _, _window, cx| this.toggle_bulk_remove_force(cx)),
                     ),
                 );
@@ -792,8 +823,14 @@ impl WtmApp {
                 .gap(px(SPACE_4))
                 .max_h(px(220.0))
                 .overflow_y_scroll()
-                .children(state.candidates.iter().map(|c| {
-                    dialogs::render_candidate_row(c, state.force, theme).into_any_element()
+                .children(state.candidates.iter().enumerate().map(|(ix, c)| {
+                    dialogs::render_candidate_row(
+                        ("bulk-remove-candidate", ix),
+                        c,
+                        state.force,
+                        theme,
+                    )
+                    .into_any_element()
                 })),
         );
 
@@ -819,7 +856,7 @@ impl WtmApp {
                 theme,
             )
             .track_focus(&self.dialog_safe_focus)
-            .on_click(cx.listener(|this, _, window, cx| this.close_dialog(window, cx))),
+            .on_press(cx.listener(|this, _, window, cx| this.close_dialog(window, cx))),
         );
         let confirm = ui::button(
             "bulk-remove-confirm",
@@ -829,16 +866,15 @@ impl WtmApp {
         );
         let confirm = if !state.busy {
             confirm
-                .on_click(cx.listener(|this, _, _window, cx| this.confirm_bulk_remove(cx)))
+                .on_press(cx.listener(|this, _, _window, cx| this.confirm_bulk_remove(cx)))
                 .into_any_element()
         } else {
             ui::disabled(confirm.opacity(0.4)).into_any_element()
         };
         body = body.child(footer.child(confirm));
 
-        let card = ui::modal_card(420.0, theme)
-            .id("bulk-remove-dialog-card")
-            .on_click(|_, _, cx| cx.stop_propagation())
+        let card = ui::modal_card("bulk-remove-dialog-card", "Remove Worktrees", 420.0, theme)
+            .role(gpui::Role::AlertDialog)
             .child(ui::modal_header(
                 "Remove Worktrees",
                 Some(&format!("{count} selected")),
@@ -871,7 +907,7 @@ pub(super) fn labeled_field(label: &str, input: Entity<TextInput>, theme: &Theme
 /// A warning-colored icon-plus-text line for a dialog body — used by both
 /// the single-target and bulk Remove dialogs to flag uncommitted changes.
 pub(super) fn uncommitted_changes_warning(text: &'static str, theme: &Theme) -> impl IntoElement {
-    div()
+    ui::announces(div(), "work-at-risk", text, false)
         .flex()
         .items_center()
         .gap(px(SPACE_6))
@@ -895,7 +931,7 @@ fn dialog_hint(text: &str, theme: &Theme) -> impl IntoElement {
         .py(px(SPACE_6))
         .text_size(px(TEXT_XS))
         .text_color(theme.text_ghost)
-        .child(text.to_string())
+        .child(ui::text(text.to_string()))
 }
 
 fn prune_empty_hint(state: &PruneState, theme: &Theme) -> impl IntoElement {
@@ -909,7 +945,7 @@ fn prune_empty_hint(state: &PruneState, theme: &Theme) -> impl IntoElement {
         .py(px(SPACE_8))
         .text_size(px(TEXT_SM))
         .text_color(theme.text_faint)
-        .child(text)
+        .child(ui::text(text))
 }
 
 /// States, in words, how many worktrees a destructive action affects.
@@ -920,18 +956,20 @@ fn prune_empty_hint(state: &PruneState, theme: &Theme) -> impl IntoElement {
 /// "Removing n of N…" while a prune or bulk remove runs, so a long one
 /// visibly makes progress instead of looking hung.
 fn progress_line(done: usize, total: usize, theme: &Theme) -> impl IntoElement {
-    div()
+    let text = format!("Removing {done} of {total}…");
+    ui::announces(div(), "removing", text.clone(), false)
         .text_size(px(TEXT_SM))
         .text_color(theme.text_muted)
-        .child(format!("Removing {done} of {total}…"))
+        .child(text)
 }
 
 pub(super) fn destructive_count_line(count: usize, verb: &str, theme: &Theme) -> impl IntoElement {
-    div()
+    let text = format!(
+        "This will {verb} {count} worktree{}.",
+        if count == 1 { "" } else { "s" }
+    );
+    ui::announces(div(), "destructive-count", text.clone(), false)
         .text_size(px(TEXT_SM))
         .text_color(theme.text_muted)
-        .child(format!(
-            "This will {verb} {count} worktree{}.",
-            if count == 1 { "" } else { "s" }
-        ))
+        .child(text)
 }

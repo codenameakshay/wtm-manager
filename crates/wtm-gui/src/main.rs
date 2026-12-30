@@ -31,6 +31,8 @@ mod dialogs;
 mod diff_view;
 mod editors;
 mod file_browser;
+#[cfg(target_os = "macos")]
+mod macos_focus;
 mod menus;
 mod motion;
 mod palette;
@@ -52,8 +54,8 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    point, px, size, App, Application, AsyncApp, Bounds, Context, KeyBinding, Pixels,
-    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowOptions,
+    point, px, size, App, AsyncApp, Bounds, Context, Global, KeyBinding, Pixels, TitlebarOptions,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowOptions,
 };
 // Only the client-side-decoration request below (`request_decorations`) uses
 // this. macOS makes no such request, and Windows has no client-side
@@ -81,7 +83,7 @@ macro_rules! key_bindings {
         /// cheap unit structs) rather than cached, since `cx.bind_keys` only
         /// ever needs this once at startup.
         pub(crate) fn registered_key_bindings() -> Vec<KeyBinding> {
-            vec![$( KeyBinding::new(&ui::keystroke($keys), $action, $ctx) ),*]
+            vec![$( ui::key_binding($keys, $action, $ctx) ),*]
         }
 
         /// Display mirror of `registered_key_bindings`; see the macro doc
@@ -129,6 +131,7 @@ key_bindings! {
     // Tab/Shift-Tab actually move focus. See `app::FocusNext`'s doc.
     "tab", app::FocusNext, Some("WtmApp"), "⇥", "Focus Next Control";
     "shift-tab", app::FocusPrev, Some("WtmApp"), "⇧⇥", "Focus Previous Control";
+    "shift-f10", app::ShowContextMenu, Some("WtmApp"), "⇧F10", "Show Context Menu";
 }
 
 /// The default window size and position, used when no saved frame exists or
@@ -307,19 +310,63 @@ fn main_window(cx: &App) -> Option<WindowHandle<WtmApp>> {
 /// Bring the window to the front, opening it again if it was closed, and open
 /// `folders` in it.
 pub(crate) fn show_window(folders: Vec<PathBuf>, cx: &mut App) {
+    if cx.has_global::<Quitting>() {
+        return;
+    }
     cx.activate(true);
-    let Some(window) = main_window(cx) else {
+    if main_window(cx).is_none() && !cx.has_global::<OpeningWindow>() {
         open_window(folders, cx);
         return;
-    };
-    window
-        .update(cx, |app, window, cx| {
-            window.activate_window();
-            if !folders.is_empty() {
-                app.open_folders(folders, window, cx);
-            }
-        })
-        .ok();
+    }
+    update_window(cx, |app, window, cx| {
+        window.activate_window();
+        if !folders.is_empty() {
+            app.open_folders(folders, window, cx);
+        }
+    });
+}
+
+type WindowUpdate = Box<dyn FnOnce(&mut WtmApp, &mut Window, &mut Context<WtmApp>)>;
+
+/// Set while the window opens, which gpui finishes on a later turn. Holds the
+/// menu actions and folders that arrive in between.
+#[derive(Default)]
+struct OpeningWindow(Vec<WindowUpdate>);
+
+impl Global for OpeningWindow {}
+
+/// Set once the app begins shutting down, so late folder requests do not open
+/// a new window and a cancelled `open_window` does not log an error.
+struct Quitting;
+
+impl Global for Quitting {}
+
+fn take_opening_window(cx: &mut App) -> Vec<WindowUpdate> {
+    if cx.has_global::<OpeningWindow>() {
+        cx.remove_global::<OpeningWindow>().0
+    } else {
+        Vec::new()
+    }
+}
+
+fn handle_open_window_error(err: anyhow::Error, cx: &mut App) {
+    take_opening_window(cx);
+    if !cx.has_global::<Quitting>() {
+        eprintln!("wtm: could not open the window: {err:#}");
+        cx.quit();
+    }
+}
+
+/// Run `f` on the window, or as soon as it has opened.
+fn update_window(
+    cx: &mut App,
+    f: impl FnOnce(&mut WtmApp, &mut Window, &mut Context<WtmApp>) + 'static,
+) {
+    if let Some(window) = main_window(cx) {
+        window.update(cx, f).ok();
+    } else if cx.has_global::<OpeningWindow>() {
+        cx.global_mut::<OpeningWindow>().0.push(Box::new(f));
+    }
 }
 
 /// Run `f` on the window, showing it first. Deferred, because a menu action
@@ -330,9 +377,7 @@ pub(crate) fn with_window(
 ) {
     cx.defer(move |cx| {
         show_window(Vec::new(), cx);
-        if let Some(window) = main_window(cx) {
-            window.update(cx, f).ok();
-        }
+        update_window(cx, f);
     });
 }
 
@@ -354,7 +399,7 @@ fn main() {
     wtm::shell_env::load_in_background();
 
     let requests = Rc::new(RefCell::new(OpenRequests::default()));
-    let application = Application::new().with_assets(Assets);
+    let application = gpui_platform::application().with_assets(Assets);
     application.on_open_urls({
         let requests = requests.clone();
         move |urls| requests.borrow_mut().receive(&urls)
@@ -367,13 +412,15 @@ fn main() {
             // theme and menus.
             if requests.borrow().app.is_some() {
                 cx.spawn(async move |cx| {
-                    cx.update(|cx| show_window(Vec::new(), cx)).ok();
+                    cx.update(|cx| show_window(Vec::new(), cx));
                 })
                 .detach();
             }
         }
     });
     application.run(move |cx: &mut App| {
+        #[cfg(target_os = "macos")]
+        macos_focus::install();
         #[cfg(not(target_os = "macos"))]
         let mut later_launches = later_launches;
         #[cfg(not(target_os = "macos"))]
@@ -394,6 +441,8 @@ fn main() {
         menus::init(cx);
 
         cx.on_app_quit(|cx| {
+            cx.set_global(Quitting);
+            take_opening_window(cx);
             if let Some(window) = main_window(cx) {
                 let _ = window.update(cx, |app, window, _| {
                     save_prefs_with_window_frame(app, window)
@@ -474,9 +523,7 @@ impl LaterLaunches {
         } = self;
         cx.spawn(async move |cx| {
             while let Some(folders) = folders.next().await {
-                if cx.update(|cx| show_window(folders, cx)).is_err() {
-                    return;
-                }
+                cx.update(|cx| show_window(folders, cx));
             }
         })
         .detach();
@@ -539,7 +586,8 @@ fn open_window(folders: Vec<PathBuf>, cx: &mut App) {
         ..Default::default()
     };
 
-    cx.open_window(options, |window, cx| {
+    cx.set_global(OpeningWindow::default());
+    let opening = cx.open_window(options, |window, cx| {
         let view = cx.new(|cx| WtmApp::new(initial, prefs, window, cx));
         view.update(cx, |app, cx| app.report_shell_env(cx));
 
@@ -613,13 +661,29 @@ fn open_window(folders: Vec<PathBuf>, cx: &mut App) {
             }
         });
 
-        if !unresolved.is_empty() {
-            view.update(cx, |app, cx| app.open_folders(unresolved, window, cx));
-        }
+        let waiting = take_opening_window(cx);
+        view.update(cx, |app, cx| {
+            if !unresolved.is_empty() {
+                app.open_folders(unresolved, window, cx);
+            }
+            for update in waiting {
+                update(app, window, cx);
+            }
+        });
 
         view
+    });
+    cx.spawn(async move |cx| {
+        let opened = opening.await;
+        #[cfg(target_os = "macos")]
+        if opened.is_ok() {
+            macos_focus::window_opened();
+        }
+        if let Err(e) = opened {
+            cx.update(|cx| handle_open_window_error(e, cx));
+        }
     })
-    .expect("failed to open the wtm window");
+    .detach();
 }
 
 #[cfg(test)]
@@ -708,5 +772,27 @@ mod tests {
             "not a url".to_string(),
         ]);
         assert_eq!(requests.waiting, vec![PathBuf::from("/tmp/my project")]);
+    }
+
+    #[gpui::test]
+    fn open_window_error_clears_opening_window(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(OpeningWindow::default());
+            cx.set_global(Quitting);
+            handle_open_window_error(anyhow::anyhow!("app is quitting"), cx);
+            assert!(!cx.has_global::<OpeningWindow>());
+        });
+    }
+
+    #[gpui::test]
+    fn show_window_does_nothing_while_quitting(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            theme::init(cx);
+            cx.set_global(Quitting);
+            show_window(Vec::new(), cx);
+            assert!(!cx.has_global::<OpeningWindow>());
+        });
+        cx.run_until_parked();
+        assert!(cx.windows().is_empty());
     }
 }

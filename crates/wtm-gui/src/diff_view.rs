@@ -25,7 +25,7 @@
 use std::collections::HashSet;
 
 use gpui::prelude::*;
-use gpui::{div, px, svg, AnyElement, Div, Hsla, SharedString, Stateful};
+use gpui::{div, px, svg, AnyElement, Div, Hsla, Role, SharedString, Stateful};
 
 use crate::assets::icons;
 use crate::data::{DiffLineKind, FileDiff, FileStatus};
@@ -271,6 +271,7 @@ pub enum ChangesState {
 /// directly to attach their `.on_click(..)` handler (since `diff_view` owns
 /// no `Context<WtmApp>`).
 pub fn render_display_row(row_ix: usize, row: &DiffDisplayRow, theme: &Theme) -> AnyElement {
+    let row_id = ("diff-row", row_ix);
     match row {
         DiffDisplayRow::FileSpacer => div().h(px(DIFF_ROW_HEIGHT)).w_full().into_any_element(),
         DiffDisplayRow::FileHeader {
@@ -279,14 +280,22 @@ pub fn render_display_row(row_ix: usize, row: &DiffDisplayRow, theme: &Theme) ->
             collapsed,
             collapsible,
         } => render_file_header(row_ix, path, *status, *collapsed, *collapsible, theme)
+            .role(Role::Heading)
             .into_any_element(),
-        DiffDisplayRow::TruncatedBanner => truncated_banner(theme).into_any_element(),
-        DiffDisplayRow::EmptyNote(text) => inline_empty_note(text, theme).into_any_element(),
+        DiffDisplayRow::TruncatedBanner => truncated_banner(row_id, theme).into_any_element(),
+        DiffDisplayRow::EmptyNote(text) => {
+            inline_empty_note(row_id, text, theme).into_any_element()
+        }
         DiffDisplayRow::HunkHeader {
             header,
             is_first,
             is_last,
-        } => render_hunk_header(header.clone(), *is_first, *is_last, theme).into_any_element(),
+        } => ui::reads_as(
+            render_hunk_header(header.clone(), *is_first, *is_last, theme),
+            row_id,
+            header.clone(),
+        )
+        .into_any_element(),
         DiffDisplayRow::Line {
             kind,
             old_lineno,
@@ -294,18 +303,38 @@ pub fn render_display_row(row_ix: usize, row: &DiffDisplayRow, theme: &Theme) ->
             gutter_px,
             text,
             is_last,
-        } => render_flat_line(
-            row_ix,
-            *kind,
-            *old_lineno,
-            *new_lineno,
-            *gutter_px,
-            text.clone(),
-            *is_last,
-            theme,
+        } => ui::reads_as(
+            render_flat_line(
+                row_ix,
+                *kind,
+                *old_lineno,
+                *new_lineno,
+                *gutter_px,
+                text.clone(),
+                *is_last,
+                theme,
+            ),
+            row_id,
+            spoken_line(
+                *kind,
+                old_lineno.or(*new_lineno),
+                new_lineno.or(*old_lineno),
+                text,
+            ),
         )
         .into_any_element(),
     }
+}
+
+/// A diff line in words: what the line's color, marker and number say.
+fn spoken_line(kind: DiffLineKind, old: Option<u32>, new: Option<u32>, text: &str) -> String {
+    let (kind, number) = match kind {
+        DiffLineKind::Added => ("added ", new),
+        DiffLineKind::Removed => ("removed ", old),
+        DiffLineKind::Context => ("", new),
+    };
+    let number = number.map(|n| n.to_string()).unwrap_or_default();
+    format!("{kind}{number}: {text}")
 }
 
 /// Render a file header row as a `Stateful<Div>` so callers (like the Changes
@@ -333,8 +362,17 @@ pub fn render_file_header(
         }
     });
 
+    let name = format!("{path}, {}", status_label(status));
     div()
         .id(("diff-file-header", row_ix))
+        .role(Role::Button)
+        .aria_label(name.clone())
+        .when(collapsible, |d| {
+            ui::expandable(d, &name, !collapsed)
+                .tab_index(0)
+                .tab_stop(theme.tab_stops)
+                .focus(ui::focus_ring(theme))
+        })
         .h(px(DIFF_ROW_HEIGHT))
         .w_full()
         .flex()
@@ -373,8 +411,10 @@ pub fn render_file_header(
         .child(ui::pill(status_label(status), status_color(status, theme)))
 }
 
-fn truncated_banner(theme: &Theme) -> impl IntoElement {
-    div()
+fn truncated_banner(id: impl Into<gpui::ElementId>, theme: &Theme) -> impl IntoElement {
+    const MESSAGE: &str =
+        "Diff truncated at 2,000 lines for this file — later changes in it aren't shown.";
+    ui::reads_as(div(), id, MESSAGE)
         .h(px(DIFF_ROW_HEIGHT))
         .w_full()
         .flex()
@@ -390,7 +430,7 @@ fn truncated_banner(theme: &Theme) -> impl IntoElement {
         })
         .text_size(px(ui::TEXT_XS))
         .text_color(theme.warning)
-        .child("Diff truncated at 2,000 lines for this file — later changes in it aren't shown.")
+        .child(MESSAGE)
 }
 
 /// Centered empty-state note used when the Changes tab itself has no diffs.
@@ -403,14 +443,18 @@ pub fn empty_note(text: &'static str, theme: &Theme) -> AnyElement {
         .justify_center()
         .text_size(px(ui::TEXT_SM))
         .text_color(theme.text_faint)
-        .child(text)
+        .child(ui::text(text))
         .into_any_element()
 }
 
 /// Fixed-height variant of [`empty_note`] used inside a virtualized diff list
 /// (e.g. "Binary file, no preview").
-fn inline_empty_note(text: &'static str, theme: &Theme) -> impl IntoElement {
-    div()
+fn inline_empty_note(
+    id: impl Into<gpui::ElementId>,
+    text: &'static str,
+    theme: &Theme,
+) -> impl IntoElement {
+    ui::reads_as(div(), id, text)
         .h(px(DIFF_ROW_HEIGHT))
         .w_full()
         .flex()
@@ -421,12 +465,7 @@ fn inline_empty_note(text: &'static str, theme: &Theme) -> impl IntoElement {
         .child(text)
 }
 
-fn render_hunk_header(
-    header: SharedString,
-    is_first: bool,
-    is_last: bool,
-    theme: &Theme,
-) -> impl IntoElement {
+fn render_hunk_header(header: SharedString, is_first: bool, is_last: bool, theme: &Theme) -> Div {
     div()
         .h(px(DIFF_ROW_HEIGHT))
         .w_full()
@@ -462,7 +501,7 @@ fn render_flat_line(
     text: SharedString,
     is_last: bool,
     theme: &Theme,
-) -> impl IntoElement {
+) -> Div {
     div()
         .h(px(DIFF_ROW_HEIGHT))
         .flex()
@@ -588,7 +627,7 @@ mod tests {
     // behavior `TestAppContext` cannot drive.
 
     use gpui::{
-        point, size, Render, ScrollDelta, ScrollHandle, ScrollWheelEvent, TestAppContext, Window,
+        point, size, Render, ScrollDelta, ScrollEvent, ScrollHandle, TestAppContext, Window,
     };
 
     /// Mirrors the real nesting this bug lives in: an outer vertically-
@@ -634,24 +673,25 @@ mod tests {
                 outer: outer.clone(),
                 inner: inner.clone(),
             })
+            .into_any_element()
         });
 
         // Sanity-check the fixture actually overflows on both axes — a
         // false pass from a fixture that never needed to scroll would prove
         // nothing.
         assert!(
-            outer.max_offset().height > px(0.),
+            outer.max_offset().y > px(0.),
             "fixture bug: outer has nothing to scroll vertically"
         );
         assert!(
-            inner.max_offset().width > px(0.),
+            inner.max_offset().x > px(0.),
             "fixture bug: inner has nothing to scroll horizontally"
         );
 
         // A pure vertical wheel gesture (delta.x == 0) landing on the inner
         // (horizontally-scrolling) element — same as a diff body filling
         // the panel under the user's cursor.
-        cx.simulate_event(ScrollWheelEvent {
+        cx.simulate_event(ScrollEvent {
             position: point(px(50.), px(50.)),
             delta: ScrollDelta::Pixels(point(px(0.), px(-40.))),
             ..Default::default()

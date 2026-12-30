@@ -17,13 +17,31 @@ The app never talks to git directly and never rewrites `.worktree.toml` or
 
 ## Screen readers
 
-The app is not usable with a screen reader. GPUI 0.2.2 draws its own controls
-and tells the operating system nothing about them, so VoiceOver, Orca and
-Narrator find an empty window. Keyboard navigation works, but it does not
-help without speech. GPUI 0.3.0 adds the needed support. The app does not use
-it yet: every control also has to be given a role and a name.
+Every control has a role, a name and its state, and the app says what changes
+on its own: errors, progress, the number of worktrees that match a filter and
+the highlighted result in the command palette.
 
-Use the `wtm` commands instead. They print plain text: `wtm list`,
+This reaches VoiceOver on macOS, Orca on Linux and Narrator or NVDA on Windows
+through each system's own accessibility interface. What the systems receive
+was checked on all three. The screen readers themselves were not run yet, so
+please [report](https://github.com/codenameakshay/wtm-manager/issues) what
+sounds wrong. GPUI's support is new, and Zed, which GPUI comes from, still
+keeps it behind an experimental setting.
+
+- **The list.** ↑ and ↓ move through the worktrees. Each one is read with its
+  branch, status, path and age. Enter opens it in your editor.
+- **Everything else.** Tab and Shift-Tab go through the controls in the order
+  on screen. Enter or Space presses the focused one.
+- **Dialogs.** A dialog says its title and subject when it opens and keeps
+  Tab inside. Escape closes it, and you are back where you were. Dialogs that
+  delete something start on Cancel.
+- **Context menus.** Shift-F10 opens the menu of the focused repository or
+  host, or else of the selected worktree. On a Mac laptop that is
+  Fn-Shift-F10.
+- **Selecting several worktrees.** Press the checkbox before a row with your
+  screen reader. It is not a Tab stop, so Tab does not stop twice per row.
+
+The `wtm` commands print plain text and do the same work: `wtm list`,
 `wtm add <branch>`, `wtm open <name>`, `wtm remove <name>` and
 `wtm prune --merged --gone --dry-run`. With a name given, none of them opens
 the interactive picker. `list`, `add`, `remove` and `prune` also take `--json`.
@@ -478,12 +496,9 @@ separately at each of its call sites.
 palette, or a context menu is open, `app::WtmApp::render` paints the
 background shell (sidebar, titlebar, worktree list, footer, detail panel)
 from a *copy* of `Theme` with `tab_stops` forced to `false`, so none of it
-is reachable by Tab while it's covered. gpui's own `tab_group()` (used by
-`ui::modal_card`/`ui::modal_footer`) only gives an open dialog's controls
-their own local tab-index namespace — it doesn't stop `Window::focus_next`/
-`focus_prev` from walking on past them into whatever else got painted that
-frame, since gpui always paints the shell behind an open dialog rather than
-instead of it. Flipping the shell's own `tab_stops` off is what actually
+is reachable by Tab while it's covered. The same panes are hidden from screen
+readers for as long (`ui::region`). They stay focusable, so the focus can
+return to the control that opened the dialog. That flag is what actually
 keeps Tab inside the overlay. The overlay's own content always renders from
 its own live `Theme::of(cx)`, never the flipped copy, so it keeps normal tab
 stops throughout.
@@ -602,6 +617,13 @@ host and a repository, and an ssh failure, with `$WTM_SSH` pointing at a
 script that runs the host script locally), and Escape's layered
 close/collapse behavior.
 
+`accessibility_tests.rs` checks what a screen reader gets: it presses Tab
+through every screen and dialog and reads the accessibility tree. Every other
+test runs with accessibility on too, so two elements with the same id, or a
+focus that cannot be reported, fail wherever they appear. A control without a
+role and a name panics in debug builds (`ui::Press::on_press`), and clippy
+rejects a plain `on_click`.
+
 Two things are deliberately not covered, and the suite says so rather than
 faking it:
 
@@ -612,7 +634,7 @@ faking it:
   that's only ever safe on the real app's dedicated background thread. Tests
   disable the watcher and instead trigger the same `reload` it would
   eventually cause directly (⌘R, or a create/remove/prune completing).
-- **The native folder picker** behind "Add Repository". gpui 0.2.2's
+- **The native folder picker** behind "Add Repository". gpui's
   `TestPlatform` has no way to simulate the open/choose-existing dialog
   `cx.prompt_for_paths` calls — it's `unimplemented!()` and panics if
   invoked. What happens once folders come back is still tested directly,

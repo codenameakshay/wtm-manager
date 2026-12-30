@@ -318,11 +318,11 @@ the environment of your login shell, so a tool that works in your terminal
 also works when you start the app from the Dock or a menu. See
 [`docs/app.md`](docs/app.md#your-shells-environment).
 
-**Screen readers.** The app does not work with VoiceOver, Orca or Narrator:
-its UI framework gives them nothing to read. Use the
-[commands](#commands) instead: they print plain text and cover listing,
-creating, opening, removing and pruning worktrees. Name the worktree in the
-command, which skips the interactive picker.
+**Screen readers.** The app names every control and reads out what changes for
+VoiceOver, Orca and Narrator. This is new: what each system receives was
+checked, but not yet with the screen readers themselves. See
+[`docs/app.md`](docs/app.md#screen-readers) for the keys. The
+[commands](#commands) print plain text and do the same work.
 
 <p align="center">
   <img src="assets/app-palette.png" alt="wtm's ⌘K command palette open over the main window, with “fetch” typed: it matches the feature/search worktree and the Fetch command, shown with its keyboard shortcut" width="840">
@@ -353,6 +353,9 @@ command, which skips the interactive picker.
 | `⌘F` | Filter Worktrees |
 | `⌘⇧O` | Add Repository |
 | `⌘E` | Run Command |
+| `⇥` | Focus Next Control |
+| `⇧⇥` | Focus Previous Control |
+| `⇧F10` | Show Context Menu |
 
 The same table is generated inside the app itself (Settings → Keyboard
 Shortcuts) from the same source, so it can't drift from what's actually

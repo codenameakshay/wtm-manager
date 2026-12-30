@@ -333,7 +333,7 @@ impl WtmApp {
             repos,
             cut_short,
         }));
-        window.focus(&self.dialog_safe_focus);
+        self.focus_overlay(&self.dialog_safe_focus.clone(), window, cx);
         cx.notify();
     }
 
@@ -482,12 +482,13 @@ impl WtmApp {
                     .whitespace_nowrap()
                     .text_size(px(ui::TEXT_SM))
                     .text_color(theme.text_faint)
-                    .child(detail),
-            );
+                    .child(detail.clone()),
+            )
+            .aria_description(detail);
             if repo.already_added {
                 toggle
             } else {
-                toggle.on_click(cx.listener(move |this, _, _, cx| {
+                toggle.on_press(cx.listener(move |this, _, _, cx| {
                     this.update_found_repos(|repos| repos[ix].selected ^= true, cx)
                 }))
             }
@@ -509,10 +510,13 @@ impl WtmApp {
             },
             ButtonVariant::Primary,
             theme,
-        )
-        .track_focus(default_focus);
+        );
+        // Only attach `default_focus` when the button is enabled: gpui
+        // ignores `.tab_stop(false)` on any element that tracks an explicit
+        // `FocusHandle`, which would leave a disabled confirm button in the
+        // Tab order.
         let add = if selected > 0 {
-            add.on_click(
+            add.track_focus(default_focus).on_press(
                 cx.listener(|this, _, window, cx| this.confirm_add_repositories(window, cx)),
             )
         } else {
@@ -541,7 +545,7 @@ impl WtmApp {
                             ButtonVariant::Ghost,
                             theme,
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_press(cx.listener(move |this, _, _, cx| {
                             this.update_found_repos(
                                 |repos| {
                                     for repo in repos {
@@ -561,20 +565,23 @@ impl WtmApp {
                             ButtonVariant::Secondary,
                             theme,
                         )
-                        .on_click(cx.listener(|this, _, window, cx| this.close_dialog(window, cx))),
+                        .on_press(cx.listener(|this, _, window, cx| this.close_dialog(window, cx))),
                     )
                     .child(add),
             );
 
-        let card = ui::modal_card(DIALOG_WIDTH, theme)
-            .id("add-repositories-dialog-card")
-            .on_click(|_, _, cx| cx.stop_propagation())
-            .child(ui::modal_header(
-                "Add Repositories",
-                Some(&format!("{} found", state.repos.len())),
-                theme,
-            ))
-            .child(body);
+        let card = ui::modal_card(
+            "add-repositories-dialog-card",
+            "Add Repositories",
+            DIALOG_WIDTH,
+            theme,
+        )
+        .child(ui::modal_header(
+            "Add Repositories",
+            Some(&format!("{} found", state.repos.len())),
+            theme,
+        ))
+        .child(body);
         present_modal("add-repositories-dialog", card, cx)
     }
 }

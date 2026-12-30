@@ -38,13 +38,14 @@
 use std::ops::Range;
 use std::time::Duration;
 
+use gpui::accesskit::{Node, TextPosition, TextSelection};
 use gpui::prelude::*;
 use gpui::{
-    actions, div, fill, point, px, size, App, Bounds, ClipboardItem, Context, CursorStyle,
-    ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
-    Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, Subscription, Task,
-    TextRun, UTF16Selection, UnderlineStyle, Window,
+    actions, div, fill, point, px, size, A11ySubtreeBuilder, App, Bounds, ClipboardItem, Context,
+    CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter,
+    FocusHandle, Focusable, GlobalElementId, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PaintQuad, Pixels, Point, Role, ShapedLine, SharedString, Style, Subscription,
+    Task, TextRun, UTF16Selection, UnderlineStyle, Window,
 };
 
 use crate::theme::{Theme, RADIUS_CONTROL, SPACE_6, SPACE_8};
@@ -92,6 +93,8 @@ pub enum InputEvent {
 
 pub struct TextInput {
     focus_handle: FocusHandle,
+    /// What a screen reader calls the field.
+    name: SharedString,
     content: SharedString,
     placeholder: SharedString,
     selected_range: Range<usize>,
@@ -126,6 +129,7 @@ pub struct TextInput {
 
 impl TextInput {
     pub fn new(
+        name: impl Into<SharedString>,
         placeholder: impl Into<SharedString>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -152,6 +156,7 @@ impl TextInput {
 
         Self {
             focus_handle,
+            name: name.into(),
             content: "".into(),
             placeholder: placeholder.into(),
             selected_range: 0..0,
@@ -202,7 +207,7 @@ impl TextInput {
     /// Opt out of this field's own background/border/radius paint. Builder
     /// style so it chains straight onto [`TextInput::new`], before the
     /// value is wrapped in an `Entity` (e.g.
-    /// `cx.new(|cx| TextInput::new(placeholder, cx).borderless())`).
+    /// `cx.new(|cx| TextInput::new(name, placeholder, window, cx).borderless())`).
     ///
     /// For every existing field (dialogs, the filter box, the run panel's
     /// command field) the default — a bordered inset well — is exactly
@@ -255,27 +260,25 @@ impl TextInput {
             return;
         }
         cx.set_global(KeymapRegistered);
-        // `ui::keystroke` maps the macOS `cmd-` spelling to Ctrl on Windows.
-        let key = crate::ui::keystroke;
         cx.bind_keys([
-            KeyBinding::new("backspace", Backspace, Some("TextInput")),
-            KeyBinding::new("delete", Delete, Some("TextInput")),
-            KeyBinding::new("left", Left, Some("TextInput")),
-            KeyBinding::new("right", Right, Some("TextInput")),
-            KeyBinding::new("shift-left", SelectLeft, Some("TextInput")),
-            KeyBinding::new("shift-right", SelectRight, Some("TextInput")),
-            KeyBinding::new(&key("cmd-a"), SelectAll, Some("TextInput")),
-            KeyBinding::new(&key("cmd-c"), Copy, Some("TextInput")),
-            KeyBinding::new(&key("cmd-v"), Paste, Some("TextInput")),
-            KeyBinding::new(&key("cmd-x"), Cut, Some("TextInput")),
-            KeyBinding::new("home", Home, Some("TextInput")),
-            KeyBinding::new("end", End, Some("TextInput")),
+            ui::key_binding("backspace", Backspace, Some("TextInput")),
+            ui::key_binding("delete", Delete, Some("TextInput")),
+            ui::key_binding("left", Left, Some("TextInput")),
+            ui::key_binding("right", Right, Some("TextInput")),
+            ui::key_binding("shift-left", SelectLeft, Some("TextInput")),
+            ui::key_binding("shift-right", SelectRight, Some("TextInput")),
+            ui::key_binding("cmd-a", SelectAll, Some("TextInput")),
+            ui::key_binding("cmd-c", Copy, Some("TextInput")),
+            ui::key_binding("cmd-v", Paste, Some("TextInput")),
+            ui::key_binding("cmd-x", Cut, Some("TextInput")),
+            ui::key_binding("home", Home, Some("TextInput")),
+            ui::key_binding("end", End, Some("TextInput")),
             // The macOS convention for "line start/end" is cmd+left/right;
             // there is only one line here, so it is identical to Home/End.
-            KeyBinding::new(&key("cmd-left"), Home, Some("TextInput")),
-            KeyBinding::new(&key("cmd-right"), End, Some("TextInput")),
-            KeyBinding::new("enter", Submit, Some("TextInput")),
-            KeyBinding::new("escape", Cancel, Some("TextInput")),
+            ui::key_binding("cmd-left", Home, Some("TextInput")),
+            ui::key_binding("cmd-right", End, Some("TextInput")),
+            ui::key_binding("enter", Submit, Some("TextInput")),
+            ui::key_binding("escape", Cancel, Some("TextInput")),
         ]);
     }
 
@@ -725,14 +728,6 @@ struct PrepaintState {
     selection: Option<PaintQuad>,
 }
 
-impl IntoElement for TextElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for TextElement {
     type RequestLayoutState = ();
     type PrepaintState = PrepaintState;
@@ -885,8 +880,15 @@ impl Element for TextElement {
             window.paint_quad(selection)
         }
         let line = prepaint.line.take().unwrap();
-        line.paint(bounds.origin, window.line_height(), window, cx)
-            .unwrap();
+        line.paint(
+            bounds.origin,
+            window.line_height(),
+            gpui::TextAlign::Left,
+            None,
+            window,
+            cx,
+        )
+        .unwrap();
 
         // Not a let-chain: this crate targets edition 2021, where those are
         // unstable.
@@ -901,6 +903,43 @@ impl Element for TextElement {
             input.last_bounds = Some(bounds);
         });
     }
+}
+
+/// Gives screen readers the text and the caret, so they can read what is typed
+/// and what the caret moves over. `selection` is its (anchor, caret) in bytes.
+fn describe_text(tree: &mut A11ySubtreeBuilder, content: &str, selection: (usize, usize)) {
+    let id = tree.synthetic_node_id("text");
+    let mut run = Node::new(Role::TextRun);
+    run.set_value(content);
+    run.set_character_lengths(
+        content
+            .chars()
+            .map(|c| c.len_utf8() as u8)
+            .collect::<Vec<_>>(),
+    );
+    run.set_word_starts(word_starts(content));
+    tree.push_child(id, run);
+
+    let position = |byte: usize| TextPosition {
+        node: id,
+        character_index: content[..byte].chars().count(),
+    };
+    let (anchor, focus) = (position(selection.0), position(selection.1));
+    tree.parent_node()
+        .set_text_selection(TextSelection { anchor, focus });
+}
+
+/// Character indices where a word starts, as far as AccessKit's `u8` reaches.
+fn word_starts(content: &str) -> Vec<u8> {
+    let mut starts = Vec::new();
+    let mut after_space = true;
+    for (ix, c) in content.chars().enumerate().take(usize::from(u8::MAX) + 1) {
+        if after_space && !c.is_whitespace() {
+            starts.push(ix as u8);
+        }
+        after_space = c.is_whitespace();
+    }
+    starts
 }
 
 impl Render for TextInput {
@@ -935,7 +974,19 @@ impl Render for TextInput {
             .tab_stop(self.tab_stop)
             .tab_index(0);
 
+        let content = self.content.clone();
+        let selection = if self.selection_reversed {
+            (self.selected_range.end, self.selected_range.start)
+        } else {
+            (self.selected_range.start, self.selected_range.end)
+        };
         let field = div()
+            .id(("text-input", cx.entity_id()))
+            .role(Role::TextInput)
+            .aria_label(self.name.clone())
+            .aria_value(content.clone())
+            .aria_placeholder(self.placeholder.clone())
+            .a11y_synthetic_children(move |tree| describe_text(tree, &content, selection))
             .key_context("TextInput")
             .track_focus(&self.focus_handle)
             .cursor(CursorStyle::IBeam)
@@ -1037,10 +1088,19 @@ mod tests {
         assert_eq!(utf8_offset_from_utf16(s, 1), 1);
     }
 
+    #[test]
+    fn word_starts_count_characters_not_bytes() {
+        assert_eq!(word_starts("fix the \u{e9}cran"), vec![0, 4, 8]);
+        assert_eq!(word_starts(" a"), vec![1]);
+        assert!(word_starts("").is_empty());
+        assert_eq!(word_starts(&"a ".repeat(300)).len(), 128);
+    }
+
     #[gpui::test]
     fn blink_timer_only_runs_while_focused_and_window_active(cx: &mut gpui::TestAppContext) {
         cx.update(crate::theme::init);
-        let (input, cx) = cx.add_window_view(|window, cx| TextInput::new("Filter", window, cx));
+        let (input, cx) =
+            cx.add_window_view(|window, cx| TextInput::new("Filter", "Filter", window, cx));
         cx.update(|window, _| window.activate_window());
         cx.run_until_parked();
 
@@ -1065,8 +1125,8 @@ mod tests {
 
         // 2. Focusing in an active window starts the blink timer and flips
         // `cursor_visible` on interval.
-        input.update_in(cx, |ti, window, _cx| {
-            window.focus(&ti.focus_handle);
+        input.update_in(cx, |ti, window, cx| {
+            window.focus(&ti.focus_handle, cx);
         });
         cx.run_until_parked();
         input.read_with(cx, |ti, _| {
@@ -1113,8 +1173,8 @@ mod tests {
 
         // 5. Blurring cancels the timer immediately and restores visible caret.
         let other_focus = cx.update(|_window, cx| cx.focus_handle());
-        cx.update(|window, _cx| {
-            window.focus(&other_focus);
+        cx.update(|window, cx| {
+            window.focus(&other_focus, cx);
         });
         cx.run_until_parked();
         input.read_with(cx, |ti, _| {

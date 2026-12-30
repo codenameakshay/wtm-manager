@@ -36,7 +36,8 @@ use std::cell::RefCell;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, AnyElement, App, Context, Entity, ScrollHandle, SharedString, Subscription, Window,
+    div, px, AnyElement, App, Context, Entity, Role, ScrollHandle, SharedString, Subscription,
+    Window,
 };
 use wtm::model::WorktreeInfo;
 
@@ -47,7 +48,7 @@ use crate::text_input::{InputEvent, TextInput};
 use crate::theme::{
     scrim, Theme, RADIUS_CONTROL, SCRIM_ALPHA_DARK, SPACE_12, SPACE_2, SPACE_4, SPACE_6, SPACE_8,
 };
-use crate::ui;
+use crate::ui::{self, Press as _};
 
 /// Width of the palette card. Deliberately wider than the ~400-440px
 /// dialogs in `dialogs.rs`: a search result list reads two branch names or
@@ -630,6 +631,15 @@ pub enum PaletteEntry {
     },
 }
 
+impl PaletteEntry {
+    fn label(&self) -> &str {
+        match self {
+            Self::Worktree { label, .. } => label,
+            Self::Command { spec, .. } => spec.label,
+        }
+    }
+}
+
 /// Rank `rows` and [`COMMANDS`] against `query`, worktrees first — "Empty
 /// query shows worktrees first (most useful default), then commands" is
 /// just this ordering falling out of the two sections being concatenated
@@ -736,8 +746,15 @@ impl PaletteState {
         // `ui::popover` card's own well — a borderless inset well — rather
         // than drawing a second box of its own — see
         // `TextInput::borderless`'s doc.
-        let input =
-            cx.new(|cx| TextInput::new("Search worktrees and commands…", window, cx).borderless());
+        let input = cx.new(|cx| {
+            TextInput::new(
+                "Search worktrees and commands",
+                "Search worktrees and commands…",
+                window,
+                cx,
+            )
+            .borderless()
+        });
         let sub = cx.subscribe_in(&input, window, {
             // Only ever calls back through `WtmApp`'s own `pub(crate)`
             // methods, never reaches into its fields directly — the same
@@ -849,6 +866,9 @@ pub fn render(
 
     let results_list = div()
         .id("palette-results")
+        .role(Role::ListBox)
+        .aria_label("Results")
+        .aria_size_of_set(results.len())
         .flex()
         .flex_col()
         .gap(px(SPACE_2))
@@ -939,21 +959,37 @@ pub fn render(
     // surface the context menu uses — not `ui::modal_card`
     // (`RADIUS_DIALOG`/`shadow_dialog`), which is the dialog ladder's step,
     // not the popover ladder's.
+    let announced = match results.get(highlighted) {
+        Some(entry) => format!(
+            "{}, {} of {}",
+            entry.label(),
+            highlighted + 1,
+            results.len()
+        ),
+        None => "No matches".to_string(),
+    };
+
+    #[expect(clippy::disallowed_methods, reason = "not a control")]
     let card = ui::popover(theme)
         .id("palette-card")
+        .role(Role::Dialog)
+        .aria_label("Command Palette")
         .w(px(WIDTH))
+        // A click on the card must not reach the backdrop, which closes it.
         .on_click(|_, _, cx| cx.stop_propagation())
         .on_key_down(cx.listener(WtmApp::on_palette_key_down))
         .child(search)
         .child(ui::divider(theme))
-        .child(results_col);
+        .child(results_col)
+        .child(ui::announcement("palette-highlighted", announced));
 
     // The results list beneath never animates (touched on every
     // keystroke); the palette itself is touched rarely and enters with
     // `MENU_IN` so the motion tells the eye where it came from.
     let card = motion::menu_in("palette-card-motion", card, cx);
 
-    div()
+    #[expect(clippy::disallowed_methods, reason = "not a control")]
+    let backdrop = div()
         .id("palette-backdrop")
         .absolute()
         .inset_0()
@@ -968,8 +1004,8 @@ pub fn render(
         .occlude()
         .on_click(cx.listener(|this, _, window, cx| this.close_palette(window, cx)))
         .child(div().h(px(TOP_OFFSET)).flex_none())
-        .child(card)
-        .into_any_element()
+        .child(card);
+    backdrop.into_any_element()
 }
 
 fn render_entry(
@@ -993,42 +1029,51 @@ fn render_entry(
         ),
     };
 
-    ui::row(("palette-entry", ix), highlighted, theme)
-        .flex()
-        .items_center()
-        .gap(px(SPACE_8))
-        .child(ui::icon(icon_path, 13.0, theme.text_faint))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .flex()
-                .items_center()
-                .children(highlighted_spans(label, indices, theme)),
-        )
-        // A small "press Enter" hint on the highlighted row only — reuses
-        // `icons::ENTER`, otherwise unused anywhere in the app (`assets.rs`
-        // embeds it but nothing consumed it before this).
-        .when(highlighted, |this| {
-            this.child(ui::icon(icons::ENTER, 11.0, theme.text_ghost))
-        })
-        .when_some(shortcut, |this, hint| this.child(ui::kbd(&hint, theme)))
-        .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
-            if *hovered {
-                this.palette_set_highlight(ix, cx);
-            }
-        }))
-        .on_click(
-            cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
-                // See the module doc / `palette_activate`: plain click behaves
-                // like plain Enter (select-and-close only); holding ⌘ also
-                // opens a worktree result in the editor. Ignored for command
-                // results — `palette_activate` never reads it for those.
-                this.palette_activate(ix, ui::primary_held(event.modifiers()), window, cx);
-            }),
-        )
-        .into_any_element()
+    ui::row(
+        ("palette-entry", ix),
+        entry.label().to_string(),
+        highlighted,
+        theme,
+    )
+    .map(|this| ui::list_index(this, ix))
+    .when_some(shortcut.clone(), |this, keys| {
+        this.aria_keyshortcuts(ui::key_label(&keys).into_owned())
+    })
+    .flex()
+    .items_center()
+    .gap(px(SPACE_8))
+    .child(ui::icon(icon_path, 13.0, theme.text_faint))
+    .child(
+        div()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .children(highlighted_spans(label, indices, theme)),
+    )
+    // A small "press Enter" hint on the highlighted row only — reuses
+    // `icons::ENTER`, otherwise unused anywhere in the app (`assets.rs`
+    // embeds it but nothing consumed it before this).
+    .when(highlighted, |this| {
+        this.child(ui::icon(icons::ENTER, 11.0, theme.text_ghost))
+    })
+    .when_some(shortcut, |this, hint| this.child(ui::kbd(&hint, theme)))
+    .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
+        if *hovered {
+            this.palette_set_highlight(ix, cx);
+        }
+    }))
+    .on_press(
+        cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+            // See the module doc / `palette_activate`: plain click behaves
+            // like plain Enter (select-and-close only); holding ⌘ also
+            // opens a worktree result in the editor. Ignored for command
+            // results — `palette_activate` never reads it for those.
+            this.palette_activate(ix, ui::primary_held(event.modifiers()), window, cx);
+        }),
+    )
+    .into_any_element()
 }
 
 /// Split `label` into contiguous runs at the boundaries between matched

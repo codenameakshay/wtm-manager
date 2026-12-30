@@ -22,8 +22,8 @@ use std::path::PathBuf;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, App, Context, Div, Entity, Focusable, Hsla, ScrollStrategy, SharedString, Stateful,
-    Subscription, UniformListScrollHandle,
+    div, px, App, Context, Div, Entity, Focusable, Hsla, Role, ScrollStrategy, SharedString,
+    Stateful, Subscription, Toggled, UniformListScrollHandle,
 };
 
 use wtm::commands::add::{self, Created, DefaultBase};
@@ -357,8 +357,9 @@ impl CreateState {
         window: &mut gpui::Window,
         cx: &mut Context<WtmApp>,
     ) -> Self {
-        let branch_input = cx.new(|cx| TextInput::new("branch name", window, cx));
-        let base_input = cx.new(|cx| TextInput::new(repo.default_base_label.clone(), window, cx));
+        let branch_input = cx.new(|cx| TextInput::new("Branch", "branch name", window, cx));
+        let base_input =
+            cx.new(|cx| TextInput::new("Base", repo.default_base_label.clone(), window, cx));
 
         // `subscribe_in` rather than `subscribe`: closing the dialog or
         // submitting the form both need to hand focus back to the root
@@ -644,38 +645,55 @@ pub fn render_branch_row(branch: &BranchInfo, theme: &Theme) -> Stateful<Div> {
             .unwrap_or_else(|| remote_pill_name(from_remote))
     });
 
-    ui::row(SharedString::from(branch_row_id(branch)), false, theme)
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(SPACE_8))
-        .child(
+    let mut name = branch.name.clone();
+    if disabled {
+        name.push_str(", checked out");
+    } else {
+        if let Some(remote) = remote_name {
+            name.push_str(&format!(", on {remote}"));
+        }
+        if branch.upstream_gone {
+            name.push_str(", upstream gone");
+        }
+    }
+
+    ui::row(
+        SharedString::from(branch_row_id(branch)),
+        name,
+        false,
+        theme,
+    )
+    .flex()
+    .items_center()
+    .justify_between()
+    .gap(px(SPACE_8))
+    .child(
+        div()
+            .min_w_0()
+            .truncate()
+            .text_size(px(TEXT_BASE))
+            .text_color(if disabled {
+                theme.text_ghost
+            } else {
+                theme.text
+            })
+            .child(branch.name.clone()),
+    )
+    .when(disabled, |this| {
+        this.child(
             div()
-                .min_w_0()
-                .truncate()
-                .text_size(px(TEXT_BASE))
-                .text_color(if disabled {
-                    theme.text_ghost
-                } else {
-                    theme.text
-                })
-                .child(branch.name.clone()),
+                .flex_none()
+                .text_size(px(TEXT_XS))
+                .text_color(theme.text_ghost)
+                .child("checked out"),
         )
-        .when(disabled, |this| {
-            this.child(
-                div()
-                    .flex_none()
-                    .text_size(px(TEXT_XS))
-                    .text_color(theme.text_ghost)
-                    .child("checked out"),
-            )
-        })
-        .when_some(remote_name.filter(|_| !disabled), |this, remote_name| {
-            this.child(ui::pill(remote_name.to_string(), theme.info))
-        })
-        .when(!disabled && branch.upstream_gone, |this| {
-            this.child(ui::pill("gone", theme.danger))
-        })
+    })
+    .when_some(remote_name.filter(|_| !disabled), |this, remote_name| {
+        this.child(ui::pill(remote_name.to_string(), theme.info))
+    })
+    .when(!disabled && branch.upstream_gone, |this| {
+        this.child(ui::pill("gone", theme.danger))
+    })
 }
 
 /// A log line, tinted by what kind of setup step it reports: quiet info for
@@ -684,13 +702,13 @@ pub fn render_branch_row(branch: &BranchInfo, theme: &Theme) -> Stateful<Div> {
 /// finish clean. Every line takes [`ui::mono_font`] regardless of kind — the
 /// whole log reads as one console, not a mix of proportional and monospace
 /// text.
-pub fn render_log_entry(entry: &LogEntry, theme: &Theme) -> impl IntoElement {
+pub fn render_log_entry(ix: usize, entry: &LogEntry, theme: &Theme) -> impl IntoElement {
     let color = match entry.kind {
         LogKind::Info => theme.text_faint,
         LogKind::Output => theme.text_ghost,
         LogKind::Error => theme.danger,
     };
-    div()
+    ui::reads_as(div(), ("log-line", ix), entry.text.clone())
         .h(px(LOG_ROW_HEIGHT))
         .w_full()
         .overflow_hidden()
@@ -714,13 +732,20 @@ pub fn render_toggle(
     disabled: bool,
     theme: &Theme,
 ) -> Stateful<Div> {
-    div()
+    let label = label.into();
+    let toggle = div()
         .id(id.into())
+        .role(Role::CheckBox)
+        .aria_label(label.clone())
+        .aria_toggled(Toggled::from(checked))
         .flex()
         .items_center()
         .gap(px(SPACE_8))
         .py(px(SPACE_4))
         .cursor_default()
+        .rounded(px(RADIUS_CHIP))
+        .tab_index(0)
+        .focus(ui::focus_ring(theme))
         .child(
             div()
                 .w(px(14.0))
@@ -767,8 +792,13 @@ pub fn render_toggle(
                 } else {
                     theme.text
                 })
-                .child(label.into()),
-        )
+                .child(label),
+        );
+    if disabled {
+        ui::disabled(toggle)
+    } else {
+        toggle
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -843,6 +873,19 @@ fn ref_kind_label(kind: &RefKind) -> Option<&'static str> {
     }
 }
 
+/// What a screen reader says for `r`: everything its row shows.
+pub fn ref_name(r: &RefInfo) -> String {
+    [
+        Some(r.name.as_str()),
+        ref_kind_label(&r.kind),
+        r.subject.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(", ")
+}
+
 /// One row in the base-ref picker: the ref's name, its kind tag if any (see
 /// [`ref_kind_label`]), and — when cheap to get — a second, muted line with
 /// its short sha and commit subject, which is what makes "which `main` did
@@ -854,75 +897,71 @@ fn ref_kind_label(kind: &RefKind) -> Option<&'static str> {
 /// `RefKind::Worktree` entry is checked out elsewhere, which only matters
 /// for the *branch name* field (`wtm add` would refuse to reuse that name)
 /// — as a *base* to branch from, it's exactly as valid as any other ref.
-pub fn render_ref_row(r: &RefInfo, highlighted: bool, theme: &Theme) -> Stateful<Div> {
+pub fn render_ref_row(ix: usize, r: &RefInfo, highlighted: bool, theme: &Theme) -> Stateful<Div> {
     let tag = ref_kind_label(&r.kind);
     let has_meta = r.subject.is_some() || r.short_id.is_some();
 
-    ui::row(
-        SharedString::from(format!("ref-{}", r.name)),
-        highlighted,
-        theme,
-    )
-    .flex()
-    .flex_col()
-    .gap(px(SPACE_2))
-    .child(
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(SPACE_8))
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(TEXT_BASE))
-                    .text_color(theme.text)
-                    .child(r.name.clone()),
-            )
-            .when_some(tag, |this, tag| {
-                this.child(
-                    div()
-                        .flex_none()
-                        .text_size(px(TEXT_XS))
-                        .text_color(theme.text_faint)
-                        .child(tag),
-                )
-            }),
-    )
-    .when(has_meta, |this| {
-        this.child(
+    ui::row(("ref", ix), ref_name(r), highlighted, theme)
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_2))
+        .child(
             div()
                 .flex()
-                .min_w_0()
-                .items_baseline()
-                .gap(px(SPACE_6))
-                .text_size(px(TEXT_XS))
-                // The short id is a sha, so it takes the bundled mono face,
-                // never the proportional one, so a column of them actually
-                // lines up. The subject stays proportional and a step
-                // quieter (`text_ghost`), since it's the "what" and the sha
-                // is the more scannable "which one".
-                .when_some(r.short_id.clone(), |this, id| {
+                .items_center()
+                .justify_between()
+                .gap(px(SPACE_8))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(TEXT_BASE))
+                        .text_color(theme.text)
+                        .child(r.name.clone()),
+                )
+                .when_some(tag, |this, tag| {
                     this.child(
                         div()
                             .flex_none()
-                            .font_family(ui::FONT_MONO)
-                            .text_color(theme.text_ghost)
-                            .child(id),
-                    )
-                })
-                .when_some(r.subject.clone(), |this, subject| {
-                    this.child(
-                        div()
-                            .min_w_0()
-                            .truncate()
+                            .text_size(px(TEXT_XS))
                             .text_color(theme.text_faint)
-                            .child(subject),
+                            .child(tag),
                     )
                 }),
         )
-    })
+        .when(has_meta, |this| {
+            this.child(
+                div()
+                    .flex()
+                    .min_w_0()
+                    .items_baseline()
+                    .gap(px(SPACE_6))
+                    .text_size(px(TEXT_XS))
+                    // The short id is a sha, so it takes the bundled mono face,
+                    // never the proportional one, so a column of them actually
+                    // lines up. The subject stays proportional and a step
+                    // quieter (`text_ghost`), since it's the "what" and the sha
+                    // is the more scannable "which one".
+                    .when_some(r.short_id.clone(), |this, id| {
+                        this.child(
+                            div()
+                                .flex_none()
+                                .font_family(ui::FONT_MONO)
+                                .text_color(theme.text_ghost)
+                                .child(id),
+                        )
+                    })
+                    .when_some(r.subject.clone(), |this, subject| {
+                        this.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(theme.text_faint)
+                                .child(subject),
+                        )
+                    }),
+            )
+        })
 }
 
 // ---------------------------------------------------------------------
@@ -1072,6 +1111,7 @@ fn reason_color(reason: &str, theme: &Theme) -> Hsla {
 /// Without `force`, a candidate whose work would be lost stays, and the row
 /// says why instead.
 pub fn render_candidate_row(
+    id: impl Into<gpui::ElementId>,
     candidate: &PruneCandidate,
     force: bool,
     theme: &Theme,
@@ -1085,7 +1125,18 @@ pub fn render_candidate_row(
         }
     });
     let is_kept = note.is_some() && !force;
-    div()
+    let mut name = format!(
+        "{}, {}",
+        candidate.info.display_name(),
+        candidate.reasons.join(", ")
+    );
+    if let Some(note) = &note {
+        name.push_str(&format!(", {note}"));
+    }
+    if candidate.delete_branch && !is_kept {
+        name.push_str(", branch is deleted too");
+    }
+    ui::reads_as(div(), id, name)
         .flex()
         .items_center()
         .justify_between()
