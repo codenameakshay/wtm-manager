@@ -44,10 +44,6 @@ const applyLinuxFromUa = () => {
   else if (/x86_64|amd64|x64/i.test(agent)) linuxApp(false);
   else neutral();
 };
-const macApp = () => {
-  primary(LATEST + "WTM-macOS.zip", "Download for macOS", "Apple Silicon. Free and open source.");
-  $("#intel-note").hidden = false;
-};
 
 let winArchOk = /win64|wow64|x64|amd64/i.test(agent) && !/arm64|aarch64/i.test(agent);
 let winRelease = null;
@@ -69,15 +65,16 @@ function updateWindowsHero() {
   }
 }
 
-const hasArchHint = Boolean((mac || linux || windows) && navigator.userAgentData?.getHighEntropyValues);
+const hasArchHint = Boolean((linux || windows) && navigator.userAgentData?.getHighEntropyValues);
 if (handheld) {
   main.hidden = $("#hero-note").hidden = true;
   $('[data-copy="#site-link"]').hidden = $("#phone-note").hidden = $("#all-downloads").hidden = false;
 } else if (windows) {
   updateWindowsHero();
-} else if (!hasArchHint) {
-  if (linux) applyLinuxFromUa();
-  else if (mac) macApp();
+} else if (mac) {
+  primary(LATEST + "WTM-macOS.zip", "Download for macOS", "Apple silicon and Intel. Free and open source.");
+} else if (linux && !hasArchHint) {
+  applyLinuxFromUa();
 }
 // Chrome and Edge also know the processor and bitness. Safari and Firefox don't say, so the notes on the page cover them.
 if (hasArchHint) {
@@ -90,20 +87,12 @@ if (hasArchHint) {
       else if (architecture === "x86") linuxApp(false);
       else if (architecture) neutral();
       else applyLinuxFromUa();
-    } else if (mac) {
-      if (architecture === "x86") {
-        primary("#cli", "Get the terminal version", "For Intel Macs. The app needs Apple Silicon. Free and open source.");
-        $("#intel-note").hidden = true;
-      } else {
-        macApp();
-      }
     } else if (windows) {
       if (is32 || (architecture && architecture !== "x86")) winArchOk = false;
       else if (architecture === "x86") winArchOk = true;
     }
   }).catch(() => {
     if (linux) applyLinuxFromUa();
-    else if (mac) macApp();
   }).finally(() => {
     archPending = false;
     updateWindowsHero();

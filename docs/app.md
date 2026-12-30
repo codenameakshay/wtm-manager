@@ -643,10 +643,9 @@ faking it:
 ## Platform support
 
 **macOS.** The release build (`WTM-macOS.zip`, attached to GitHub Releases
-by `.github/workflows/release-app.yml`) and a bundle you build yourself with
-`scripts/bundle-mac.sh` are both ad-hoc signed by default, not notarized —
-see the [README](../README.md#open-it-on-macos) for how to open it the first
-time. The release build runs on Apple silicon and Intel.
+by `.github/workflows/release-app.yml`) runs on Apple silicon and Intel. It is
+signed with a Developer ID and notarized by Apple. A bundle you build yourself
+with `scripts/bundle-mac.sh` is ad-hoc signed by default.
 
 **Linux.** `wtm-gui` also builds and runs on Linux, against both X11 and
 Wayland sessions through GPUI's Linux backend, for `x86_64` and `aarch64`.

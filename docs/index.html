@@ -22,7 +22,7 @@
   <link rel="icon" href="media/icon.png">
   <link rel="preload" href="fonts/special-gothic-expanded-one.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="fonts/special-gothic.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="styles.css?v=4">
+  <link rel="stylesheet" href="styles.css?v=5">
   <script type="importmap">{ "imports": { "three": "./vendor/three/three.module.min.js" } }</script>
   <link rel="modulepreload" href="vendor/three/three.module.min.js">
   <link rel="modulepreload" href="vendor/three/three.core.min.js">
@@ -57,7 +57,6 @@
               <a id="all-downloads" href="#download" hidden>All downloads</a>
             </div>
             <p class="note" id="hero-note">Free and open source.</p>
-            <p class="note" id="intel-note" hidden>Intel Mac? <a href="#cli">Use the terminal version</a>.</p>
             <p class="note" id="phone-note" hidden>wtm runs on a computer. Open <span id="site-link">https://codenameakshay.github.io/wtm-manager/</span> there.</p>
           </div>
           <div class="beat pile">
@@ -133,11 +132,11 @@
         <p class="release"><span id="release"></span><a href="https://github.com/codenameakshay/wtm-manager/releases">All releases and checksums</a></p>
 
         <h3>The app</h3>
-        <p class="fine">Using a screen reader? The next version of the app names every control for it. <a href="#cli">The command line</a> works today: commands such as <code>wtm list</code> print plain text.</p>
+        <p class="fine">Using a screen reader? From version 0.13.1, the app names every control for it. <a href="#cli">The command line</a> also works: commands such as <code>wtm list</code> print plain text.</p>
         <ul class="files">
-          <li><span class="os">macOS <small>Apple Silicon</small></span>
-            <span class="file"><code>WTM-macOS.zip</code> <span data-size="WTM-macOS.zip"></span><br>Intel Mac? <a href="#cli">Use the terminal version</a></span>
-            <a class="button" href="https://github.com/codenameakshay/wtm-manager/releases/latest/download/WTM-macOS.zip" aria-label="Download for macOS, Apple Silicon">Download</a></li>
+          <li><span class="os">macOS <small>Apple silicon and Intel</small></span>
+            <span class="file"><code>WTM-macOS.zip</code> <span data-size="WTM-macOS.zip"></span></span>
+            <a class="button" href="https://github.com/codenameakshay/wtm-manager/releases/latest/download/WTM-macOS.zip" aria-label="Download for macOS, Apple silicon and Intel">Download</a></li>
           <li><span class="os">Linux <small>x86_64</small></span>
             <span class="file"><code>WTM-linux-x86_64.deb</code> <span data-size="WTM-linux-x86_64.deb"></span> or <a href="https://github.com/codenameakshay/wtm-manager/releases/latest/download/WTM-linux-x86_64.tar.xz" aria-label="Linux x86_64 tarball">tarball</a></span>
             <a class="button" href="https://github.com/codenameakshay/wtm-manager/releases/latest/download/WTM-linux-x86_64.deb" aria-label="Download the .deb for Linux x86_64">Download</a></li>
@@ -148,15 +147,7 @@
             <span class="file">Check the latest release for a Windows app zip, or <a href="#source">build the command line from source</a>.</span>
             <a class="button" href="https://github.com/codenameakshay/wtm-manager/releases/latest" aria-label="See the latest release for Windows">See release</a></li>
         </ul>
-        <div class="steps" id="mac-first-open">
-          <h4>Opening the Mac app the first time</h4>
-          <p>macOS blocks it once, because the app isn’t notarized by Apple.</p>
-          <ol>
-            <li>Unzip the download, move <code>WTM.app</code> to Applications and open it. When macOS says it was not opened, choose Done.</li>
-            <li>Open System Settings, then Privacy &amp; Security. Scroll down to Security and choose Open Anyway next to WTM.</li>
-            <li>Confirm with Open Anyway and your password. After that it opens normally.</li>
-          </ol>
-        </div>
+        <p class="fine">On a Mac, unzip the download, move <code>WTM.app</code> to Applications and open it. It’s signed and notarized by Apple.</p>
         <p class="fine">The Linux tarball has an <code>install.sh</code> that installs into <code>~/.local</code> without root.<span id="windows-note" hidden> The Windows zip has an <code>install.ps1</code> that needs no administrator rights. It isn’t code-signed, so SmartScreen may warn. Git for Windows is required.</span></p>
 
         <h3 id="cli">The command line</h3>
@@ -190,6 +181,6 @@
     <a href="https://github.com/codenameakshay/wtm-manager#readme">Documentation</a>
     <a href="https://github.com/codenameakshay/wtm-manager/blob/main/CHANGELOG.md">Changelog</a>
   </footer>
-  <script type="module" src="script.js?v=4"></script>
+  <script type="module" src="script.js?v=5"></script>
 </body>
 </html>
