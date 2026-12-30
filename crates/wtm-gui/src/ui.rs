@@ -218,6 +218,17 @@ pub fn region(
     })
 }
 
+/// Names a control that opens and closes, with its state. AccessKit does not
+/// pass that state on to macOS, so there the name says it.
+pub fn expandable(el: Stateful<Div>, name: &str, expanded: bool) -> Stateful<Div> {
+    let name = match (cfg!(target_os = "macos"), expanded) {
+        (false, _) => name.to_string(),
+        (true, true) => format!("{name}, expanded"),
+        (true, false) => format!("{name}, collapsed"),
+    };
+    el.aria_label(name).aria_expanded(expanded)
+}
+
 /// Where an element is in its list, counting from 0. The list itself says how
 /// many there are, with `aria_size_of_set`.
 ///

@@ -508,15 +508,9 @@ pub fn render_row(
 
     let name_max_chars = line1_max_chars(inner_width, info.is_main, info.is_locked);
     let display_name = truncate_tail(info.display_name(), name_max_chars);
-    // The box is sized to the *shown* text's own estimated width, not to
-    // the full budget — a short name (e.g. "main") gets a snug box, so the
-    // badge/lock beside it sit right next to the text instead of trailing
-    // a wide gap sized for a name this row doesn't actually have.
-    // `CHAR_WIDTH_APPROX` is a mono-face estimate reused here for this
-    // proportional branch name too, deliberately conservatively: a
-    // proportional glyph usually runs a little narrower, so this slightly
-    // overestimates the width, which is the safe direction to be wrong in.
-    let name_box_width = display_name.chars().count() as f32 * ui::CHAR_WIDTH_APPROX;
+    // `CHAR_WIDTH_APPROX` is a guess for this proportional face, so the text
+    // takes the width it needs, up to the room the line has.
+    let name_max_width = name_max_chars as f32 * ui::CHAR_WIDTH_APPROX;
 
     let specs = pill_specs(info, awaiting_status, &theme);
     let sha = info.head.as_deref();
@@ -548,18 +542,12 @@ pub fn render_row(
                     // card ever shows. Truncated names still get their full
                     // text via a tooltip.
                     //
-                    // A definite `.w(px(..))` (not `flex_1`/`min_w_0`) is
-                    // what actually avoids gpui 0.2.2's text-measurement
-                    // caching bug (`detail_panel::LABEL_WIDTH`'s doc) —
-                    // `.truncate()` stays on as the backstop that doc
-                    // describes, not the primary truncation mechanism; the
-                    // string is already shortened to `name_max_chars`
-                    // before it ever reaches gpui. `.id(..)` because
+                    // `.id(..)` because
                     // `.tooltip(..)` is `StatefulInteractiveElement`-only.
                     div()
                         .id(("worktree-name", row_ix))
                         .flex_none()
-                        .w(px(name_box_width))
+                        .max_w(px(name_max_width))
                         .truncate()
                         .text_size(px(ui::TEXT_BASE))
                         .font_weight(FontWeight::MEDIUM)

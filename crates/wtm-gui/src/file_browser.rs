@@ -509,10 +509,10 @@ pub fn render_flat_row(
         _ => row.name.to_string(),
     };
 
-    ui::row(id, name, is_selected, theme)
+    ui::row(id, name.clone(), is_selected, theme)
         .role(Role::TreeItem)
         .aria_level(row.depth + 1)
-        .when(row.is_dir, |this| this.aria_expanded(expanded))
+        .when(row.is_dir, |this| ui::expandable(this, &name, expanded))
         // `ui::row` already rounds at `RADIUS_ROW` internally — no need to
         // restate it here.
         .h(px(ROW_HEIGHT))

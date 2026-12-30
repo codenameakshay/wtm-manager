@@ -1037,8 +1037,9 @@ impl WtmApp {
             .px(px(theme::SPACE_16))
             .pb(px(theme::SPACE_8))
             .child(
-                ui::announces(div(), "selected-count", format!("{count} selected"), false)
-                    .child(ui::meta(icons::CHECK, format!("{count} selected"), theme)),
+                ui::announces(div(), "selected-count", format!("{count} selected"), false).child(
+                    ui::meta_in_control(icons::CHECK, format!("{count} selected"), theme),
+                ),
             )
             .child(
                 div()

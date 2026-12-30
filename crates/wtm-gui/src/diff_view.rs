@@ -360,12 +360,13 @@ pub fn render_file_header(
         }
     });
 
+    let name = format!("{path}, {}", status_label(status));
     div()
         .id(("diff-file-header", row_ix))
         .role(Role::Button)
-        .aria_label(format!("{path}, {}", status_label(status)))
+        .aria_label(name.clone())
         .when(collapsible, |d| {
-            d.aria_expanded(!collapsed)
+            ui::expandable(d, &name, !collapsed)
                 .tab_index(0)
                 .tab_stop(theme.tab_stops)
                 .focus(ui::focus_ring(theme))

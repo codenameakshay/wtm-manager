@@ -59,6 +59,11 @@ impl Tree {
     fn describe(&self, id: &str) -> String {
         let aria = &self.nodes[id]["aria"];
         let name = aria["label"].as_str().or(aria["value"].as_str());
+        // `ui::expandable` adds this on macOS.
+        let name = name.map(|name| {
+            let name = name.strip_suffix(", expanded").unwrap_or(name);
+            name.strip_suffix(", collapsed").unwrap_or(name)
+        });
         let mut text = format!(
             "{} {:?}",
             aria["role"].as_str().unwrap(),
