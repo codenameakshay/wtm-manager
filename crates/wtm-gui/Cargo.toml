@@ -66,6 +66,8 @@ futures = "0.3"
 # Finds installed editors by bundle id (`editors.rs`). Both are already in the
 # tree through gpui.
 [target.'cfg(target_os = "macos")'.dependencies]
+# `macos_focus.rs` also needs the runtime itself.
+objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSWorkspace"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSString", "NSURL"] }
 

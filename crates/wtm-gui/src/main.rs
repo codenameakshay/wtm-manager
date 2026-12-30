@@ -31,6 +31,8 @@ mod dialogs;
 mod diff_view;
 mod editors;
 mod file_browser;
+#[cfg(target_os = "macos")]
+mod macos_focus;
 mod menus;
 mod motion;
 mod palette;
@@ -392,6 +394,8 @@ fn main() {
         }
     });
     application.run(move |cx: &mut App| {
+        #[cfg(target_os = "macos")]
+        macos_focus::install();
         #[cfg(not(target_os = "macos"))]
         let mut later_launches = later_launches;
         #[cfg(not(target_os = "macos"))]
@@ -646,7 +650,10 @@ fn open_window(folders: Vec<PathBuf>, cx: &mut App) {
         if let Err(e) = opening.await {
             eprintln!("wtm: could not open the window: {e:#}");
             cx.update(|cx| cx.quit());
+            return;
         }
+        #[cfg(target_os = "macos")]
+        macos_focus::window_opened();
     })
     .detach();
 }

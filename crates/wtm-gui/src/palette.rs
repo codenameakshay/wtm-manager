@@ -864,64 +864,67 @@ pub fn render(
     let worktree_entries = &results[..worktree_count];
     let command_entries = &results[worktree_count..];
 
-    let results_list =
-        div()
-            .id("palette-results")
-            .role(Role::ListBox)
-            .aria_label("Results")
-            .flex()
-            .flex_col()
-            .gap(px(SPACE_2))
-            .max_h(px(MAX_RESULTS_HEIGHT))
-            .overflow_y_scroll()
-            .track_scroll(&state.scroll)
-            .px(px(SPACE_6))
-            .py(px(SPACE_6))
-            .when(!worktree_entries.is_empty(), |this| {
-                this.children(worktree_entries.iter().enumerate().map(|(ix, e)| {
-                    render_entry(ix, results.len(), e, ix == highlighted, theme, cx)
-                }))
-            })
-            // No "Worktrees" / "Commands" eyebrow labels: a hairline divider
-            // between the groups (only when both are present) carries the
-            // grouping instead, alongside the per-row icon that already differs
-            // (branch glyph vs. command glyph, see `render_entry`).
-            .when(
-                !worktree_entries.is_empty() && !command_entries.is_empty(),
-                |this| {
-                    this.child(
-                        div()
-                            .px(px(SPACE_6))
-                            .py(px(SPACE_4))
-                            .child(ui::divider(theme)),
-                    )
-                },
+    let results_list = div()
+        .id("palette-results")
+        .role(Role::ListBox)
+        .aria_label("Results")
+        .aria_size_of_set(results.len())
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_2))
+        .max_h(px(MAX_RESULTS_HEIGHT))
+        .overflow_y_scroll()
+        .track_scroll(&state.scroll)
+        .px(px(SPACE_6))
+        .py(px(SPACE_6))
+        .when(!worktree_entries.is_empty(), |this| {
+            this.children(
+                worktree_entries
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, e)| render_entry(ix, e, ix == highlighted, theme, cx)),
             )
-            .when(!command_entries.is_empty(), |this| {
-                this.children(command_entries.iter().enumerate().map(|(offset, e)| {
-                    let ix = worktree_count + offset;
-                    render_entry(ix, results.len(), e, ix == highlighted, theme, cx)
-                }))
-            })
-            .when(results.is_empty(), |this| {
-                // A one-line empty state, not the full icon+headline
-                // `ui::empty_state` — that component is sized for a panel
-                // filling its own space, which would dwarf a "no matches" hint
-                // inside an already-open search overlay. Same primitives
-                // (`ui::icon`, muted text), composed at a scale that fits here.
+        })
+        // No "Worktrees" / "Commands" eyebrow labels: a hairline divider
+        // between the groups (only when both are present) carries the
+        // grouping instead, alongside the per-row icon that already differs
+        // (branch glyph vs. command glyph, see `render_entry`).
+        .when(
+            !worktree_entries.is_empty() && !command_entries.is_empty(),
+            |this| {
                 this.child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(SPACE_6))
-                        .px(px(SPACE_8))
-                        .py(px(SPACE_8))
-                        .text_size(px(ui::TEXT_SM))
-                        .text_color(theme.text_muted)
-                        .child(ui::icon(icons::SEARCH, 13.0, theme.text_faint))
-                        .child("No matches"),
+                        .px(px(SPACE_6))
+                        .py(px(SPACE_4))
+                        .child(ui::divider(theme)),
                 )
-            });
+            },
+        )
+        .when(!command_entries.is_empty(), |this| {
+            this.children(command_entries.iter().enumerate().map(|(offset, e)| {
+                let ix = worktree_count + offset;
+                render_entry(ix, e, ix == highlighted, theme, cx)
+            }))
+        })
+        .when(results.is_empty(), |this| {
+            // A one-line empty state, not the full icon+headline
+            // `ui::empty_state` — that component is sized for a panel
+            // filling its own space, which would dwarf a "no matches" hint
+            // inside an already-open search overlay. Same primitives
+            // (`ui::icon`, muted text), composed at a scale that fits here.
+            this.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_6))
+                    .px(px(SPACE_8))
+                    .py(px(SPACE_8))
+                    .text_size(px(ui::TEXT_SM))
+                    .text_color(theme.text_muted)
+                    .child(ui::icon(icons::SEARCH, 13.0, theme.text_faint))
+                    .child("No matches"),
+            )
+        });
 
     // `.relative()` wrapper, sibling of `results_list` itself — same
     // reasoning as `app::chrome`'s scroll regions (`ui::scrollbar`'s own
@@ -1007,7 +1010,6 @@ pub fn render(
 
 fn render_entry(
     ix: usize,
-    total: usize,
     entry: &PaletteEntry,
     highlighted: bool,
     theme: &Theme,
@@ -1033,8 +1035,7 @@ fn render_entry(
         highlighted,
         theme,
     )
-    .aria_position_in_set(ix + 1)
-    .aria_size_of_set(total)
+    .map(|this| ui::list_index(this, ix))
     .when_some(shortcut.clone(), |this, keys| {
         this.aria_keyshortcuts(ui::key_label(&keys).into_owned())
     })

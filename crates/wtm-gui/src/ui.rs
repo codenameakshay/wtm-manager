@@ -218,6 +218,16 @@ pub fn region(
     })
 }
 
+/// Where an element is in its list, counting from 0. The list itself says how
+/// many there are, with `aria_size_of_set`.
+///
+/// gpui 0.3.0 documents `aria_position_in_set` as counting from 1, but passes
+/// the number on to AccessKit, which counts from 0
+/// (<https://github.com/zed-industries/gpui/pull/539>).
+pub fn list_index(el: Stateful<Div>, ix: usize) -> Stateful<Div> {
+    el.aria_position_in_set(ix)
+}
+
 /// Click handling that also works for screen readers.
 pub trait Press: Sized {
     /// Run `listener` on a click, on Enter or Space while focused, and when a
@@ -425,24 +435,29 @@ pub fn action_row(
 pub fn meta(path: &'static str, label: impl Into<SharedString>, theme: &Theme) -> impl IntoElement {
     let label = label.into();
     reads_as(
-        div(),
+        meta_in_control(path, label.clone(), theme),
         SharedString::from(format!("{path}:{label}")),
-        label.clone(),
+        label,
     )
-    .flex()
-    .min_w_0()
-    .items_center()
-    .gap(px(SPACE_4))
-    .child(icon(path, 11.0, theme.text_ghost))
-    .child(
-        div()
-            .min_w_0()
-            .truncate()
-            .font_family(theme.font_mono)
-            .text_size(px(TEXT_SM))
-            .text_color(theme.text_muted)
-            .child(label),
-    )
+}
+
+/// [`meta`] for a control whose own name already includes the label.
+pub fn meta_in_control(path: &'static str, label: impl Into<SharedString>, theme: &Theme) -> Div {
+    div()
+        .flex()
+        .min_w_0()
+        .items_center()
+        .gap(px(SPACE_4))
+        .child(icon(path, 11.0, theme.text_ghost))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .font_family(theme.font_mono)
+                .text_size(px(TEXT_SM))
+                .text_color(theme.text_muted)
+                .child(label.into()),
+        )
 }
 
 // ---------------------------------------------------------------------------
@@ -852,13 +867,6 @@ pub fn segmented<T: Clone + PartialEq + 'static>(
         .gap(px(SPACE_2))
         .rounded(px(RADIUS_CONTROL))
         .bg(theme.surface_inset)
-        // Its own local tab-index namespace (gpui-0.2.2's `tab_group()`,
-        // `elements/div.rs`), so each segment's `tab_index(0..options.len())`
-        // below orders the segments relative to *each other* only, and the
-        // whole control still occupies a single slot (`tab_index(0)`, the
-        // default `tab_group` gives itself) among its siblings — the same
-        // convention every other component in this file uses.
-        .tab_group()
         .children(options.iter().enumerate().map(|(index, (value, label))| {
             let is_selected = value == selected;
             let value = value.clone();
@@ -884,7 +892,7 @@ pub fn segmented<T: Clone + PartialEq + 'static>(
                     this.text_color(theme.text_muted)
                         .hover(|s| s.bg(theme.element_hover))
                 })
-                .tab_index(index as isize)
+                .tab_index(0)
                 .tab_stop(theme.tab_stops)
                 .focus(focus_ring(theme))
                 .child(label.to_string())
@@ -971,15 +979,7 @@ pub fn modal_card(
         // stops a scroll wheel over the card — including over any part of
         // it that isn't itself a scroll region — from reaching the
         // worktree list behind the backdrop.
-        .occlude()
-        // Its own tab-index namespace (gpui-0.2.2's `tab_group()`), so Tab
-        // inside an open dialog cycles the card's own fields/toggles/footer
-        // buttons in paint order without interleaving with whatever's
-        // painted at the same nesting depth elsewhere in the tree. This is
-        // ordering only, not containment — see `Theme::tab_stops`'s doc for
-        // how the background shell is actually kept out of the tab order
-        // while a dialog covers it.
-        .tab_group();
+        .occlude();
     a11y_node(card, Node::set_modal)
 }
 
@@ -1004,14 +1004,17 @@ pub fn modal_header(
                 .text_size(px(TEXT_LG))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.text)
-                .child(title),
+                .child(title.clone()),
         )
         .when_some(subtitle.map(str::to_string), |this, subtitle| {
+            // Read out on opening, because the focus may land on a button that
+            // does not say what the dialog is about.
+            let spoken = format!("{title}. {subtitle}");
             this.child(
-                div()
+                announces(div(), "dialog-subtitle", spoken, false)
                     .text_size(px(TEXT_SM))
                     .text_color(theme.text_muted)
-                    .child(text(subtitle)),
+                    .child(subtitle),
             )
         })
 }
@@ -1031,10 +1034,6 @@ pub fn modal_footer(theme: &Theme) -> Div {
         .py(px(SPACE_12))
         .border_t_1()
         .border_color(theme.border)
-        // Its own tab-index namespace, same reasoning as `modal_card`'s own
-        // `.tab_group()` — keeps Cancel/Create (or Cancel/Remove, etc.)
-        // ordered as one self-contained unit within the dialog's tab order.
-        .tab_group()
 }
 
 // ---------------------------------------------------------------------------

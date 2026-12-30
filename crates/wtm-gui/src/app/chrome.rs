@@ -232,11 +232,17 @@ impl WtmApp {
                     )
                 }),
         )
-        .child(div().flex().min_w_0().items_center().child(ui::meta(
-            icons::FOLDER,
-            parent_label(&entry.path),
-            theme,
-        )))
+        .child(
+            div()
+                .flex()
+                .min_w_0()
+                .items_center()
+                .child(ui::meta_in_control(
+                    icons::FOLDER,
+                    parent_label(&entry.path),
+                    theme,
+                )),
+        )
         .on_press(cx.listener({
             let path = path.clone();
             move |this, _, _window, cx| {
@@ -748,6 +754,7 @@ impl WtmApp {
                             .id("worktree-list")
                             .role(Role::ListBox)
                             .aria_label("Worktrees")
+                            .aria_size_of_set(shown)
                             .relative()
                             .flex_1()
                             .min_h_0()
@@ -780,7 +787,6 @@ impl WtmApp {
                                             // (Task 1) — computed once per visible range,
                                             // like `now` above, not once per row.
                                             let card_width = this.worktree_row_card_width(window);
-                                            let total = this.visible_rows.len();
                                             let list_focused =
                                                 this.focus_handle.is_focused(window);
                                             range
@@ -827,8 +833,7 @@ impl WtmApp {
                                                     &theme,
                                                     cx,
                                                 )
-                                                .aria_position_in_set(display_ix + 1)
-                                                .aria_size_of_set(total)
+                                                .map(|row| ui::list_index(row, display_ix))
                                                 // The window's root has the keyboard, and
                                                 // ↑/↓/Enter act on this row.
                                                 .when(

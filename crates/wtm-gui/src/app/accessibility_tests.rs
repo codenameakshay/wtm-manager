@@ -171,6 +171,19 @@ fn assert_stops(stops: &[String], wanted: &[&str]) {
     }
 }
 
+/// Tab follows the order on screen.
+#[track_caller]
+fn assert_order(stops: &[String], wanted: &[&str]) {
+    let at: Vec<Option<usize>> = wanted
+        .iter()
+        .map(|name| stops.iter().position(|stop| stop.starts_with(name)))
+        .collect();
+    assert!(
+        at.iter().all(Option::is_some) && at.is_sorted(),
+        "{stops:#?}"
+    );
+}
+
 fn select(view: &Entity<WtmApp>, cx: &mut VisualTestContext, branch: &str) {
     view.update_in(cx, |app, _, cx| {
         let ix = app.rows.iter().position(|r| r.display_name() == branch);
@@ -249,10 +262,21 @@ fn the_main_window_names_every_control(cx: &mut TestAppContext) {
             "Tab \"Changes (1)\"",
         ],
     );
-    let at = |name: &str| stops.iter().position(|s| s.starts_with(name)).unwrap();
-    assert!(at("Button \"Settings\"") < at("Button \"Toggle Sidebar\""));
-    assert!(at("TextInput") < at("ListBoxOption \"feature-x"));
-    assert!(at("ListBoxOption \"feature-x") < at("Tab \"Details\""));
+    assert_order(
+        &stops,
+        &[
+            "Button \"Add Repository\"",
+            "ListBoxOption \"repo, ",
+            "Button \"Settings\"",
+            "Button \"Toggle Sidebar\"",
+            "Button \"Fetch\"",
+            "RadioButton \"Name\"",
+            "RadioButton \"Status\"",
+            "TextInput \"Filter worktrees\"",
+            "ListBoxOption \"feature-x, ",
+            "Tab \"Details\"",
+        ],
+    );
 }
 
 #[gpui::test]
@@ -364,7 +388,7 @@ fn dialogs_keep_the_focus_and_return_it(cx: &mut TestAppContext) {
         let tree = Tree::read(cx);
         tree.assert_has(dialog);
         assert_eq!(tree.focused(), first, "{dialog}");
-        assert_stops(&walk(cx), stops);
+        assert_order(&walk(cx), stops);
         assert!(Tree::read(cx).focus_is_in(dialog), "Tab left {dialog}");
 
         // The first Escape in the form can close the list under Base.
