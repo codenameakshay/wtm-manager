@@ -76,7 +76,7 @@ if (handheld) {
 } else if (linux && !hasArchHint) {
   applyLinuxFromUa();
 }
-// Chrome and Edge also know the processor and bitness. Safari and Firefox don't say, so the notes on the page cover them.
+// Chrome and Edge also report processor and bitness on Linux and Windows; other browsers fall back to the user agent.
 if (hasArchHint) {
   archPending = true;
   navigator.userAgentData.getHighEntropyValues(["architecture", "bitness"]).then(({ architecture, bitness } = {}) => {
