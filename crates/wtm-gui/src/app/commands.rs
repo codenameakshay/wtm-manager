@@ -14,6 +14,13 @@ use super::*;
 
 use crate::motion;
 
+/// Where a context menu opens from the keyboard: the top left of the content,
+/// next to the sidebar.
+pub(super) const KEYBOARD_MENU_POSITION: Point<Pixels> = Point {
+    x: px(theme::SIDEBAR_WIDTH),
+    y: px(ui::TITLEBAR_HEIGHT),
+};
+
 impl WtmApp {
     pub(super) fn on_toggle_detail_panel(
         &mut self,
@@ -143,6 +150,7 @@ impl WtmApp {
         }
         self.settings_config_paths = settings::ConfigPathsStatus::probe(self.active.as_ref());
         self.settings_open = true;
+        self.focus_overlay(&self.dialog_focus.clone(), window, cx);
         self.refresh_editors(window, cx);
         cx.notify();
         cx.spawn(async move |this, cx| {

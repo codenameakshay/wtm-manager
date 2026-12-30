@@ -17,8 +17,8 @@
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, uniform_list, AnyElement, Context, Entity, ScrollStrategy, SharedString, Subscription,
-    UniformListScrollHandle, Window,
+    div, px, uniform_list, AnyElement, Context, Entity, FocusHandle, Role, ScrollStrategy,
+    SharedString, Subscription, UniformListScrollHandle, Window,
 };
 
 use wtm::model::WorktreeInfo;
@@ -29,7 +29,7 @@ use crate::data;
 use crate::dialogs;
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme::{Theme, RADIUS_CONTROL, SPACE_12, SPACE_16, SPACE_2, SPACE_4, SPACE_6, SPACE_8};
-use crate::ui::{self, ButtonVariant, TEXT_BASE, TEXT_SM, TEXT_XS};
+use crate::ui::{self, ButtonVariant, Press as _, TEXT_BASE, TEXT_SM, TEXT_XS};
 
 /// Cap on retained output lines. Past this, further lines are counted in
 /// [`RunProgressState::dropped`] rather than pushed — output stays bounded
@@ -151,7 +151,7 @@ impl RunCommandState {
     /// `dialogs::CreateState::new` uses.
     pub fn new(target: WorktreeInfo, window: &mut Window, cx: &mut Context<WtmApp>) -> Self {
         let command_input =
-            cx.new(|cx| TextInput::new("command to run, e.g. npm test", window, cx));
+            cx.new(|cx| TextInput::new("Command", "command to run, e.g. npm test", window, cx));
         let sub = cx.subscribe_in(&command_input, window, {
             move |app: &mut WtmApp, _input, event, window, cx| match event {
                 InputEvent::Submit => app.submit_run_command(window, cx),
@@ -212,17 +212,18 @@ pub fn record_recent_command(recent: &mut Vec<String>, command: String, cap: usi
 pub fn render(
     state: &RunCommandState,
     recent: &[String],
+    focus: &FocusHandle,
     theme: &Theme,
     cx: &mut Context<WtmApp>,
 ) -> AnyElement {
+    let running = matches!(state.phase, RunPhase::Running(_));
     let body: AnyElement = match &state.phase {
         RunPhase::Form => render_form(state, recent, theme, cx).into_any_element(),
         RunPhase::Running(progress) => render_progress(progress, theme, cx).into_any_element(),
     };
 
-    let card = ui::modal_card(WIDTH, theme)
-        .id("run-command-dialog-card")
-        .on_click(|_, _, cx| cx.stop_propagation())
+    let card = ui::modal_card("run-command-dialog-card", "Run Command", WIDTH, theme)
+        .when(running, |this| this.track_focus(focus))
         .child(ui::modal_header(
             "Run Command",
             Some(&format!("in {}", state.target.display_name())),
@@ -286,6 +287,8 @@ fn render_form(
             this.child(
                 div()
                     .id("run-command-recent")
+                    .role(Role::ListBox)
+                    .aria_label("Recent commands")
                     .flex()
                     .flex_col()
                     .gap(px(SPACE_2))
@@ -295,6 +298,7 @@ fn render_form(
                         let picked = command.to_string();
                         ui::row(
                             SharedString::from(format!("recent-command-{command}")),
+                            command.to_string(),
                             false,
                             theme,
                         )
@@ -306,7 +310,7 @@ fn render_form(
                                 .text_color(theme.text)
                                 .child(command.to_string()),
                         )
-                        .on_click(cx.listener(
+                        .on_press(cx.listener(
                             move |this, _, window, cx| {
                                 this.select_recent_command(picked.clone(), window, cx);
                             },
@@ -323,14 +327,14 @@ fn render_form(
                         ButtonVariant::Secondary,
                         theme,
                     )
-                    .on_click(cx.listener(|this, _, window, cx| this.close_dialog(window, cx))),
+                    .on_press(cx.listener(|this, _, window, cx| this.close_dialog(window, cx))),
                 )
                 .child({
                     let button =
                         ui::button("run-command-run", "Run", ButtonVariant::Primary, theme);
                     if can_submit {
                         button
-                            .on_click(cx.listener(|this, _, window, cx| {
+                            .on_press(cx.listener(|this, _, window, cx| {
                                 this.submit_run_command(window, cx)
                             }))
                             .into_any_element()
@@ -357,7 +361,7 @@ fn render_progress(
                 .text_size(px(TEXT_BASE))
                 .text_color(theme.text)
                 .font(ui::mono_font())
-                .child(format!("$ {}", progress.command)),
+                .child(ui::text(format!("$ {}", progress.command))),
         )
         .child({
             // Virtualized mono log well on `surface_inset`: renders only the
@@ -366,6 +370,9 @@ fn render_progress(
             let row_count = progress.total_display_rows();
             let log_handle = progress.scroll.0.borrow().base_handle.clone();
             div()
+                .id("run-command-output")
+                .role(Role::Log)
+                .aria_label("Output")
                 .relative()
                 .h(px(240.0))
                 .rounded(px(RADIUS_CONTROL))
@@ -384,7 +391,9 @@ fn render_progress(
                             range
                                 .filter_map(|ix| {
                                     if let Some(line) = progress.log.get(ix) {
-                                        Some(render_output_line(line, &theme).into_any_element())
+                                        Some(
+                                            render_output_line(ix, line, &theme).into_any_element(),
+                                        )
                                     } else if ix == progress.log.len() && progress.dropped > 0 {
                                         Some(
                                             render_dropped_notice(progress.dropped, &theme)
@@ -410,8 +419,8 @@ fn render_progress(
         .child(render_progress_footer(progress, theme, cx))
 }
 
-fn render_output_line(text: &str, theme: &Theme) -> impl IntoElement {
-    div()
+fn render_output_line(ix: usize, text: &str, theme: &Theme) -> impl IntoElement {
+    ui::reads_as(div(), ("output-line", ix), text.to_string())
         .h(px(LOG_ROW_HEIGHT))
         .w_full()
         .overflow_hidden()
@@ -433,10 +442,10 @@ fn render_dropped_notice(dropped: usize, theme: &Theme) -> impl IntoElement {
         .text_size(px(TEXT_XS))
         .line_height(px(LOG_ROW_HEIGHT))
         .text_color(theme.text_ghost)
-        .child(format!(
+        .child(ui::text(format!(
             "…{dropped} more line{} not shown (output capped at {MAX_OUTPUT_LINES} lines)",
             if dropped == 1 { "" } else { "s" },
-        ))
+        )))
 }
 
 /// The finished/failed banner: `theme.success` for a clean exit,
@@ -476,7 +485,7 @@ fn render_outcome_banner(outcome: &RunOutcome, theme: &Theme) -> impl IntoElemen
             format!("Could not start: {e}"),
         ),
     };
-    div()
+    ui::announces(div(), "run-command-outcome", text.clone(), false)
         .flex()
         .items_center()
         .gap(px(SPACE_6))
@@ -499,7 +508,7 @@ fn render_progress_footer(
                 .min_w_0()
                 .text_size(px(TEXT_XS))
                 .text_color(theme.text_ghost)
-                .child("Running… closing this dialog will not stop it."),
+                .child(ui::text("Running… closing this dialog will not stop it.")),
         )
     } else {
         footer
@@ -511,7 +520,7 @@ fn render_progress_footer(
             ButtonVariant::Secondary,
             theme,
         )
-        .on_click(cx.listener(|this, _, window, cx| this.close_dialog(window, cx))),
+        .on_press(cx.listener(|this, _, window, cx| this.close_dialog(window, cx))),
     )
 }
 

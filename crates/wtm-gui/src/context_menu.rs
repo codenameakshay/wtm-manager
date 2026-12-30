@@ -24,12 +24,12 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{
     anchored, deferred, div, px, Anchor, AnyElement, App, FocusHandle, KeyDownEvent, MouseButton,
-    Pixels, Point, SharedString, Window,
+    Pixels, Point, Role, SharedString, Window,
 };
 
 use crate::motion;
 use crate::theme::{Theme, RADIUS_CONTROL, ROW_HEIGHT, SPACE_2, SPACE_4, SPACE_8};
-use crate::ui;
+use crate::ui::{self, Press as _};
 
 /// Renders above everything painted normally — see `gpui::deferred`. There is
 /// only one overlay layer in this app today, so any value above the default
@@ -236,6 +236,8 @@ impl ContextMenu {
         // `RADIUS_PANEL`, `shadow_popover`, `surface_overlay`.
         let panel = ui::popover(theme)
             .id("context-menu-panel")
+            .role(Role::Menu)
+            .aria_label("Context menu")
             .track_focus(&focus_handle)
             .on_key_down(move |event, window, cx| {
                 Self::handle_key(&key_state, &key_on_select, event, window, cx);
@@ -441,6 +443,14 @@ impl ContextMenu {
         // exactly. `ROW_HEIGHT` so items line up with every other row.
         let mut row = div()
             .id(("context-menu-item", ix))
+            .role(Role::MenuItem)
+            .aria_label(item.label.clone())
+            .when_some(item.shortcut.clone(), |this, keys| {
+                this.aria_keyshortcuts(ui::key_label(&keys).into_owned())
+            })
+            .when(highlighted && item.enabled, |this| {
+                this.aria_active_descendant()
+            })
             .h(px(ROW_HEIGHT))
             .w_full()
             .px(px(SPACE_8))
@@ -460,11 +470,13 @@ impl ContextMenu {
             let state = state.clone();
             let on_select = on_select.clone();
             let id = item.id.clone();
-            row = row.hover(|this| this.bg(theme.element_hover)).on_click(
+            row = row.hover(|this| this.bg(theme.element_hover)).on_press(
                 move |_event, window, cx| {
                     Self::select(&state, &on_select, id.as_ref(), window, cx);
                 },
             );
+        } else {
+            row = ui::disabled(row);
         }
 
         row.when_some(item.icon, |this, path| {

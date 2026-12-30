@@ -1,0 +1,684 @@
+//! What a screen reader gets from each screen: the accessibility tree gpui
+//! builds, reached with the keyboard the way its user does.
+//!
+//! `ui::Press::on_press` already refuses a control without a role and a name.
+//! These tests cover what it cannot see: that Tab reaches the controls, that
+//! states are right, and where the focus goes.
+
+use std::collections::BTreeMap;
+
+use gpui::{TestAppContext, VisualTestContext};
+use serde_json::Value;
+
+use super::integration_tests::{git, open_app, run_until, Fixture, LOCAL_SSH};
+use super::*;
+
+/// Roles a Tab stop may have. Anything else is a container or plain text,
+/// which a user can do nothing with.
+const CONTROLS: [&str; 9] = [
+    "Button",
+    "CheckBox",
+    "ListBoxOption",
+    "MenuItem",
+    "RadioButton",
+    "SearchInput",
+    "Tab",
+    "TextInput",
+    "TreeItem",
+];
+
+struct Tree {
+    nodes: BTreeMap<String, Value>,
+    /// The node a screen reader treats as focused.
+    focus: Option<String>,
+    tab_stops: usize,
+}
+
+impl Tree {
+    fn read(cx: &mut VisualTestContext) -> Self {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let json = cx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .unwrap();
+        let json: Value = serde_json::from_str(&json).unwrap();
+        let id = |key: &str| json[key].as_str().map(str::to_string);
+        Self {
+            focus: id("active_descendant_focus").or_else(|| id("gpui_focus")),
+            tab_stops: json["frame"]["tab_stop_count"].as_u64().unwrap() as usize,
+            nodes: json["nodes"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(id, node)| (id.clone(), node.clone()))
+                .collect(),
+        }
+    }
+
+    /// Role, name (or text) and state of a node: `Tab "Files" selected`.
+    fn describe(&self, id: &str) -> String {
+        let aria = &self.nodes[id]["aria"];
+        let name = aria["label"].as_str().or(aria["value"].as_str());
+        let mut text = format!(
+            "{} {:?}",
+            aria["role"].as_str().unwrap(),
+            name.unwrap_or("")
+        );
+        if aria["selected"] == true {
+            text.push_str(" selected");
+        }
+        match &aria["toggled"] {
+            Value::String(on) if on == "True" => text.push_str(" on"),
+            Value::String(_) => text.push_str(" off"),
+            _ => {}
+        }
+        match &aria["expanded"] {
+            Value::Bool(true) => text.push_str(" expanded"),
+            Value::Bool(false) => text.push_str(" collapsed"),
+            _ => {}
+        }
+        text
+    }
+
+    fn focused(&self) -> String {
+        self.describe(self.focus.as_ref().expect("the focus has no node"))
+    }
+
+    fn all(&self) -> Vec<String> {
+        self.nodes.keys().map(|id| self.describe(id)).collect()
+    }
+
+    #[track_caller]
+    fn assert_has(&self, wanted: &str) {
+        let all = self.all();
+        assert!(
+            all.iter().any(|node| node == wanted),
+            "no {wanted} in {all:#?}"
+        );
+    }
+
+    fn can_press(&self, wanted: &str) -> bool {
+        let (_, node) = self
+            .nodes
+            .iter()
+            .find(|(id, _)| self.describe(id) == wanted)
+            .unwrap_or_else(|| panic!("no {wanted}"));
+        let actions = node["aria"]["on_action"].as_array();
+        actions.is_some_and(|actions| actions.iter().any(|a| a == "Click"))
+    }
+
+    /// Whether the focus is on `ancestor` or something in it.
+    fn focus_is_in(&self, ancestor: &str) -> bool {
+        let Some(focus) = &self.focus else {
+            return false;
+        };
+        let mut open: Vec<&str> = self
+            .nodes
+            .keys()
+            .filter(|id| self.describe(id) == ancestor)
+            .map(String::as_str)
+            .collect();
+        while let Some(id) = open.pop() {
+            if id == focus {
+                return true;
+            }
+            let children = self.nodes[id]["children"].as_array();
+            open.extend(children.into_iter().flatten().filter_map(Value::as_str));
+        }
+        false
+    }
+}
+
+/// Press Tab once per Tab stop. Every stop must be a named control that a
+/// screen reader sees, and no stop may be reached twice.
+#[track_caller]
+fn walk(cx: &mut VisualTestContext) -> Vec<String> {
+    let stops = Tree::read(cx).tab_stops;
+    let mut seen = Vec::new();
+    let mut ids = BTreeSet::new();
+    for _ in 0..stops {
+        cx.simulate_keystrokes("tab");
+        let tree = Tree::read(cx);
+        let focus = tree.focused();
+        let id = tree.focus.as_ref().unwrap();
+        let node = &tree.nodes[id];
+        let role = node["aria"]["role"].as_str().unwrap();
+        assert!(CONTROLS.contains(&role), "{focus} is a Tab stop");
+        assert!(
+            node["aria"]["label"]
+                .as_str()
+                .is_some_and(|l| !l.is_empty()),
+            "{focus} has no name"
+        );
+        ids.insert(node["accesskit_id"].as_str().unwrap().to_string());
+        seen.push(focus);
+    }
+    assert_eq!(ids.len(), stops, "Tab missed a control: {seen:#?}");
+    seen
+}
+
+/// A key press with its release, which is what clicks a focused control.
+fn press(cx: &mut VisualTestContext, key: &'static str) {
+    cx.simulate_keystrokes(key);
+    let keystroke = gpui::Keystroke::parse(key).unwrap();
+    cx.simulate_event(gpui::KeyUpEvent { keystroke });
+}
+
+#[track_caller]
+fn assert_stops(stops: &[String], wanted: &[&str]) {
+    for name in wanted {
+        assert!(stops.iter().any(|s| s == name), "no {name} in {stops:#?}");
+    }
+}
+
+fn select(view: &Entity<WtmApp>, cx: &mut VisualTestContext, branch: &str) {
+    view.update_in(cx, |app, _, cx| {
+        let ix = app.rows.iter().position(|r| r.display_name() == branch);
+        app.select(ix.unwrap(), cx);
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn the_main_window_names_every_control(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    fx.add_worktree("locked-one");
+    git(
+        fx.root(),
+        &[
+            "worktree",
+            "lock",
+            fx.worktree_path("locked-one").to_str().unwrap(),
+        ],
+    );
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+    select(&view, cx, "feature-x");
+
+    let tree = Tree::read(cx);
+    for region in [
+        "Navigation \"Sidebar\"",
+        "ListBox \"Repositories\"",
+        "Main \"Worktrees\"",
+        "ListBox \"Worktrees\"",
+        "Complementary \"Details\"",
+        "TabList \"Worktree details\"",
+        "RadioGroup \"Sort by\"",
+        "Label \"3 worktrees\"",
+        "Label \"Status: 1 dirty, new\"",
+        "CheckBox \"Select feature-x\" on",
+        "CheckBox \"Select main\" off",
+    ] {
+        tree.assert_has(region);
+    }
+    let rows: Vec<String> = tree
+        .all()
+        .into_iter()
+        .filter(|n| n.starts_with("ListBoxOption"))
+        .collect();
+    let row = |start: &str| {
+        let start = format!("ListBoxOption \"{start}");
+        rows.iter().find(|r| r.starts_with(&start)).unwrap()
+    };
+    let feature = row("feature-x, 1 dirty, new, ");
+    assert!(feature.contains("repo-worktrees/feature-x"), "{feature}");
+    assert!(feature.ends_with(" selected"), "{feature}");
+    assert!(row("main, main worktree, clean, ").contains("repo"));
+    row("locked-one, locked, new, ");
+
+    let stops = walk(cx);
+    assert_stops(
+        &stops,
+        &[
+            "Button \"New Worktree\"",
+            "Button \"Search\"",
+            "Button \"Add Repository\"",
+            "Button \"Add Host…\"",
+            "Button \"Settings\"",
+            "Button \"Toggle Sidebar\"",
+            "Button \"Open in Editor\"",
+            "Button \"Reload\"",
+            "Button \"Toggle Detail Panel\"",
+            "Button \"Fetch\"",
+            "Button \"Prune…\"",
+            "RadioButton \"Name\" on",
+            "RadioButton \"Recent\" off",
+            "TextInput \"Filter worktrees\"",
+            "Tab \"Details\" selected",
+            "Tab \"Files\"",
+            "Tab \"Changes (1)\"",
+        ],
+    );
+    let at = |name: &str| stops.iter().position(|s| s.starts_with(name)).unwrap();
+    assert!(at("Button \"Settings\"") < at("Button \"Toggle Sidebar\""));
+    assert!(at("TextInput") < at("ListBoxOption \"feature-x"));
+    assert!(at("ListBoxOption \"feature-x") < at("Tab \"Details\""));
+}
+
+#[gpui::test]
+fn the_selected_row_is_the_focused_one(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+    select(&view, cx, "main");
+    let focused = |cx: &mut VisualTestContext| Tree::read(cx).focused();
+    assert!(focused(cx).starts_with("ListBoxOption \"main, "));
+
+    cx.simulate_keystrokes("down");
+    assert!(focused(cx).starts_with("ListBoxOption \"feature-x, "));
+
+    // From a button, the arrow keys go back to the list.
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focused(cx), "Button \"New Worktree\"");
+    cx.simulate_keystrokes("up");
+    assert!(focused(cx).starts_with("ListBoxOption \"main, "));
+
+    // The filter keeps the keyboard, and the row is read out instead.
+    cx.simulate_keystrokes(&ui::keystroke("cmd-f"));
+    cx.simulate_input("feat");
+    let tree = Tree::read(cx);
+    assert_eq!(tree.focused(), "TextInput \"Filter worktrees\"");
+    tree.assert_has("Label \"1 of 2 worktrees\"");
+    tree.assert_has("Label \"feature-x\"");
+}
+
+/// Opens each overlay from the keyboard. The focus goes into it, Tab stays in
+/// it, the window behind it is hidden, and Escape goes back to where the
+/// keyboard was.
+#[gpui::test]
+fn dialogs_keep_the_focus_and_return_it(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+    select(&view, cx, "feature-x");
+    // Wherever the keyboard is, here on a button.
+    cx.simulate_keystrokes("tab tab");
+    let before = Tree::read(cx).focused();
+    assert_eq!(before, "Button \"Search\"");
+
+    type Case = (
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static [&'static str],
+    );
+    let cases: [Case; 6] = [
+        (
+            "cmd-n",
+            "Dialog \"New Worktree\"",
+            "TextInput \"Branch\"",
+            &[
+                "TextInput \"Base\"",
+                "ListBoxOption \"develop\"",
+                "Button \"Cancel\"",
+            ],
+        ),
+        (
+            "cmd-backspace",
+            "AlertDialog \"Remove Worktree\"",
+            "Button \"Cancel\"",
+            &[
+                "CheckBox \"Force (discard uncommitted changes)\" off",
+                "CheckBox \"Also delete the branch\" off",
+            ],
+        ),
+        (
+            "cmd-shift-p",
+            "AlertDialog \"Prune Worktrees\"",
+            "Button \"Cancel\"",
+            &[
+                "CheckBox \"Merged branches\" off",
+                "CheckBox \"Upstream gone\" off",
+                "CheckBox \"Detached HEAD\" off",
+            ],
+        ),
+        (
+            "cmd-,",
+            "Dialog \"Settings\"",
+            "Dialog \"Settings\"",
+            &[
+                "RadioButton \"System\" on",
+                "RadioButton \"Dark\" off",
+                "CheckBox \"Reduce motion\" off",
+                "TextInput \"Editor command\"",
+                "TextInput \"Terminal app\"",
+                "Button \"Done\"",
+            ],
+        ),
+        (
+            "cmd-k",
+            "Dialog \"Command Palette\"",
+            "TextInput \"Search worktrees and commands\"",
+            &["ListBoxOption \"main\" selected"],
+        ),
+        (
+            "cmd-e",
+            "Dialog \"Run Command\"",
+            "TextInput \"Command\"",
+            &["Button \"Cancel\""],
+        ),
+    ];
+    for (keys, dialog, first, stops) in cases {
+        cx.simulate_keystrokes(&ui::keystroke(keys));
+        cx.run_until_parked();
+        let tree = Tree::read(cx);
+        tree.assert_has(dialog);
+        assert_eq!(tree.focused(), first, "{dialog}");
+        assert_stops(&walk(cx), stops);
+        assert!(Tree::read(cx).focus_is_in(dialog), "Tab left {dialog}");
+
+        // The first Escape in the form can close the list under Base.
+        for _ in 0..2 {
+            if view.read_with(cx, |app, _| app.overlay_open()) {
+                cx.simulate_keystrokes("escape");
+                cx.run_until_parked();
+            }
+        }
+        assert_eq!(Tree::read(cx).focused(), before, "after {dialog}");
+    }
+}
+
+/// Without a screen reader, a dialog opened with the mouse gives the keyboard
+/// to the list when it closes, so ↑/↓/Enter work there.
+#[gpui::test]
+fn after_the_mouse_the_list_gets_the_focus(cx: &mut TestAppContext) {
+    cx.disable_accessibility();
+    let fx = Fixture::new();
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+    cx.simulate_keystrokes(&ui::keystroke("cmd-f"));
+    cx.simulate_mouse_move(gpui::point(px(5.), px(5.)), None, gpui::Modifiers::none());
+    view.update_in(cx, |app, window, cx| {
+        app.on_open_settings(&OpenSettings, window, cx);
+        app.close_dialog(window, cx);
+    });
+    cx.run_until_parked();
+    let on_list = view.update_in(cx, |app, window, _| app.focus_handle.is_focused(window));
+    assert!(on_list);
+}
+
+#[gpui::test]
+fn toggles_and_disabled_controls_say_their_state(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+    select(&view, cx, "feature-x");
+    cx.simulate_keystrokes(&ui::keystroke("cmd-backspace"));
+    let tree = Tree::read(cx);
+    tree.assert_has("Label \"This worktree has uncommitted changes.\"");
+    assert!(!tree.can_press("Button \"Remove\""), "Force is off");
+
+    // Force is the first control in the dialog.
+    cx.simulate_keystrokes("shift-tab shift-tab");
+    press(cx, "space");
+    let tree = Tree::read(cx);
+    assert_eq!(
+        tree.focused(),
+        "CheckBox \"Force (discard uncommitted changes)\" on"
+    );
+    assert!(tree.can_press("Button \"Remove\""));
+}
+
+#[gpui::test]
+fn the_other_dialogs_name_their_controls(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    fx.add_merged_worktree("done");
+    let code = fx.non_repo_dir("code");
+    fx.sibling_repo("code/alpha");
+    fx.sibling_repo("code/beta");
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+
+    // Several worktrees at once.
+    view.update_in(cx, |app, window, cx| {
+        app.multi_selected = app.visible_rows.iter().copied().collect();
+        app.on_remove_selected(&RemoveSelected, window, cx);
+    });
+    let tree = Tree::read(cx);
+    assert!(tree.focus_is_in("AlertDialog \"Remove Worktrees\""));
+    tree.assert_has("Label \"2 worktrees will be removed:\"");
+    tree.assert_has("Label \"This will remove 1 worktree.\"");
+    assert_stops(
+        &walk(cx),
+        &[
+            "CheckBox \"Force (lose uncommitted changes and unpushed commits)\" off",
+            "Button \"Remove\"",
+        ],
+    );
+    cx.simulate_keystrokes("escape");
+
+    view.update_in(cx, |app, window, cx| app.open_add_host_dialog(window, cx));
+    assert_eq!(Tree::read(cx).focused(), "TextInput \"Name\"");
+    assert_stops(
+        &walk(cx),
+        &[
+            "TextInput \"SSH destination\"",
+            "TextInput \"Roots (comma-separated, optional)\"",
+            "Button \"Add Host\"",
+        ],
+    );
+    cx.simulate_keystrokes("escape");
+
+    view.update_in(cx, |app, window, cx| {
+        app.open_folders(vec![code], window, cx)
+    });
+    cx.run_until_parked();
+    assert_stops(
+        &walk(cx),
+        &[
+            "CheckBox \"alpha\" on",
+            "CheckBox \"beta\" on",
+            "Button \"Select None\"",
+            "Button \"Add 2 Repositories\"",
+        ],
+    );
+    cx.simulate_keystrokes("escape");
+
+    view.update_in(cx, |app, window, cx| {
+        app.editors = vec![Editor {
+            name: "Zed",
+            command: "zed".to_string(),
+        }];
+        app.prefs.editor = None;
+        let path = app.rows[0].path.clone();
+        app.ask_for_editor(path, None, None, window, cx);
+    });
+    let tree = Tree::read(cx);
+    assert_eq!(tree.focused(), "Dialog \"Choose your editor\"");
+    assert_stops(
+        &walk(cx),
+        &["ListBoxOption \"Zed\"", "TextInput \"Editor command\""],
+    );
+}
+
+#[gpui::test]
+fn the_palette_reads_out_the_highlighted_result(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let (_view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+    cx.simulate_keystrokes(&ui::keystroke("cmd-k"));
+    Tree::read(cx).assert_has("ListBoxOption \"main\" selected");
+    cx.simulate_keystrokes("down");
+    Tree::read(cx).assert_has("ListBoxOption \"feature-x\" selected");
+    cx.simulate_input("new work");
+    let tree = Tree::read(cx);
+    tree.assert_has("Label \"New Worktree, 1 of 1\"");
+    tree.assert_has("ListBoxOption \"New Worktree\" selected");
+    cx.simulate_input("zzz");
+    Tree::read(cx).assert_has("Label \"No matches\"");
+}
+
+#[gpui::test]
+fn context_menus_open_and_read_from_the_keyboard(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+    select(&view, cx, "feature-x");
+    cx.simulate_keystrokes("shift-f10");
+    assert_eq!(Tree::read(cx).focused(), "Menu \"Context menu\"");
+    cx.simulate_keystrokes("down");
+    let first = Tree::read(cx).focused();
+    assert!(first.starts_with("MenuItem \"Open"), "{first}");
+    cx.simulate_keystrokes("escape");
+    assert!(Tree::read(cx)
+        .focused()
+        .starts_with("ListBoxOption \"feature-x, "));
+
+    // On a focused sidebar row it is that row's menu.
+    while !Tree::read(cx)
+        .focused()
+        .starts_with("ListBoxOption \"repo, ")
+    {
+        cx.simulate_keystrokes("tab");
+    }
+    cx.simulate_keystrokes("shift-f10");
+    Tree::read(cx).assert_has("MenuItem \"Remove from Sidebar\"");
+}
+
+/// Enter presses the focused control. On the list it opens the selected
+/// worktree, wherever the selection came from.
+#[gpui::test]
+fn enter_goes_to_the_focused_control(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("tab");
+    press(cx, "enter");
+    assert_eq!(Tree::read(cx).focused(), "TextInput \"Branch\"");
+    view.read_with(cx, |app, _| assert!(app.opening_in_editor.is_empty()));
+
+    // The Base list follows the arrow keys and is read out.
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    let reads = |cx: &mut VisualTestContext, position: &str| {
+        let all = Tree::read(cx).all();
+        all.iter().any(|node| node.contains(position))
+    };
+    assert!(reads(cx, ", 1 of "));
+    cx.simulate_keystrokes("down");
+    assert!(reads(cx, ", 2 of "));
+}
+
+#[gpui::test]
+fn files_and_changes_read_as_a_tree_and_lines(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let worktree = fx.worktree_path("feature-x");
+    std::fs::create_dir_all(worktree.join("docs")).unwrap();
+    fx.write_untracked(&worktree.join("docs"), "guide.md", "hello\n");
+    std::fs::write(worktree.join("README.md"), "changed\n").unwrap();
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+    select(&view, cx, "feature-x");
+
+    cx.simulate_keystrokes(&ui::keystroke("cmd-2"));
+    cx.run_until_parked();
+    let tree = Tree::read(cx);
+    tree.assert_has("Tree \"Files\"");
+    tree.assert_has("TreeItem \"docs, untracked\" collapsed");
+    tree.assert_has("TreeItem \"README.md, modified\"");
+    view.update_in(cx, |app, _, cx| app.toggle_file_dir("docs".into(), cx));
+    cx.run_until_parked();
+    Tree::read(cx).assert_has("TreeItem \"docs, untracked\" expanded");
+    walk(cx);
+
+    cx.simulate_keystrokes(&ui::keystroke("cmd-3"));
+    cx.run_until_parked();
+    let tree = Tree::read(cx);
+    tree.assert_has("Button \"README.md, modified\" expanded");
+    tree.assert_has("Label \"removed 1: seed\"");
+    tree.assert_has("Label \"added 1: changed\"");
+    walk(cx);
+}
+
+#[gpui::test]
+fn messages_that_appear_on_their_own_are_text(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+    view.update_in(cx, |app, _, cx| app.set_error("could not fetch", cx));
+    Tree::read(cx).assert_has("Label \"could not fetch\"");
+
+    // One that stays can be dismissed from the keyboard.
+    view.update_in(cx, |app, _, cx| {
+        app.set_error("Deleted branch x", cx);
+        app.status.as_mut().unwrap().keep = true;
+        cx.notify();
+    });
+    assert_stops(&walk(cx), &["Button \"Dismiss message\""]);
+
+    cx.simulate_keystrokes(&ui::keystroke("cmd-n"));
+    cx.simulate_input("bad name");
+    let tree = Tree::read(cx);
+    tree.assert_has("Label \"A branch name can't contain spaces.\"");
+    tree.assert_has("Button \"Use bad-name\"");
+}
+
+#[gpui::test]
+fn running_a_command_keeps_the_focus_in_the_dialog(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+    select(&view, cx, "feature-x");
+    cx.simulate_keystrokes(&ui::keystroke("cmd-e"));
+    cx.simulate_input("echo hello");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(Tree::read(cx).focused(), "Dialog \"Run Command\"");
+    run_until(cx, &view, |app| {
+        app.run_command_progress()
+            .is_some_and(|progress| progress.outcome.is_some())
+    });
+    let tree = Tree::read(cx);
+    tree.assert_has("Log \"Output\"");
+    tree.assert_has("Label \"hello\"");
+    tree.assert_has("Label \"Exited 0\"");
+}
+
+#[gpui::test]
+fn an_empty_window_says_what_to_do(cx: &mut TestAppContext) {
+    let _fx = Fixture::new();
+    let (_view, cx) = open_app(cx, None);
+    cx.run_until_parked();
+    let tree = Tree::read(cx);
+    assert_eq!(tree.focused(), "Application \"wtm\"");
+    tree.assert_has("Label \"No repository open\"");
+    assert_stops(&walk(cx), &["Button \"Choose Folder…\""]);
+}
+
+#[gpui::test]
+fn a_hosts_worktrees_are_named(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    fx.fake_ssh(LOCAL_SSH);
+    let (view, cx) = open_app(cx, None);
+    view.update_in(cx, |app, _, cx| {
+        app.hosts = vec![fx.host()];
+        app.select_host(fx.host(), cx);
+    });
+    run_until(cx, &view, |app| {
+        app.host.as_ref().is_some_and(|h| h.sized && !h.scanning)
+    });
+    let tree = Tree::read(cx);
+    tree.assert_has("ListBox \"Worktrees on this host\"");
+    tree.assert_has("ListBoxOption \"box, box-alias\" selected");
+    assert!(!tree
+        .all()
+        .iter()
+        .any(|n| n.starts_with("Heading") && n.contains("\"\"")));
+    assert_stops(
+        &walk(cx),
+        &["Button \"Rescan\"", "Button \"Clean Up repo\""],
+    );
+}
+
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "a control needs a name")]
+fn a_control_without_a_name_is_refused() {
+    let _ = div().id("x").role(Role::Button).on_press(|_, _, _| {});
+}
+
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "a control needs a role")]
+fn a_control_without_a_role_is_refused() {
+    let _ = div().id("x").on_press(|_, _, _| {});
+}

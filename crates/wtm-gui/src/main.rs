@@ -129,6 +129,7 @@ key_bindings! {
     // Tab/Shift-Tab actually move focus. See `app::FocusNext`'s doc.
     "tab", app::FocusNext, Some("WtmApp"), "⇥", "Focus Next Control";
     "shift-tab", app::FocusPrev, Some("WtmApp"), "⇧⇥", "Focus Previous Control";
+    "shift-f10", app::ShowContextMenu, Some("WtmApp"), "⇧F10", "Show Context Menu";
 }
 
 /// The default window size and position, used when no saved frame exists or

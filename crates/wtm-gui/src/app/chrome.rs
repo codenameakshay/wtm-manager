@@ -10,6 +10,8 @@
 
 use super::*;
 
+use gpui::{KeyboardButton, Toggled};
+
 use crate::motion;
 
 /// The worktree list's own content-column cap (`render_list`'s "a bounded
@@ -36,7 +38,8 @@ impl WtmApp {
         // here, which stays instant so every layout budget that reads
         // `theme::SIDEBAR_WIDTH` (`app::layout::content_column_width`,
         // `worktree_row_card_width`) is correct from frame one.
-        let sidebar = div()
+        let covered = self.overlay_open();
+        let sidebar = ui::region(div(), "sidebar", Role::Navigation, "Sidebar", covered)
             .w(px(theme::SIDEBAR_WIDTH))
             .h_full()
             .flex()
@@ -63,13 +66,13 @@ impl WtmApp {
                             Some("⌘N"),
                             &theme,
                         )
-                        .on_click(cx.listener(|this, _, window, cx| {
+                        .on_press(cx.listener(|this, _, window, cx| {
                             this.on_new_worktree(&NewWorktree, window, cx);
                         })),
                     )
                     .child(
                         ui::action_row("search", icons::SEARCH, "Search", Some("⌘K"), &theme)
-                            .on_click(cx.listener(|this, _, window, cx| {
+                            .on_press(cx.listener(|this, _, window, cx| {
                                 this.on_open_palette(&OpenPalette, window, cx);
                             })),
                     )
@@ -85,7 +88,7 @@ impl WtmApp {
                             Some("⌘⇧O"),
                             &theme,
                         )
-                        .on_click(cx.listener(|this, _, window, cx| {
+                        .on_press(cx.listener(|this, _, window, cx| {
                             this.on_add_repository(&AddRepository, window, cx);
                         })),
                     ),
@@ -104,6 +107,9 @@ impl WtmApp {
                     .px(px(theme::SPACE_8))
                     .child(
                         div()
+                            .id("repositories")
+                            .role(Role::ListBox)
+                            .aria_label("Repositories")
                             .flex()
                             .flex_col()
                             .gap(px(theme::SPACE_2))
@@ -121,7 +127,7 @@ impl WtmApp {
                                         .py(px(theme::SPACE_6))
                                         .text_size(px(ui::TEXT_SM))
                                         .text_color(theme.text_ghost)
-                                        .child("No repositories yet."),
+                                        .child(ui::text("No repositories yet.")),
                                 )
                             }),
                     )
@@ -144,7 +150,7 @@ impl WtmApp {
                             "Settings · ⌘,",
                             &theme,
                         )
-                        .on_click(cx.listener(|this, _, window, cx| {
+                        .on_press(cx.listener(|this, _, window, cx| {
                             this.on_open_settings(&OpenSettings, window, cx);
                         })),
                     ),
@@ -166,9 +172,15 @@ impl WtmApp {
         let is_active = active_path == Some(entry.path.as_path());
         let missing = self.missing_repos.contains(&entry.path);
         let path = entry.path.clone();
+        let parent = entry.path.parent().unwrap_or(&entry.path);
+        let mut name = format!("{}, {}", entry.name, ui::display_path(parent));
+        if missing {
+            name.push_str(", folder not found");
+        }
 
         ui::row(
             SharedString::from(entry.path.display().to_string()),
+            name,
             is_active,
             theme,
         )
@@ -225,10 +237,16 @@ impl WtmApp {
             parent_label(&entry.path),
             theme,
         )))
-        .on_click(cx.listener({
+        .on_press(cx.listener({
             let path = path.clone();
             move |this, _, _window, cx| {
                 this.select_repo(path.clone(), cx);
+            }
+        }))
+        .on_action(cx.listener({
+            let path = path.clone();
+            move |this, _: &ShowContextMenu, _, cx| {
+                this.open_repo_context_menu(path.clone(), KEYBOARD_MENU_POSITION, cx);
             }
         }))
         .on_mouse_down(
@@ -292,12 +310,13 @@ impl WtmApp {
                     "Toggle Sidebar · ⌘B",
                     &theme,
                 )
-                .on_click(cx.listener(|this, _, window, cx| {
+                .on_press(cx.listener(|this, _, window, cx| {
                     this.on_toggle_sidebar(&ToggleSidebar, window, cx);
                 })),
             )
             .child(
                 div()
+                    .id("title")
                     .flex_1()
                     .min_w_0()
                     .flex()
@@ -310,7 +329,7 @@ impl WtmApp {
                             .text_size(px(ui::TEXT_BASE))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme.text)
-                            .child(title),
+                            .child(ui::text(title)),
                     )
                     .when_some(self.selected_branch(), |this, branch| {
                         this.child(
@@ -355,7 +374,7 @@ impl WtmApp {
                     "Open in Editor · ⏎",
                     &theme,
                 )
-                .on_click(cx.listener(|this, _, window, cx| {
+                .on_press(cx.listener(|this, _, window, cx| {
                     this.on_open_selected(&OpenSelected, window, cx);
                 })),
             )
@@ -371,7 +390,7 @@ impl WtmApp {
                     "Toggle Detail Panel · ⌘I",
                     &theme,
                 )
-                .on_click(cx.listener(|this, _, window, cx| {
+                .on_press(cx.listener(|this, _, window, cx| {
                     this.on_toggle_detail_panel(&ToggleDetailPanel, window, cx);
                 })),
             )
@@ -385,11 +404,6 @@ impl WtmApp {
     /// flight. `self.loading` is set at the start of every `reload_impl`
     /// (manual ⌘R, a repo switch, the filesystem watcher) and cleared once
     /// the status-bearing pass lands — see `loading.rs`.
-    ///
-    /// `ui::icon_button`/`icon_button_with_tooltip` hard-code a static icon
-    /// child and have no animated variant, so this rebuilds their exact look
-    /// (`theme::ICON_BUTTON_SIZE`, `RADIUS_CONTROL`, `element_hover` hover,
-    /// `press_feedback`) by hand instead of through them.
     fn render_reload_button(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let spinning = self.loading || self.host.as_ref().is_some_and(|view| view.scanning);
         let glyph: AnyElement = if spinning {
@@ -403,22 +417,8 @@ impl WtmApp {
             ui::icon(icons::REFRESH, 14.0, theme.text_muted).into_any_element()
         };
 
-        let styled = div()
-            .id("reload")
-            .w(px(theme::ICON_BUTTON_SIZE))
-            .h(px(theme::ICON_BUTTON_SIZE))
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .rounded(px(theme::RADIUS_CONTROL))
-            .cursor_default()
-            .hover(|this| this.bg(theme.element_hover))
-            .child(glyph);
-
-        ui::press_feedback(styled, theme)
-            .tooltip(ui::tooltip("Reload · ⌘R"))
-            .on_click(cx.listener(|this, _, window, cx| {
+        ui::glyph_button("reload", glyph, "Reload · ⌘R", theme)
+            .on_press(cx.listener(|this, _, window, cx| {
                 this.on_reload(&Reload, window, cx);
             }))
             .into_any_element()
@@ -469,7 +469,7 @@ impl WtmApp {
             - theme::SPACE_6 // the row wrapper's `.gap(px(theme::SPACE_6))` to the card
     }
 
-    pub(super) fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_list(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Right-clicking the list's own background — not a row — is a
         // standard place users look for "do something here"; wiring it up
         // is worth doing even in the three empty/loading states below,
@@ -488,7 +488,7 @@ impl WtmApp {
                 ButtonVariant::Primary,
                 &theme,
             )
-            .on_click(cx.listener(|this, _, window, cx| {
+            .on_press(cx.listener(|this, _, window, cx| {
                 this.on_add_repository(&AddRepository, window, cx);
             }));
             let install = ui::button(
@@ -497,7 +497,7 @@ impl WtmApp {
                 ButtonVariant::Ghost,
                 &theme,
             )
-            .on_click(|_, _, cx| menus::open_command_line_help(cx));
+            .on_press(|_, _, cx| menus::open_command_line_help(cx));
             let action = div()
                 .flex()
                 .flex_col()
@@ -533,7 +533,7 @@ impl WtmApp {
                         div()
                             .text_size(px(ui::TEXT_BASE))
                             .text_color(theme.text_muted)
-                            .child("Listing worktrees…"),
+                            .child(ui::text("Listing worktrees…")),
                     )
                     .into_any_element();
             }
@@ -543,7 +543,7 @@ impl WtmApp {
                 ButtonVariant::Primary,
                 &theme,
             )
-            .on_click(cx.listener(|this, _, window, cx| {
+            .on_press(cx.listener(|this, _, window, cx| {
                 this.on_new_worktree(&NewWorktree, window, cx);
             }))
             .into_any_element();
@@ -576,6 +576,14 @@ impl WtmApp {
             "Prune…".to_string()
         };
         let multi_count = self.multi_selected.len();
+        // While the filter has the keyboard, it stays the focused control, so
+        // the row that ↑/↓ and Enter act on is read out instead.
+        let filtering = self
+            .filter_input
+            .focus_handle(cx)
+            .is_focused(window)
+            .then(|| self.selected_branch())
+            .flatten();
 
         // A bounded content column: on a wide window, full-width rows strand
         // the status pills a screen away from the branch they describe.
@@ -629,7 +637,7 @@ impl WtmApp {
                                             ButtonVariant::Primary,
                                             &theme,
                                         )
-                                        .on_click(
+                                        .on_press(
                                             cx.listener(|this, _, window, cx| {
                                                 this.on_new_worktree(&NewWorktree, window, cx);
                                             }),
@@ -654,7 +662,7 @@ impl WtmApp {
                                             &theme,
                                         )
                                         .when(self.fetching, |this| this.opacity(0.6))
-                                        .on_click(
+                                        .on_press(
                                             cx.listener(|this, _, window, cx| {
                                                 this.on_fetch_remote(&FetchRemote, window, cx);
                                             }),
@@ -677,7 +685,7 @@ impl WtmApp {
                                             ButtonVariant::Secondary,
                                             &theme,
                                         )
-                                        .on_click(
+                                        .on_press(
                                             cx.listener(|this, _, window, cx| {
                                                 this.on_prune_repo(&PruneRepo, window, cx);
                                             }),
@@ -703,7 +711,7 @@ impl WtmApp {
                                                 "Clear Filter",
                                                 &theme,
                                             )
-                                            .on_click(
+                                            .on_press(
                                                 cx.listener(|this, _, window, cx| {
                                                     this.clear_filter(window, cx)
                                                 }),
@@ -737,6 +745,9 @@ impl WtmApp {
                             f32::from(list_handle.max_offset().y),
                         );
                         div()
+                            .id("worktree-list")
+                            .role(Role::ListBox)
+                            .aria_label("Worktrees")
                             .relative()
                             .flex_1()
                             .min_h_0()
@@ -769,6 +780,9 @@ impl WtmApp {
                                             // (Task 1) — computed once per visible range,
                                             // like `now` above, not once per row.
                                             let card_width = this.worktree_row_card_width(window);
+                                            let total = this.visible_rows.len();
+                                            let list_focused =
+                                                this.focus_handle.is_focused(window);
                                             range
                                                 .map(|display_ix| {
                                                     let ix = this.visible_rows[display_ix];
@@ -795,6 +809,7 @@ impl WtmApp {
                                             .group(group_name.clone())
                                             .child(Self::render_row_checkbox(
                                                 ix,
+                                                this.rows[ix].display_name(),
                                                 selected,
                                                 force_checkbox_visible,
                                                 group_name,
@@ -812,9 +827,26 @@ impl WtmApp {
                                                     &theme,
                                                     cx,
                                                 )
+                                                .aria_position_in_set(display_ix + 1)
+                                                .aria_size_of_set(total)
+                                                // The window's root has the keyboard, and
+                                                // ↑/↓/Enter act on this row.
+                                                .when(
+                                                    list_focused && this.selected == Some(ix),
+                                                    |row| row.aria_active_descendant(),
+                                                )
+                                                .on_action(cx.listener(
+                                                    move |this, _: &ShowContextMenu, _, cx| {
+                                                        this.open_worktree_context_menu(
+                                                            ix,
+                                                            KEYBOARD_MENU_POSITION,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
                                                 .flex_1()
                                                 .min_w_0()
-                                                .on_click(cx.listener(
+                                                .on_press(cx.listener(
                                                     move |this, event: &ClickEvent, window, cx| {
                                                         let modifiers = event.modifiers();
                                                         if modifiers.shift {
@@ -829,7 +861,12 @@ impl WtmApp {
                                                             // a plain click — shift/⌘
                                                             // build a selection, they
                                                             // never open anything.
-                                                            if event.click_count() == 2 {
+                                                            let enter = matches!(
+                                                                event,
+                                                                ClickEvent::Keyboard(key)
+                                                                    if key.button == KeyboardButton::Enter
+                                                            );
+                                                            if enter || event.click_count() == 2 {
                                                                 this.open_row_in_editor(ix, window, cx);
                                                             }
                                                         }
@@ -874,6 +911,9 @@ impl WtmApp {
                                 this.child(ui::scroll_fade_bottom(theme.bg, theme::SPACE_24))
                             })
                             .child(ui::scrollbar("worktree-list-scrollbar", &list_handle))
+                    })
+                    .when_some(filtering, |this, branch| {
+                        this.child(ui::announcement("filter-selected", branch))
                     }),
             )
             .into_any_element()
@@ -897,6 +937,7 @@ impl WtmApp {
             .collect();
         ui::segmented(
             "sort-mode",
+            "Sort by",
             &options,
             &self.sort_mode,
             theme,
@@ -918,6 +959,7 @@ impl WtmApp {
     /// hover each row in turn.
     fn render_row_checkbox(
         row_ix: usize,
+        branch: &str,
         checked: bool,
         force_visible: bool,
         group_name: SharedString,
@@ -926,6 +968,9 @@ impl WtmApp {
     ) -> impl IntoElement {
         div()
             .id(("row-checkbox", row_ix))
+            .role(Role::CheckBox)
+            .aria_label(format!("Select {branch}"))
+            .aria_toggled(Toggled::from(checked))
             .flex_none()
             .w(px(ROW_CHECKBOX_SIZE))
             .h(px(ROW_CHECKBOX_SIZE))
@@ -955,7 +1000,7 @@ impl WtmApp {
             .when(checked, |this| {
                 this.child(ui::icon(icons::CHECK, 10.0, theme.accent))
             })
-            .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+            .on_press(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
                 this.toggle_row_selection(row_ix, cx);
                 // The checkbox's whole point is toggling *this* row without
                 // otherwise touching the click — it must not also reach the
@@ -986,7 +1031,10 @@ impl WtmApp {
             .gap(px(theme::SPACE_8))
             .px(px(theme::SPACE_16))
             .pb(px(theme::SPACE_8))
-            .child(ui::meta(icons::CHECK, format!("{count} selected"), theme))
+            .child(
+                ui::announces(div(), "selected-count", format!("{count} selected"), false)
+                    .child(ui::meta(icons::CHECK, format!("{count} selected"), theme)),
+            )
             .child(
                 div()
                     .flex()
@@ -1011,7 +1059,7 @@ impl WtmApp {
                             // "collapse the multi-selection", the same thing
                             // Escape already does; reusing it here keeps
                             // that behavior defined in exactly one place.
-                            .on_click(
+                            .on_press(
                                 cx.listener(|this, _, window, cx| this.close_dialog(window, cx)),
                             ),
                     )
@@ -1022,7 +1070,7 @@ impl WtmApp {
                             ButtonVariant::Danger,
                             theme,
                         )
-                        .on_click(cx.listener(|this, _, window, cx| {
+                        .on_press(cx.listener(|this, _, window, cx| {
                             this.on_remove_selected(&RemoveSelected, window, cx);
                         })),
                     ),
@@ -1044,6 +1092,7 @@ impl WtmApp {
         let content_column = self.content_column(window);
 
         div()
+            .id("footer")
             .min_h(px(theme::FOOTER_HEIGHT))
             .w_full()
             .flex()
@@ -1067,6 +1116,11 @@ impl WtmApp {
                     .child(match &self.status {
                         Some(message) if message.keep => div()
                             .id("kept-status")
+                            .role(Role::Button)
+                            .aria_label("Dismiss message")
+                            .tab_index(0)
+                            .tab_stop(theme.tab_stops)
+                            .focus(ui::focus_ring(&theme))
                             .flex()
                             .flex_col()
                             .py(px(theme::SPACE_6))
@@ -1077,23 +1131,28 @@ impl WtmApp {
                             } else {
                                 theme.text_muted
                             })
-                            .children(message.text.lines().map(str::to_string))
+                            .child(
+                                ui::announces(div(), "status", message.text.clone(), message.error)
+                                    .children(message.text.lines().map(str::to_string)),
+                            )
                             .child(div().text_color(theme.text_ghost).child("Click to dismiss"))
-                            .on_click(cx.listener(|this, _, _window, cx| {
+                            .on_press(cx.listener(|this, _, _window, cx| {
                                 this.status = None;
                                 cx.notify();
                             }))
                             .into_any_element(),
-                        Some(message) => div()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(if message.error {
-                                theme.danger
-                            } else {
-                                theme.text_faint
-                            })
-                            .child(message.text.clone())
-                            .into_any_element(),
+                        Some(message) => {
+                            ui::announces(div(), "status", message.text.clone(), message.error)
+                                .min_w_0()
+                                .truncate()
+                                .text_color(if message.error {
+                                    theme.danger
+                                } else {
+                                    theme.text_faint
+                                })
+                                .child(message.text.clone())
+                                .into_any_element()
+                        }
                         None => render_footer_hints(self.host.is_some(), &theme, content_column),
                     }),
             )
@@ -1230,14 +1289,17 @@ impl WtmApp {
         // `worktree_list::render_status_pills`, which must NOT replay on
         // every unrelated re-render.
         let tab_key = match self.detail_tab {
-            DetailTab::Details => "details",
-            DetailTab::Files => "files",
-            DetailTab::Changes => "changes",
+            DetailTab::Details => "Details",
+            DetailTab::Files => "Files",
+            DetailTab::Changes => "Changes",
         };
         let content_id = SharedString::from(format!("detail-tab-content-{tab_key}"));
         let content = motion::fade_quick(
             content_id,
             div()
+                .id("detail-tab-panel")
+                .role(Role::TabPanel)
+                .aria_label(tab_key)
                 .flex_1()
                 .min_h_0()
                 .min_w_0()
@@ -1252,7 +1314,8 @@ impl WtmApp {
         // `w(px(width))` stays instant (every layout budget that reads
         // `panes` is correct from frame one), only opacity and
         // a slide animate.
-        let panel = div()
+        let covered = self.overlay_open();
+        let panel = ui::region(div(), "details", Role::Complementary, "Details", covered)
             .w(px(width))
             .h_full()
             .flex_none()
@@ -1309,6 +1372,9 @@ impl WtmApp {
             None => "Changes".into(),
         };
         div()
+            .id("detail-tabs")
+            .role(Role::TabList)
+            .aria_label("Worktree details")
             .flex_none()
             .flex()
             .items_center()
@@ -1349,6 +1415,12 @@ impl WtmApp {
             // identity (and gpui's per-frame diffing of it) doesn't change
             // shape every time the dirty count does.
             .id(id_label)
+            .role(Role::Tab)
+            .aria_label(display_label.clone())
+            .aria_selected(active)
+            .tab_index(0)
+            .tab_stop(theme.tab_stops)
+            .focus(ui::focus_ring(theme))
             .relative()
             .px(px(theme::SPACE_12))
             .py(px(theme::SPACE_6))
@@ -1375,7 +1447,7 @@ impl WtmApp {
                 )
             });
         styled
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_press(cx.listener(move |this, _, window, cx| {
                 this.set_detail_tab(tab, window, cx);
             }))
             .into_any_element()
@@ -1403,6 +1475,9 @@ impl WtmApp {
                 // `.relative()` wrapper, sibling of the scrolling list — see
                 // `render_changes_tab`'s identical reasoning.
                 div()
+                    .id("file-tree")
+                    .role(Role::Tree)
+                    .aria_label("Files")
                     .relative()
                     .w(px(220.0))
                     .flex_none()
@@ -1472,7 +1547,7 @@ impl WtmApp {
                                 let is_dir = row.is_dir;
                                 Some(
                                     file_browser::render_flat_row(row, selected, &theme, cx)
-                                        .on_click(cx.listener(move |this, _, _window, cx| {
+                                        .on_press(cx.listener(move |this, _, _window, cx| {
                                             if is_dir {
                                                 this.toggle_file_dir(rel_path.clone(), cx);
                                             } else {
@@ -1565,7 +1640,7 @@ impl WtmApp {
                                             diff_view::render_file_header(
                                                 ix, path, *status, *collapsed, true, &theme,
                                             )
-                                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                            .on_press(cx.listener(move |this, _, _window, cx| {
                                                 this.toggle_diff_collapsed(toggle_path.clone(), cx);
                                             }))
                                             .into_any_element(),
@@ -1654,14 +1729,14 @@ fn render_window_controls(theme: &Theme, cx: &mut Context<WtmApp>) -> impl IntoE
         .items_center()
         .gap(px(2.0))
         .child(
-            window_control_button("win-minimize", theme)
+            window_control_button("win-minimize", "Minimize", theme)
                 // A single horizontal line, the shape every desktop
                 // environment uses for minimize.
                 .child(div().w(px(10.0)).h(px(1.0)).bg(theme.text_faint))
-                .on_click(|_, window, _cx| window.minimize_window()),
+                .on_press(|_, window, _cx| window.minimize_window()),
         )
         .child(
-            window_control_button("win-maximize", theme)
+            window_control_button("win-maximize", "Maximize", theme)
                 // A small square outline for maximize/restore.
                 .child(
                     div()
@@ -1670,12 +1745,12 @@ fn render_window_controls(theme: &Theme, cx: &mut Context<WtmApp>) -> impl IntoE
                         .border_1()
                         .border_color(theme.text_faint),
                 )
-                .on_click(|_, window, _cx| window.zoom_window()),
+                .on_press(|_, window, _cx| window.zoom_window()),
         )
         .child(
-            window_control_button("win-close", theme)
+            window_control_button("win-close", "Close", theme)
                 .child(ui::icon(icons::CLOSE, 12.0, theme.text_faint))
-                .on_click(cx.listener(|this, _, window, _| menus::close_window(this, window))),
+                .on_press(cx.listener(|this, _, window, _| menus::close_window(this, window))),
         )
 }
 
@@ -1683,9 +1758,11 @@ fn render_window_controls(theme: &Theme, cx: &mut Context<WtmApp>) -> impl IntoE
 /// `ui::icon_button` uses (`theme::ICON_BUTTON_SIZE`), but built here
 /// directly rather than through it, since minimize/maximize need a
 /// caller-supplied glyph in place of an svg icon.
-fn window_control_button(id: &'static str, theme: &Theme) -> Stateful<Div> {
+fn window_control_button(id: &'static str, name: &'static str, theme: &Theme) -> Stateful<Div> {
     div()
         .id(id)
+        .role(Role::Button)
+        .aria_label(name)
         .w(px(theme::ICON_BUTTON_SIZE))
         .h(px(theme::ICON_BUTTON_SIZE))
         .flex()

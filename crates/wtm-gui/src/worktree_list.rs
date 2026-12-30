@@ -422,6 +422,46 @@ fn line2_layout(
     }
 }
 
+/// What a screen reader says for a row: everything the card shows, with the
+/// full path, and without the colors that carry meaning on screen.
+fn row_name(info: &WorktreeInfo, awaiting_status: bool, trailing: Option<&str>) -> String {
+    let mut parts = vec![info.display_name().to_string()];
+    if info.is_main {
+        parts.push("main worktree".to_string());
+    }
+    if info.is_locked {
+        parts.push("locked".to_string());
+    }
+    parts.push(status_text(info, awaiting_status));
+    parts.push(ui::display_path(&info.path));
+    parts.extend(trailing.map(str::to_string));
+    parts.join(", ")
+}
+
+/// The status pills in words.
+pub(crate) fn status_text(info: &WorktreeInfo, awaiting_status: bool) -> String {
+    let Some(status) = info.status.as_ref().filter(|_| !info.is_missing) else {
+        return match (info.is_missing, awaiting_status) {
+            (true, _) => "folder missing",
+            (false, true) => "status loading",
+            (false, false) => "status unknown",
+        }
+        .to_string();
+    };
+    let specs = status_pill_specs(status, &Theme::dark());
+    if specs.is_empty() {
+        return "clean".to_string();
+    }
+    let words: Vec<&str> = specs
+        .iter()
+        .map(|spec| match spec.label.as_str() {
+            "gone" => "upstream gone",
+            label => label,
+        })
+        .collect();
+    words.join(", ")
+}
+
 /// One worktree card. Returns a stateful element so the caller can attach
 /// click handling without this module knowing about the app's state.
 ///
@@ -488,7 +528,8 @@ pub fn render_row(
     // the hover/selection wash; this function only lays out the two lines
     // inside it and centers them in the fixed height, since neither line
     // alone fills it.
-    ui::row(("worktree", row_ix), selected, &theme)
+    let name = row_name(info, awaiting_status, trailing.as_deref());
+    ui::row(("worktree", row_ix), name, selected, &theme)
         .h(px(LIST_ROW_HEIGHT))
         .flex()
         .flex_col()
@@ -621,14 +662,18 @@ pub fn render_header(shown: usize, total: usize, loading: bool, cx: &App) -> imp
         .gap(px(SPACE_8))
         .text_size(px(ui::TEXT_SM))
         .text_color(theme.text_faint)
-        .child(div().flex_none().child(count_text))
+        .child(
+            ui::announces(div(), "worktree-count", count_text.clone(), false)
+                .flex_none()
+                .child(count_text),
+        )
         .when(loading, |this| {
             this.child(
                 div()
                     .min_w_0()
                     .truncate()
                     .text_color(theme.text_ghost)
-                    .child("· loading status…"),
+                    .child(ui::text("· loading status…")),
             )
         })
 }

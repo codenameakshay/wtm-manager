@@ -99,7 +99,7 @@ impl WtmApp {
         .detach();
     }
 
-    fn ask_for_editor(
+    pub(super) fn ask_for_editor(
         &mut self,
         path: PathBuf,
         problem: Option<String>,
@@ -120,9 +120,9 @@ impl WtmApp {
         let field_command = attempted.or_else(|| self.prefs.editor.clone());
         self.show_editor_in_field(field_command.as_deref(), window, cx);
         self.editor_prompt = Some(EditorPrompt { path, problem });
-        // On the root, not on a button: the Enter key that opened this dialog
+        // On the card, not on a button: the Enter key that opened this dialog
         // may still be down, and releasing it would press the button.
-        window.focus(&self.focus_handle, cx);
+        self.focus_overlay(&self.dialog_focus.clone(), window, cx);
         cx.notify();
     }
 
@@ -248,7 +248,7 @@ impl WtmApp {
         let open = ui::button("editor-prompt-open", "Open", ButtonVariant::Primary, theme);
         let open = match typed {
             Some(command) => open
-                .on_click(cx.listener(move |this, _, window, cx| {
+                .on_press(cx.listener(move |this, _, window, cx| {
                     this.choose_editor(command.clone(), window, cx);
                 }))
                 .into_any_element(),
@@ -267,6 +267,8 @@ impl WtmApp {
             .child(
                 div()
                     .id("editor-prompt-list")
+                    .role(Role::ListBox)
+                    .aria_label("Editors")
                     .flex()
                     .flex_col()
                     .gap(px(theme::SPACE_2))
@@ -274,7 +276,7 @@ impl WtmApp {
                     .overflow_y_scroll()
                     .children(self.editors.iter().map(|editor| {
                         let command = editor.command.clone();
-                        editor_row(editor.name, editor.name.into(), false, theme).on_click(
+                        editor_row(editor.name, editor.name.into(), false, theme).on_press(
                             cx.listener(move |this, _, window, cx| {
                                 this.choose_editor(command.clone(), window, cx);
                             }),
@@ -286,9 +288,8 @@ impl WtmApp {
             )
             .child(self.render_editor_field(theme));
 
-        let card = ui::modal_card(440.0, theme)
-            .id("editor-prompt-card")
-            .on_click(|_, _, cx| cx.stop_propagation())
+        let card = ui::modal_card("editor-prompt-card", "Choose your editor", 440.0, theme)
+            .track_focus(&self.dialog_focus)
             .child(ui::modal_header(
                 "Choose your editor",
                 Some("wtm opens worktrees in it from now on. Change it in Settings."),
@@ -304,7 +305,7 @@ impl WtmApp {
                             ButtonVariant::Secondary,
                             theme,
                         )
-                        .on_click(cx.listener(|this, _, window, cx| this.close_dialog(window, cx))),
+                        .on_press(cx.listener(|this, _, window, cx| this.close_dialog(window, cx))),
                     )
                     .child(open),
             );
@@ -320,7 +321,7 @@ impl WtmApp {
                 div()
                     .text_size(px(ui::TEXT_SM))
                     .text_color(theme.text_muted)
-                    .child("Or a command"),
+                    .child(ui::text("Or a command")),
             )
             .child(self.editor_input.clone())
             .child(note(
@@ -357,10 +358,13 @@ impl WtmApp {
                 div()
                     .text_size(px(ui::TEXT_SM))
                     .text_color(theme.text_muted)
-                    .child("Open in Editor uses"),
+                    .child(ui::text("Open in Editor uses")),
             )
             .child(
                 div()
+                    .id("editor-setting")
+                    .role(Role::ListBox)
+                    .aria_label("Open in Editor uses")
                     .flex()
                     .flex_col()
                     .gap(px(theme::SPACE_2))
@@ -371,7 +375,7 @@ impl WtmApp {
                             setting.is_none(),
                             theme,
                         )
-                        .on_click(cx.listener(|this, _, window, cx| {
+                        .on_press(cx.listener(|this, _, window, cx| {
                             this.set_editor(None, window, cx);
                         })),
                     )
@@ -383,7 +387,7 @@ impl WtmApp {
                             setting == Some(command.as_str()),
                             theme,
                         )
-                        .on_click(cx.listener(
+                        .on_press(cx.listener(
                             move |this, _, window, cx| {
                                 this.set_editor(Some(picked.clone()), window, cx);
                             },
@@ -405,7 +409,7 @@ fn editor_row(
     selected: bool,
     theme: &Theme,
 ) -> Stateful<Div> {
-    ui::row(id, selected, theme)
+    ui::row(id, label.clone(), selected, theme)
         .flex()
         .items_center()
         .gap(px(theme::SPACE_8))
@@ -423,5 +427,5 @@ fn note(text: &'static str, theme: &Theme) -> impl IntoElement {
     div()
         .text_size(px(ui::TEXT_XS))
         .text_color(theme.text_ghost)
-        .child(text)
+        .child(ui::text(text))
 }

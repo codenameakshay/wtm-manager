@@ -44,7 +44,7 @@
 use std::path::PathBuf;
 
 use gpui::prelude::*;
-use gpui::{div, px, AnyElement, Context, Entity, ScrollHandle, SharedString};
+use gpui::{div, px, AnyElement, Context, Div, Entity, FocusHandle, ScrollHandle, SharedString};
 use wtm::update::{self, Version};
 
 use crate::app::WtmApp;
@@ -54,7 +54,7 @@ use crate::motion;
 use crate::prefs::{Appearance, Prefs};
 use crate::text_input::TextInput;
 use crate::theme::{Theme, SPACE_12, SPACE_16, SPACE_2, SPACE_20, SPACE_4, SPACE_6, SPACE_8};
-use crate::ui::{self, ButtonVariant, TEXT_SM, TEXT_XS};
+use crate::ui::{self, ButtonVariant, Press as _, TEXT_SM, TEXT_XS};
 
 /// One keyboard shortcut as shown in the "Keyboard Shortcuts" section. Built
 /// by `main.rs`'s `key_bindings!` macro from the same list that registers
@@ -103,6 +103,7 @@ pub fn render(
     editor_section: AnyElement,
     terminal_input: Entity<TextInput>,
     scroll: &ScrollHandle,
+    focus: &FocusHandle,
     cx: &mut Context<WtmApp>,
 ) -> AnyElement {
     let theme = &Theme::of(cx);
@@ -147,13 +148,12 @@ pub fn render(
     let body = div().flex().flex_col().child(scroll_region).child(
         ui::modal_footer(theme).child(
             ui::button("settings-done", "Done", ButtonVariant::Secondary, theme)
-                .on_click(cx.listener(|this, _, window, cx| this.close_dialog(window, cx))),
+                .on_press(cx.listener(|this, _, window, cx| this.close_dialog(window, cx))),
         ),
     );
 
-    let card = ui::modal_card(480.0, theme)
-        .id("settings-card")
-        .on_click(|_, _, cx| cx.stop_propagation())
+    let card = ui::modal_card("settings-card", "Settings", 480.0, theme)
+        .track_focus(focus)
         .child(ui::modal_header("Settings", None, theme))
         .child(body);
 
@@ -179,21 +179,22 @@ fn render_version_section(newer: Option<Version>, theme: &Theme) -> impl IntoEle
                     div()
                         .text_size(px(TEXT_SM))
                         .text_color(theme.text)
-                        .child(format!("wtm {}", update::current())),
+                        .child(ui::text(format!("wtm {}", update::current()))),
                 )
                 .when_some(newer, |this, newer| {
                     this.child(
                         div()
                             .text_size(px(TEXT_XS))
                             .text_color(theme.text_muted)
-                            .child(format!("New version available: {newer}")),
+                            .child(ui::text(format!("New version available: {newer}"))),
                     )
                 }),
         )
         .when(newer.is_some(), |this| {
             this.child(
                 ui::button("get-new-version", "Get It", ButtonVariant::Secondary, theme)
-                    .on_click(|_, _, cx| cx.open_url(update::RELEASES_URL)),
+                    .aria_label("Get the new version")
+                    .on_press(|_, _, cx| cx.open_url(update::RELEASES_URL)),
             )
         })
 }
@@ -220,6 +221,7 @@ fn render_appearance_section(
         .gap(px(SPACE_8))
         .child(ui::segmented(
             "appearance",
+            "Appearance",
             &options,
             &current,
             theme,
@@ -235,7 +237,7 @@ fn render_appearance_section(
                 false,
                 theme,
             )
-            .on_click(cx.listener(|this, _, _window, cx| {
+            .on_press(cx.listener(|this, _, _window, cx| {
                 let next = !motion::reduced(cx);
                 this.set_reduce_motion(next, cx);
             })),
@@ -298,7 +300,12 @@ fn render_config_section(
                 repo.config
                     .problems
                     .iter()
-                    .map(|problem| ui::inline_error(problem.to_string(), theme)),
+                    .enumerate()
+                    .map(|(ix, problem)| {
+                        div()
+                            .id(("config-problem", ix))
+                            .child(ui::inline_error(problem.to_string(), theme))
+                    }),
             )
             .child(config_row(
                 "Path template",
@@ -424,29 +431,41 @@ fn config_path_row(
             // was exactly the bug. `flex_1` gives it a guaranteed claim on
             // (row width − button width − gap) instead, the same pattern
             // `ui::action_row`'s label column already uses.
-            div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .min_w_0()
-                .gap(px(SPACE_2))
-                .child(
-                    div()
-                        .text_size(px(TEXT_SM))
-                        .text_color(theme.text_muted)
-                        .child(label),
-                )
-                .child(
-                    // Shown for a missing file too, because this is where
-                    // to create it.
-                    div()
-                        .min_w_0()
-                        .font_family(ui::FONT_MONO)
-                        .text_size(px(TEXT_SM))
-                        .text_color(if exists { theme.text } else { theme.text_muted })
-                        .child(crate::ui::display_path(&path)),
-                )
-                .when(!exists, |this| this.child(dim_note(missing_note, theme))),
+            ui::reads_as(
+                div(),
+                id,
+                format!(
+                    "{label}: {}{}",
+                    path.display(),
+                    if exists {
+                        String::new()
+                    } else {
+                        format!(". {missing_note}")
+                    }
+                ),
+            )
+            .flex_1()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .gap(px(SPACE_2))
+            .child(
+                div()
+                    .text_size(px(TEXT_SM))
+                    .text_color(theme.text_muted)
+                    .child(label),
+            )
+            .child(
+                // Shown for a missing file too, because this is where
+                // to create it.
+                div()
+                    .min_w_0()
+                    .font_family(ui::FONT_MONO)
+                    .text_size(px(TEXT_SM))
+                    .text_color(if exists { theme.text } else { theme.text_muted })
+                    .child(crate::ui::display_path(&path)),
+            )
+            .when(!exists, |this| this.child(dim(theme).child(missing_note))),
         )
         .child(
             ui::button(
@@ -455,7 +474,8 @@ fn config_path_row(
                 ButtonVariant::Ghost,
                 theme,
             )
-            .on_click(cx.listener(move |this, _, _window, cx| {
+            .aria_label(format!("{button_label}: {label}"))
+            .on_press(cx.listener(move |this, _, _window, cx| {
                 this.reveal_path_in_finder(path.clone(), cx);
             })),
         )
@@ -474,18 +494,22 @@ fn render_shortcuts_section(theme: &Theme) -> impl IntoElement {
 }
 
 fn shortcut_row(entry: &ShortcutMeta, theme: &Theme) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(SPACE_8))
-        .child(
-            div()
-                .text_size(px(TEXT_SM))
-                .text_color(theme.text)
-                .child(entry.label),
-        )
-        .child(ui::kbd(entry.display, theme))
+    ui::reads_as(
+        div(),
+        entry.display,
+        format!("{}: {}", entry.label, ui::key_label(entry.display)),
+    )
+    .flex()
+    .items_center()
+    .justify_between()
+    .gap(px(SPACE_8))
+    .child(
+        div()
+            .text_size(px(TEXT_SM))
+            .text_color(theme.text)
+            .child(entry.label),
+    )
+    .child(ui::kbd(entry.display, theme))
 }
 
 // ---------------------------------------------------------------------
@@ -493,10 +517,11 @@ fn shortcut_row(entry: &ShortcutMeta, theme: &Theme) -> impl IntoElement {
 // ---------------------------------------------------------------------
 
 fn dim_note(text: &'static str, theme: &Theme) -> impl IntoElement {
-    div()
-        .text_size(px(TEXT_XS))
-        .text_color(theme.text_ghost)
-        .child(text)
+    dim(theme).child(ui::text(text))
+}
+
+fn dim(theme: &Theme) -> Div {
+    div().text_size(px(TEXT_XS)).text_color(theme.text_ghost)
 }
 
 /// The detail panel's fact-list treatment (a fixed label column, `text_muted`
@@ -511,7 +536,8 @@ fn config_row(
     value: impl Into<SharedString>,
     theme: &Theme,
 ) -> impl IntoElement {
-    div()
+    let value = value.into();
+    ui::reads_as(div(), label, format!("{label}: {value}"))
         .flex()
         .items_baseline()
         .gap(px(SPACE_8))
@@ -536,7 +562,7 @@ fn config_row(
                 .font_family(ui::FONT_MONO)
                 .text_size(px(TEXT_SM))
                 .text_color(theme.text)
-                .child(value.into()),
+                .child(value),
         )
 }
 

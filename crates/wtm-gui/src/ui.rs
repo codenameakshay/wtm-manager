@@ -10,7 +10,7 @@
 //!
 //! 1. **A component owns its look and its feedback; the caller owns
 //!    behaviour.** Components return `Stateful<Div>` (or `impl IntoElement`)
-//!    and the caller attaches `.on_click(..)` — no component here takes a
+//!    and the caller attaches `.on_press(..)` — no component here takes a
 //!    click handler as a parameter. The one function that bends this rule is
 //!    [`segmented`]; see its doc for why.
 //! 2. **No component reads `cx` for colors.** Every component takes `&Theme`
@@ -19,7 +19,10 @@
 //!    `RADIUS_*` constant rather than eyeballing a radius.
 //! 4. **Every interactive component has rest/hover/active/focused-or-selected
 //!    states**, and none of them is signalled by motion alone.
-//! 5. **Icon stroke matches text weight** — the set is Lucide 24×24
+//! 5. **Every control has a role and a name for screen readers.** Components
+//!    take the name as a parameter, and [`Press::on_press`] panics in debug
+//!    builds for a control without them. `clippy.toml` bans plain `on_click`.
+//! 6. **Icon stroke matches text weight** — the set is Lucide 24×24
 //!    stroke-2 throughout; nothing here introduces a second stroke weight.
 
 use std::borrow::Cow;
@@ -27,11 +30,13 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::OnceLock;
 
+use gpui::accesskit::{Action as A11yAction, Live, Node};
 use gpui::prelude::*;
 use gpui::{
     div, linear_color_stop, linear_gradient, point, px, svg, Action, AnyElement, AnyView, App,
-    Context, Div, ElementId, Font, FontWeight, Hsla, KeyBinding, Modifiers, Render, ScrollHandle,
-    SharedString, Stateful, Window,
+    ClickEvent, Context, Div, Element, ElementId, Font, FontWeight, Hsla, KeyBinding,
+    KeyboardButton, KeyboardClickEvent, Modifiers, Render, Role, ScrollHandle, SharedString,
+    Stateful, Text, Toggled, Window,
 };
 
 use crate::motion;
@@ -150,6 +155,112 @@ pub fn non_empty_or_space(text: &str) -> &str {
 }
 
 // ---------------------------------------------------------------------------
+// Screen readers
+// ---------------------------------------------------------------------------
+
+/// Sets what gpui has no method of its own for on `el`'s accessibility node.
+/// `el` needs a role, and only the last call on an element counts.
+fn a11y_node(el: Stateful<Div>, set: impl FnOnce(&mut Node) + 'static) -> Stateful<Div> {
+    el.a11y_synthetic_children(move |tree| set(tree.parent_node()))
+}
+
+/// Text a screen reader can read. Plain strings are drawn but not exposed,
+/// which is right for the label inside a control that already has a name.
+///
+/// The text is also the id, so one parent can hold it only once.
+pub fn text(text: impl Into<SharedString>) -> Text {
+    let text = text.into();
+    Text::new(ElementId::Name(text.clone()), text)
+}
+
+/// `el` read as one piece of text, for lines built from several parts and for
+/// text that is drawn shortened.
+pub fn reads_as(el: Div, id: impl Into<ElementId>, text: impl Into<SharedString>) -> Stateful<Div> {
+    el.id(id).role(Role::Label).aria_value(text)
+}
+
+/// [`reads_as`], and read out when it appears or changes. An `urgent` one
+/// interrupts what the screen reader is saying.
+pub fn announces(
+    el: Div,
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+    urgent: bool,
+) -> Stateful<Div> {
+    let live = if urgent {
+        Live::Assertive
+    } else {
+        Live::Polite
+    };
+    a11y_node(reads_as(el, id, text), move |node| node.set_live(live))
+}
+
+/// Announces `text` without drawing anything: the highlighted result of a
+/// search field, which keeps the keyboard focus itself.
+pub fn announcement(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Stateful<Div> {
+    announces(div().absolute().size_0(), id, text, false)
+}
+
+/// A named part of the window. While a dialog covers it, screen readers skip
+/// it and everything in it.
+pub fn region(
+    el: Div,
+    id: &'static str,
+    role: Role,
+    name: impl Into<SharedString>,
+    covered: bool,
+) -> Stateful<Div> {
+    let el = el.id(id).role(role).aria_label(name);
+    a11y_node(el, move |node| {
+        if covered {
+            node.set_hidden();
+        }
+    })
+}
+
+/// Click handling that also works for screen readers.
+pub trait Press: Sized {
+    /// Run `listener` on a click, on Enter or Space while focused, and when a
+    /// screen reader presses the control.
+    ///
+    /// For that press gpui would otherwise click the middle of the control,
+    /// which hits something else when the control is scrolled out of view.
+    fn on_press(self, listener: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self;
+}
+
+impl Press for Stateful<Div> {
+    #[track_caller]
+    fn on_press(self, listener: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
+        #[cfg(debug_assertions)]
+        {
+            let role = self.a11y_role().expect("a control needs a role");
+            let mut node = Node::new(role);
+            self.write_a11y_info(&mut node);
+            let named = node.label().is_some_and(|name| !name.trim().is_empty());
+            assert!(named, "a control needs a name (role {role:?})");
+        }
+        let listener = Rc::new(listener);
+        let pressed = listener.clone();
+        #[expect(clippy::disallowed_methods, reason = "the one place that may")]
+        self.on_click(move |event, window, cx| listener(event, window, cx))
+            .on_a11y_action(A11yAction::Click, move |_, window, cx| {
+                // Space, not Enter: Enter on a worktree also opens it.
+                let press = ClickEvent::Keyboard(KeyboardClickEvent {
+                    button: KeyboardButton::Space,
+                    ..Default::default()
+                });
+                pressed(&press, window, cx)
+            })
+    }
+}
+
+/// `"Settings · ⌘,"` as a name and a shortcut.
+fn name_and_shortcut(text: &str) -> (SharedString, Option<SharedString>) {
+    let mut parts = text.splitn(2, " · ").map(|part| part.to_string().into());
+    (parts.next().unwrap_or_default(), parts.next())
+}
+
+// ---------------------------------------------------------------------------
 // Focus and press
 // ---------------------------------------------------------------------------
 
@@ -212,9 +323,9 @@ pub fn press_feedback(el: Stateful<Div>, theme: &Theme) -> Stateful<Div> {
 /// Visual dimming stays the call site's job too: the button call sites above
 /// already chain `.opacity(0.4)`, and [`crate::dialogs::render_branch_row`]
 /// mutes its own text color directly — this function only owns the focus
-/// half.
+/// half and what screen readers say.
 pub fn disabled(el: Stateful<Div>) -> Stateful<Div> {
-    el.tab_stop(false)
+    a11y_node(el.tab_stop(false), Node::set_disabled)
 }
 
 // ---------------------------------------------------------------------------
@@ -227,9 +338,21 @@ pub fn disabled(el: Stateful<Div>) -> Stateful<Div> {
 /// distinguishable from `element_hover`), with the focus ring handling
 /// keyboard focus — a coloured left border on a list item is decoration,
 /// not signal.
-pub fn row(id: impl Into<gpui::ElementId>, selected: bool, theme: &Theme) -> Stateful<Div> {
+///
+/// `name` is all a screen reader says about the row, so it includes every
+/// fact the row shows. The row is an option of a list box unless the caller
+/// sets another role.
+pub fn row(
+    id: impl Into<gpui::ElementId>,
+    name: impl Into<SharedString>,
+    selected: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
     let styled = div()
         .id(id.into())
+        .role(Role::ListBoxOption)
+        .aria_label(name)
+        .aria_selected(selected)
         .relative()
         .w_full()
         .min_w_0()
@@ -239,10 +362,10 @@ pub fn row(id: impl Into<gpui::ElementId>, selected: bool, theme: &Theme) -> Sta
         .cursor_default()
         .when(selected, |this| this.bg(theme.element_active))
         .when(!selected, |this| this.hover(|s| s.bg(theme.element_hover)))
-        // Gated on `theme.tab_stops` — see that field's doc — so this stays
-        // out of the tab order for the background shell while a dialog
-        // covers it.
-        .when(theme.tab_stops, |this| this.tab_index(0))
+        // Not a stop while a dialog covers the shell (`Theme::tab_stops`), but
+        // still focusable, so the focus can return here when it closes.
+        .tab_index(0)
+        .tab_stop(theme.tab_stops)
         .focus(focus_ring(theme));
 
     press_feedback(styled, theme)
@@ -259,9 +382,15 @@ pub fn action_row(
     theme: &Theme,
 ) -> Stateful<Div> {
     let shortcut = shortcut.map(|s| s.to_string());
+    let label = label.into();
 
     let styled = div()
         .id(id.into())
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .when_some(shortcut.clone(), |this, keys| {
+            this.aria_keyshortcuts(key_label(&keys).into_owned())
+        })
         .h(px(ROW_HEIGHT))
         .w_full()
         .px(px(SPACE_8))
@@ -271,7 +400,8 @@ pub fn action_row(
         .rounded(px(RADIUS_ROW))
         .cursor_default()
         .hover(|this| this.bg(theme.element_hover))
-        .when(theme.tab_stops, |this| this.tab_index(0))
+        .tab_index(0)
+        .tab_stop(theme.tab_stops)
         .focus(focus_ring(theme))
         .child(icon(path, 15.0, theme.text_muted))
         .child(
@@ -281,7 +411,7 @@ pub fn action_row(
                 .truncate()
                 .text_size(px(TEXT_BASE))
                 .text_color(theme.text)
-                .child(label.into()),
+                .child(label),
         )
         .when_some(shortcut, |this, keys| this.child(kbd(&keys, theme)));
 
@@ -293,21 +423,26 @@ pub fn action_row(
 /// so the label always takes `theme.font_mono` — a SHA in a proportional
 /// face is a small but constant readability tax.
 pub fn meta(path: &'static str, label: impl Into<SharedString>, theme: &Theme) -> impl IntoElement {
-    div()
-        .flex()
-        .min_w_0()
-        .items_center()
-        .gap(px(SPACE_4))
-        .child(icon(path, 11.0, theme.text_ghost))
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .font_family(theme.font_mono)
-                .text_size(px(TEXT_SM))
-                .text_color(theme.text_muted)
-                .child(label.into()),
-        )
+    let label = label.into();
+    reads_as(
+        div(),
+        SharedString::from(format!("{path}:{label}")),
+        label.clone(),
+    )
+    .flex()
+    .min_w_0()
+    .items_center()
+    .gap(px(SPACE_4))
+    .child(icon(path, 11.0, theme.text_ghost))
+    .child(
+        div()
+            .min_w_0()
+            .truncate()
+            .font_family(theme.font_mono)
+            .text_size(px(TEXT_SM))
+            .text_color(theme.text_muted)
+            .child(label),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -502,7 +637,7 @@ fn button_press(
     }
 }
 
-/// A labeled button. The caller attaches `.on_click(...)`; this function
+/// A labeled button. The caller attaches `.on_press(...)`; this function
 /// only owns the look and the hover/press feedback, the same split as
 /// [`row`] and [`action_row`] above.
 ///
@@ -515,8 +650,11 @@ pub fn button(
     theme: &Theme,
 ) -> Stateful<Div> {
     let (bg, bg_hover, text_color) = button_colors(variant, theme);
+    let label = label.into();
     let styled = div()
         .id(id.into())
+        .role(Role::Button)
+        .aria_label(label.clone())
         .h(px(28.0))
         .px(px(SPACE_12))
         .flex()
@@ -529,17 +667,28 @@ pub fn button(
         .text_size(px(TEXT_BASE))
         .text_color(text_color)
         .hover(move |this| this.bg(bg_hover))
-        .when(theme.tab_stops, |this| this.tab_index(0))
+        .tab_index(0)
+        .tab_stop(theme.tab_stops)
         .focus(focus_ring(theme))
-        .child(label.into());
+        .child(label);
 
     button_press(styled, variant, bg, theme)
 }
 
-/// A square icon button, as used in the title bar and toolbars.
-fn icon_button(id: impl Into<gpui::ElementId>, path: &'static str, theme: &Theme) -> Stateful<Div> {
+/// A square button around `glyph`, as used in the title bar and toolbars.
+/// `tooltip_text` is the name with an optional shortcut: `"Settings · ⌘,"`.
+pub fn glyph_button(
+    id: impl Into<gpui::ElementId>,
+    glyph: impl IntoElement,
+    tooltip_text: &'static str,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let (name, shortcut) = name_and_shortcut(&key_label(tooltip_text));
     let styled = div()
         .id(id.into())
+        .role(Role::Button)
+        .aria_label(name)
+        .when_some(shortcut, |this, keys| this.aria_keyshortcuts(keys))
         .w(px(ICON_BUTTON_SIZE))
         .h(px(ICON_BUTTON_SIZE))
         .flex()
@@ -549,11 +698,12 @@ fn icon_button(id: impl Into<gpui::ElementId>, path: &'static str, theme: &Theme
         .rounded(px(RADIUS_CONTROL))
         .cursor_default()
         .hover(|this| this.bg(theme.element_hover))
-        .when(theme.tab_stops, |this| this.tab_index(0))
+        .tab_index(0)
+        .tab_stop(theme.tab_stops)
         .focus(focus_ring(theme))
-        .child(icon(path, 14.0, theme.text_muted));
+        .child(glyph);
 
-    press_feedback(styled, theme)
+    press_feedback(styled, theme).tooltip(tooltip(tooltip_text))
 }
 
 /// The tooltip view every `.tooltip(..)` call site in this crate builds
@@ -616,7 +766,8 @@ pub fn icon_button_with_tooltip(
     tooltip_text: &'static str,
     theme: &Theme,
 ) -> Stateful<Div> {
-    icon_button(id, path, theme).tooltip(tooltip(tooltip_text))
+    let glyph = icon(path, 14.0, theme.text_muted);
+    glyph_button(id, glyph, tooltip_text, theme)
 }
 
 /// An icon-plus-label toolbar action (e.g. "New Worktree" / "Prune"). Takes
@@ -631,8 +782,11 @@ pub fn toolbar_button(
     theme: &Theme,
 ) -> Stateful<Div> {
     let (bg, bg_hover, text_color) = button_colors(variant, theme);
+    let label = label.into();
     let styled = div()
         .id(id.into())
+        .role(Role::Button)
+        .aria_label(label.clone())
         .h(px(28.0))
         .px(px(SPACE_12))
         .flex()
@@ -645,10 +799,11 @@ pub fn toolbar_button(
         .text_size(px(TEXT_BASE))
         .text_color(text_color)
         .hover(move |this| this.bg(bg_hover))
-        .when(theme.tab_stops, |this| this.tab_index(0))
+        .tab_index(0)
+        .tab_stop(theme.tab_stops)
         .focus(focus_ring(theme))
         .child(icon(icon_path, 14.0, text_color))
-        .child(label.into());
+        .child(label);
 
     button_press(styled, variant, bg, theme)
 }
@@ -671,13 +826,14 @@ pub fn toolbar_button(
 /// per option. `on_select` is wrapped in an [`Rc`] (not [`std::sync::Arc`] —
 /// gpui element trees are single-threaded, and every other closure captured
 /// in this file is a plain `move` closure with no synchronization) so the
-/// same callback can be cloned into each segment's own `.on_click(..)`,
+/// same callback can be cloned into each segment's own `.on_press(..)`,
 /// matching gpui's per-`Stateful<Div>` handler shape (`impl Fn(&ClickEvent,
 /// &mut Window, &mut App) + 'static`, verified against the vendored
 /// `gpui-0.2.2/src/elements/div.rs`) without requiring `on_select` itself to
 /// be `Clone`.
 pub fn segmented<T: Clone + PartialEq + 'static>(
     id: impl Into<gpui::ElementId>,
+    name: &'static str,
     options: &[(T, &str)],
     selected: &T,
     theme: &Theme,
@@ -687,6 +843,8 @@ pub fn segmented<T: Clone + PartialEq + 'static>(
 
     div()
         .id(id.into())
+        .role(Role::RadioGroup)
+        .aria_label(name)
         .flex()
         .flex_none()
         .items_center()
@@ -707,6 +865,9 @@ pub fn segmented<T: Clone + PartialEq + 'static>(
             let on_select = on_select.clone();
             div()
                 .id(index)
+                .role(Role::RadioButton)
+                .aria_label(label.to_string())
+                .aria_toggled(Toggled::from(is_selected))
                 .flex()
                 .flex_none()
                 .items_center()
@@ -723,10 +884,11 @@ pub fn segmented<T: Clone + PartialEq + 'static>(
                     this.text_color(theme.text_muted)
                         .hover(|s| s.bg(theme.element_hover))
                 })
-                .when(theme.tab_stops, |this| this.tab_index(index as isize))
+                .tab_index(index as isize)
+                .tab_stop(theme.tab_stops)
                 .focus(focus_ring(theme))
                 .child(label.to_string())
-                .on_click(move |_event, window, cx| on_select(&value, window, cx))
+                .on_press(move |_event, window, cx| on_select(&value, window, cx))
         }))
 }
 
@@ -782,9 +944,21 @@ pub fn modal_backdrop() -> Div {
 /// The dialog surface itself: a raised panel with enough shadow to read as
 /// floating above the scrim, at a fixed width so its content doesn't
 /// reflow while its data loads. `RADIUS_DIALOG`; fields inside it use
-/// `RADIUS_CONTROL`.
-pub fn modal_card(width: f32, theme: &Theme) -> Div {
-    div()
+/// `RADIUS_CONTROL`. `title` names the dialog for screen readers;
+/// [`modal_header`] draws it.
+pub fn modal_card(
+    id: &'static str,
+    title: impl Into<SharedString>,
+    width: f32,
+    theme: &Theme,
+) -> Stateful<Div> {
+    #[expect(clippy::disallowed_methods, reason = "not a control")]
+    let card = div()
+        .id(id)
+        // A click on the card must not reach the backdrop, which closes it.
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .role(Role::Dialog)
+        .aria_label(title)
         .w(px(width))
         .flex()
         .flex_col()
@@ -805,7 +979,8 @@ pub fn modal_card(width: f32, theme: &Theme) -> Div {
         // ordering only, not containment — see `Theme::tab_stops`'s doc for
         // how the background shell is actually kept out of the tab order
         // while a dialog covers it.
-        .tab_group()
+        .tab_group();
+    a11y_node(card, Node::set_modal)
 }
 
 /// A modal's title, with an optional supporting line beneath it.
@@ -814,6 +989,7 @@ pub fn modal_header(
     subtitle: Option<&str>,
     theme: &Theme,
 ) -> impl IntoElement {
+    let title = title.into();
     div()
         .flex()
         .flex_col()
@@ -822,17 +998,20 @@ pub fn modal_header(
         .pt(px(SPACE_16))
         .child(
             div()
+                .id("dialog-title")
+                .role(Role::Heading)
+                .aria_label(title.clone())
                 .text_size(px(TEXT_LG))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.text)
-                .child(title.into()),
+                .child(title),
         )
         .when_some(subtitle.map(str::to_string), |this, subtitle| {
             this.child(
                 div()
                     .text_size(px(TEXT_SM))
                     .text_color(theme.text_muted)
-                    .child(subtitle),
+                    .child(text(subtitle)),
             )
         })
 }
@@ -872,7 +1051,7 @@ pub fn empty_hint(text: impl Into<SharedString>, theme: &Theme) -> impl IntoElem
         .justify_center()
         .text_size(px(TEXT_SM))
         .text_color(theme.text_muted)
-        .child(text.into())
+        .child(self::text(text))
 }
 
 /// [`empty_hint`]'s error sibling: the same centered, panel-filling layout,
@@ -881,16 +1060,22 @@ pub fn empty_hint(text: impl Into<SharedString>, theme: &Theme) -> impl IntoElem
 /// its wording — color is never the only channel, hence the icon, same rule
 /// [`inline_error`] follows for a dialog field.
 pub fn empty_hint_error(message: impl Into<SharedString>, theme: &Theme) -> impl IntoElement {
-    div()
-        .flex_1()
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(SPACE_6))
-        .text_size(px(TEXT_SM))
-        .text_color(theme.danger)
-        .child(icon(crate::assets::icons::CIRCLE_ALERT, 12.0, theme.danger))
-        .child(div().min_w_0().child(message.into()))
+    let message = message.into();
+    announces(
+        div(),
+        SharedString::from(format!("error:{message}")),
+        message.clone(),
+        false,
+    )
+    .flex_1()
+    .flex()
+    .items_center()
+    .justify_center()
+    .gap(px(SPACE_6))
+    .text_size(px(TEXT_SM))
+    .text_color(theme.danger)
+    .child(icon(crate::assets::icons::CIRCLE_ALERT, 12.0, theme.danger))
+    .child(div().min_w_0().child(message))
 }
 
 /// A designed empty state: icon above headline, a supporting hint line, and
@@ -917,13 +1102,13 @@ pub fn empty_state(
                 .text_size(px(TEXT_XL))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.text)
-                .child(title.into()),
+                .child(text(title)),
         )
         .child(
             div()
                 .text_size(px(TEXT_BASE))
                 .text_color(theme.text_muted)
-                .child(hint.into()),
+                .child(text(hint)),
         )
         .when_some(action, |this, action| {
             this.child(div().pt(px(SPACE_8)).child(action))
@@ -946,14 +1131,20 @@ pub fn skeleton(width: f32, height: f32, theme: &Theme) -> Div {
 /// An inline validation error: icon + message in `danger`, for under a
 /// dialog field. Color is never the only channel, hence the icon.
 pub fn inline_error(message: impl Into<SharedString>, theme: &Theme) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(SPACE_6))
-        .text_size(px(TEXT_SM))
-        .text_color(theme.danger)
-        .child(icon(crate::assets::icons::CIRCLE_ALERT, 12.0, theme.danger))
-        .child(div().min_w_0().child(message.into()))
+    let message = message.into();
+    announces(
+        div(),
+        SharedString::from(format!("error:{message}")),
+        message.clone(),
+        false,
+    )
+    .flex()
+    .items_center()
+    .gap(px(SPACE_6))
+    .text_size(px(TEXT_SM))
+    .text_color(theme.danger)
+    .child(icon(crate::assets::icons::CIRCLE_ALERT, 12.0, theme.danger))
+    .child(div().min_w_0().child(message))
 }
 
 // ---------------------------------------------------------------------------

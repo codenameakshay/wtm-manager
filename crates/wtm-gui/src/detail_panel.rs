@@ -22,7 +22,7 @@
 //! timestamp — so the commit rows below show sha + subject only.
 
 use gpui::prelude::*;
-use gpui::{div, px, AnyElement, FontWeight, SharedString};
+use gpui::{div, px, AnyElement, FontWeight, Role, SharedString};
 use unicode_segmentation::UnicodeSegmentation;
 use wtm::model::WorktreeInfo;
 use wtm::worktree::{CommitLine, WorktreeDetails};
@@ -190,6 +190,13 @@ pub fn render_details(
 /// which tab is active, so the user always knows whose files/changes
 /// they're looking at.
 pub fn render_header(info: &WorktreeInfo, theme: &Theme) -> impl IntoElement {
+    let mut name = info.display_name().to_string();
+    if info.is_main {
+        name.push_str(", main worktree");
+    }
+    if info.is_locked {
+        name.push_str(", locked");
+    }
     div()
         .w_full()
         .min_w_0()
@@ -208,6 +215,8 @@ pub fn render_header(info: &WorktreeInfo, theme: &Theme) -> impl IntoElement {
             // `StatefulInteractiveElement`-only (gpui 0.2.2).
             div()
                 .id("detail-header-name")
+                .role(Role::Heading)
+                .aria_label(name)
                 .flex_1()
                 .min_w_0()
                 .truncate()
@@ -325,71 +334,80 @@ fn fact_row(
     // tooltip when it passed one (Path already does), otherwise whatever
     // `truncate_tail` actually shortened.
     let tooltip = tooltip.or_else(|| (shown != value).then(|| value.clone()));
-    div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .items_baseline()
-        .gap(px(SPACE_8))
-        .child(
-            // Fixed width plus `truncate()` (which implies no-wrap): wide
-            // enough for every label used today, but a label landing right
-            // at the edge (e.g. "Ahead/Behind") must never wrap onto a
-            // second line rather than simply clipping — see
-            // `render_ahead_behind_row`.
-            div()
-                .flex_none()
-                .w(px(LABEL_WIDTH))
-                .truncate()
-                .text_size(px(ui::TEXT_SM))
-                .text_color(theme.text_muted)
-                .child(label),
-        )
-        .child(
-            // `.id(label)` (each call site's `label` is a distinct static
-            // string) so `.tooltip(..)` — `StatefulInteractiveElement`-only
-            // in gpui 0.2.2 — is available regardless of whether this
-            // particular row has one. `FACT_VALUE_WIDTH` (a *definite*
-            // width, not `flex_1`/`min_w_0`) plus `.truncate()` here is
-            // only a defensive backstop — `shown` is already short enough
-            // to fit, since gpui's own ellipsis glyph does not reliably
-            // render even given a definite width to measure against (see
-            // `LABEL_WIDTH`'s doc).
-            div()
-                .id(label)
-                .flex_none()
-                .w(px(FACT_VALUE_WIDTH))
-                .truncate()
-                .when(mono, |d| d.font_family(ui::FONT_MONO))
-                .text_size(px(ui::TEXT_SM))
-                .text_color(theme.text)
-                .child(shown)
-                .when_some(tooltip, |d, text| d.tooltip(ui::tooltip(text))),
-        )
+    let full = tooltip.as_ref().unwrap_or(&value);
+    ui::reads_as(
+        div(),
+        SharedString::from(format!("fact-{label}")),
+        format!("{label}: {full}"),
+    )
+    .w_full()
+    .min_w_0()
+    .flex()
+    .items_baseline()
+    .gap(px(SPACE_8))
+    .child(
+        // Fixed width plus `truncate()` (which implies no-wrap): wide
+        // enough for every label used today, but a label landing right
+        // at the edge (e.g. "Ahead/Behind") must never wrap onto a
+        // second line rather than simply clipping — see
+        // `render_ahead_behind_row`.
+        div()
+            .flex_none()
+            .w(px(LABEL_WIDTH))
+            .truncate()
+            .text_size(px(ui::TEXT_SM))
+            .text_color(theme.text_muted)
+            .child(label),
+    )
+    .child(
+        // `.id(label)` (each call site's `label` is a distinct static
+        // string) so `.tooltip(..)` — `StatefulInteractiveElement`-only
+        // in gpui 0.2.2 — is available regardless of whether this
+        // particular row has one. `FACT_VALUE_WIDTH` (a *definite*
+        // width, not `flex_1`/`min_w_0`) plus `.truncate()` here is
+        // only a defensive backstop — `shown` is already short enough
+        // to fit, since gpui's own ellipsis glyph does not reliably
+        // render even given a definite width to measure against (see
+        // `LABEL_WIDTH`'s doc).
+        div()
+            .id(label)
+            .flex_none()
+            .w(px(FACT_VALUE_WIDTH))
+            .truncate()
+            .when(mono, |d| d.font_family(ui::FONT_MONO))
+            .text_size(px(ui::TEXT_SM))
+            .text_color(theme.text)
+            .child(shown)
+            .when_some(tooltip, |d, text| d.tooltip(ui::tooltip(text))),
+    )
 }
 
 /// A muted placeholder bar in place of a fact whose value is still loading,
 /// so the panel never shows a blank gap where an upstream or remote will be.
 fn skeleton_fact_row(label: &'static str, theme: &Theme) -> impl IntoElement {
-    div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .items_center()
-        .gap(px(SPACE_8))
-        .child(
-            div()
-                .flex_none()
-                .w(px(LABEL_WIDTH))
-                .truncate()
-                .text_size(px(ui::TEXT_SM))
-                .text_color(theme.text_muted)
-                .child(label),
-        )
-        // Same 88x10 placeholder size this bar always had — just routed
-        // through `ui::skeleton` now instead of a hand-rolled `item_wash`
-        // div.
-        .child(ui::skeleton(88.0, 10.0, theme))
+    ui::reads_as(
+        div(),
+        SharedString::from(format!("fact-{label}")),
+        format!("{label}: loading"),
+    )
+    .w_full()
+    .min_w_0()
+    .flex()
+    .items_center()
+    .gap(px(SPACE_8))
+    .child(
+        div()
+            .flex_none()
+            .w(px(LABEL_WIDTH))
+            .truncate()
+            .text_size(px(ui::TEXT_SM))
+            .text_color(theme.text_muted)
+            .child(label),
+    )
+    // Same 88x10 placeholder size this bar always had — just routed
+    // through `ui::skeleton` now instead of a hand-rolled `item_wash`
+    // div.
+    .child(ui::skeleton(88.0, 10.0, theme))
 }
 
 /// Status pills, in the same order and with the same vocabulary as
@@ -398,7 +416,8 @@ fn skeleton_fact_row(label: &'static str, theme: &Theme) -> impl IntoElement {
 /// `SPACE_16` gap `render_details` puts between this and its neighbor
 /// sections — double this row's own `SPACE_8` pill-to-pill gap.
 fn render_status(info: &WorktreeInfo, theme: &Theme) -> impl IntoElement {
-    div()
+    let status = crate::worktree_list::status_text(info, false);
+    ui::reads_as(div(), "status", format!("Status: {status}"))
         .flex_none()
         .flex()
         .flex_wrap()
@@ -474,7 +493,7 @@ fn render_no_commits(theme: &Theme) -> impl IntoElement {
     div()
         .text_size(px(ui::TEXT_SM))
         .text_color(theme.text_ghost)
-        .child("No commits yet")
+        .child(ui::text("No commits yet"))
 }
 
 fn render_commit_list(commits: &[CommitLine], theme: &Theme) -> impl IntoElement {
@@ -502,40 +521,44 @@ fn render_commit_row(commit: &CommitLine, theme: &Theme) -> impl IntoElement {
     } else {
         commit.summary.clone()
     };
-    div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .items_center()
-        .gap(px(SPACE_8))
-        .child(
-            // `COMMIT_SHA_WIDTH` is a definite width, same reason as
-            // `COMMIT_SUBJECT_WIDTH` below — see `LABEL_WIDTH`'s doc.
-            div()
-                .flex_none()
-                .w(px(COMMIT_SHA_WIDTH))
-                .truncate()
-                .font_family(ui::FONT_MONO)
-                .text_size(px(ui::TEXT_XS))
-                .text_color(theme.text_ghost)
-                .child(commit.id.clone()),
-        )
-        .child(
-            // `.id(..)` (keyed on the commit's own sha, unique per row) so
-            // `.tooltip(..)` — `StatefulInteractiveElement`-only in gpui
-            // 0.2.2 — is available on this div. `truncate_tail` is the real
-            // truncation authority (see `LABEL_WIDTH`'s doc); the tooltip
-            // always carries the untruncated `subject` regardless.
-            div()
-                .id(SharedString::from(format!("commit-subject:{}", commit.id)))
-                .flex_none()
-                .w(px(COMMIT_SUBJECT_WIDTH))
-                .truncate()
-                .text_size(px(ui::TEXT_SM))
-                .text_color(theme.text)
-                .child(truncate_tail(&subject, COMMIT_SUBJECT_MAX_CHARS))
-                .tooltip(ui::tooltip(subject)),
-        )
+    ui::reads_as(
+        div(),
+        SharedString::from(format!("commit:{}", commit.id)),
+        format!("Commit {}: {subject}", commit.id),
+    )
+    .w_full()
+    .min_w_0()
+    .flex()
+    .items_center()
+    .gap(px(SPACE_8))
+    .child(
+        // `COMMIT_SHA_WIDTH` is a definite width, same reason as
+        // `COMMIT_SUBJECT_WIDTH` below — see `LABEL_WIDTH`'s doc.
+        div()
+            .flex_none()
+            .w(px(COMMIT_SHA_WIDTH))
+            .truncate()
+            .font_family(ui::FONT_MONO)
+            .text_size(px(ui::TEXT_XS))
+            .text_color(theme.text_ghost)
+            .child(commit.id.clone()),
+    )
+    .child(
+        // `.id(..)` (keyed on the commit's own sha, unique per row) so
+        // `.tooltip(..)` — `StatefulInteractiveElement`-only in gpui
+        // 0.2.2 — is available on this div. `truncate_tail` is the real
+        // truncation authority (see `LABEL_WIDTH`'s doc); the tooltip
+        // always carries the untruncated `subject` regardless.
+        div()
+            .id(SharedString::from(format!("commit-subject:{}", commit.id)))
+            .flex_none()
+            .w(px(COMMIT_SUBJECT_WIDTH))
+            .truncate()
+            .text_size(px(ui::TEXT_SM))
+            .text_color(theme.text)
+            .child(truncate_tail(&subject, COMMIT_SUBJECT_MAX_CHARS))
+            .tooltip(ui::tooltip(subject)),
+    )
 }
 
 /// The remote name is the segment before the first `/` in the upstream

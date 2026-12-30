@@ -22,8 +22,8 @@ use std::path::PathBuf;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, App, Context, Div, Entity, Focusable, Hsla, ScrollStrategy, SharedString, Stateful,
-    Subscription, UniformListScrollHandle,
+    div, px, App, Context, Div, Entity, Focusable, Hsla, Role, ScrollStrategy, SharedString,
+    Stateful, Subscription, Toggled, UniformListScrollHandle,
 };
 
 use wtm::commands::add::{self, Created, DefaultBase};
@@ -357,8 +357,9 @@ impl CreateState {
         window: &mut gpui::Window,
         cx: &mut Context<WtmApp>,
     ) -> Self {
-        let branch_input = cx.new(|cx| TextInput::new("branch name", window, cx));
-        let base_input = cx.new(|cx| TextInput::new(repo.default_base_label.clone(), window, cx));
+        let branch_input = cx.new(|cx| TextInput::new("Branch", "branch name", window, cx));
+        let base_input =
+            cx.new(|cx| TextInput::new("Base", repo.default_base_label.clone(), window, cx));
 
         // `subscribe_in` rather than `subscribe`: closing the dialog or
         // submitting the form both need to hand focus back to the root
@@ -644,38 +645,55 @@ pub fn render_branch_row(branch: &BranchInfo, theme: &Theme) -> Stateful<Div> {
             .unwrap_or_else(|| remote_pill_name(from_remote))
     });
 
-    ui::row(SharedString::from(branch_row_id(branch)), false, theme)
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(SPACE_8))
-        .child(
+    let mut name = branch.name.clone();
+    if disabled {
+        name.push_str(", checked out");
+    } else {
+        if let Some(remote) = remote_name {
+            name.push_str(&format!(", on {remote}"));
+        }
+        if branch.upstream_gone {
+            name.push_str(", upstream gone");
+        }
+    }
+
+    ui::row(
+        SharedString::from(branch_row_id(branch)),
+        name,
+        false,
+        theme,
+    )
+    .flex()
+    .items_center()
+    .justify_between()
+    .gap(px(SPACE_8))
+    .child(
+        div()
+            .min_w_0()
+            .truncate()
+            .text_size(px(TEXT_BASE))
+            .text_color(if disabled {
+                theme.text_ghost
+            } else {
+                theme.text
+            })
+            .child(branch.name.clone()),
+    )
+    .when(disabled, |this| {
+        this.child(
             div()
-                .min_w_0()
-                .truncate()
-                .text_size(px(TEXT_BASE))
-                .text_color(if disabled {
-                    theme.text_ghost
-                } else {
-                    theme.text
-                })
-                .child(branch.name.clone()),
+                .flex_none()
+                .text_size(px(TEXT_XS))
+                .text_color(theme.text_ghost)
+                .child("checked out"),
         )
-        .when(disabled, |this| {
-            this.child(
-                div()
-                    .flex_none()
-                    .text_size(px(TEXT_XS))
-                    .text_color(theme.text_ghost)
-                    .child("checked out"),
-            )
-        })
-        .when_some(remote_name.filter(|_| !disabled), |this, remote_name| {
-            this.child(ui::pill(remote_name.to_string(), theme.info))
-        })
-        .when(!disabled && branch.upstream_gone, |this| {
-            this.child(ui::pill("gone", theme.danger))
-        })
+    })
+    .when_some(remote_name.filter(|_| !disabled), |this, remote_name| {
+        this.child(ui::pill(remote_name.to_string(), theme.info))
+    })
+    .when(!disabled && branch.upstream_gone, |this| {
+        this.child(ui::pill("gone", theme.danger))
+    })
 }
 
 /// A log line, tinted by what kind of setup step it reports: quiet info for
@@ -684,13 +702,13 @@ pub fn render_branch_row(branch: &BranchInfo, theme: &Theme) -> Stateful<Div> {
 /// finish clean. Every line takes [`ui::mono_font`] regardless of kind — the
 /// whole log reads as one console, not a mix of proportional and monospace
 /// text.
-pub fn render_log_entry(entry: &LogEntry, theme: &Theme) -> impl IntoElement {
+pub fn render_log_entry(ix: usize, entry: &LogEntry, theme: &Theme) -> impl IntoElement {
     let color = match entry.kind {
         LogKind::Info => theme.text_faint,
         LogKind::Output => theme.text_ghost,
         LogKind::Error => theme.danger,
     };
-    div()
+    ui::reads_as(div(), ("log-line", ix), entry.text.clone())
         .h(px(LOG_ROW_HEIGHT))
         .w_full()
         .overflow_hidden()
@@ -714,13 +732,20 @@ pub fn render_toggle(
     disabled: bool,
     theme: &Theme,
 ) -> Stateful<Div> {
-    div()
+    let label = label.into();
+    let toggle = div()
         .id(id.into())
+        .role(Role::CheckBox)
+        .aria_label(label.clone())
+        .aria_toggled(Toggled::from(checked))
         .flex()
         .items_center()
         .gap(px(SPACE_8))
         .py(px(SPACE_4))
         .cursor_default()
+        .rounded(px(RADIUS_CHIP))
+        .tab_index(0)
+        .focus(ui::focus_ring(theme))
         .child(
             div()
                 .w(px(14.0))
@@ -767,8 +792,13 @@ pub fn render_toggle(
                 } else {
                     theme.text
                 })
-                .child(label.into()),
-        )
+                .child(label),
+        );
+    if disabled {
+        ui::disabled(toggle)
+    } else {
+        toggle
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -843,6 +873,19 @@ fn ref_kind_label(kind: &RefKind) -> Option<&'static str> {
     }
 }
 
+/// What a screen reader says for `r`: everything its row shows.
+pub fn ref_name(r: &RefInfo) -> String {
+    [
+        Some(r.name.as_str()),
+        ref_kind_label(&r.kind),
+        r.subject.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(", ")
+}
+
 /// One row in the base-ref picker: the ref's name, its kind tag if any (see
 /// [`ref_kind_label`]), and — when cheap to get — a second, muted line with
 /// its short sha and commit subject, which is what makes "which `main` did
@@ -860,6 +903,7 @@ pub fn render_ref_row(r: &RefInfo, highlighted: bool, theme: &Theme) -> Stateful
 
     ui::row(
         SharedString::from(format!("ref-{}", r.name)),
+        ref_name(r),
         highlighted,
         theme,
     )
@@ -1085,61 +1129,76 @@ pub fn render_candidate_row(
         }
     });
     let is_kept = note.is_some() && !force;
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(SPACE_8))
-        .px(px(SPACE_12))
-        .py(px(SPACE_8))
-        .rounded(px(RADIUS_ROW))
-        .bg(theme.surface_raised)
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .text_size(px(TEXT_BASE))
-                .text_color(if is_kept {
-                    theme.text_faint
-                } else {
-                    theme.text
-                })
-                .child(candidate.info.display_name().to_string())
-                .when_some(note, |this, note| {
-                    this.child(
-                        div()
-                            .truncate()
-                            .text_size(px(TEXT_XS))
-                            .text_color(if is_kept {
-                                theme.text_faint
-                            } else {
-                                theme.danger
-                            })
-                            .child(note),
-                    )
-                }),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(SPACE_6))
-                .children(
-                    candidate
-                        .reasons
-                        .iter()
-                        .map(|reason| ui::pill(*reason, reason_color(reason, theme))),
+    let mut name = format!(
+        "{}, {}",
+        candidate.info.display_name(),
+        candidate.reasons.join(", ")
+    );
+    if let Some(note) = &note {
+        name.push_str(&format!(", {note}"));
+    }
+    if candidate.delete_branch && !is_kept {
+        name.push_str(", branch is deleted too");
+    }
+    ui::reads_as(
+        div(),
+        SharedString::from(candidate.info.path.display().to_string()),
+        name,
+    )
+    .flex()
+    .items_center()
+    .justify_between()
+    .gap(px(SPACE_8))
+    .px(px(SPACE_12))
+    .py(px(SPACE_8))
+    .rounded(px(RADIUS_ROW))
+    .bg(theme.surface_raised)
+    .child(
+        div()
+            .min_w_0()
+            .truncate()
+            .text_size(px(TEXT_BASE))
+            .text_color(if is_kept {
+                theme.text_faint
+            } else {
+                theme.text
+            })
+            .child(candidate.info.display_name().to_string())
+            .when_some(note, |this, note| {
+                this.child(
+                    div()
+                        .truncate()
+                        .text_size(px(TEXT_XS))
+                        .text_color(if is_kept {
+                            theme.text_faint
+                        } else {
+                            theme.danger
+                        })
+                        .child(note),
                 )
-                .when(candidate.delete_branch && !is_kept, |this| {
-                    this.child(
-                        div()
-                            .text_size(px(TEXT_XS))
-                            .text_color(theme.text_ghost)
-                            .child("+ branch"),
-                    )
-                }),
-        )
+            }),
+    )
+    .child(
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(SPACE_6))
+            .children(
+                candidate
+                    .reasons
+                    .iter()
+                    .map(|reason| ui::pill(*reason, reason_color(reason, theme))),
+            )
+            .when(candidate.delete_branch && !is_kept, |this| {
+                this.child(
+                    div()
+                        .text_size(px(TEXT_XS))
+                        .text_color(theme.text_ghost)
+                        .child("+ branch"),
+                )
+            }),
+    )
 }
 
 #[cfg(test)]

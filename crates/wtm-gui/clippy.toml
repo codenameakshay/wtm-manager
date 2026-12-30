@@ -1,0 +1,3 @@
+disallowed-methods = [
+    { path = "gpui::StatefulInteractiveElement::on_click", reason = "use `ui::Press::on_press`, which screen readers can use too" },
+]

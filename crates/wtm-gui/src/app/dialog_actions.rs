@@ -63,7 +63,7 @@ impl WtmApp {
         let state = CreateState::new(&repo, self.create_load_id, window, cx);
         let branch_focus = state.branch_input.focus_handle(cx);
         self.dialog = Some(Dialog::Create(state));
-        window.focus(&branch_focus, cx);
+        self.focus_overlay(&branch_focus, window, cx);
         self.load_create_dialog_refs(cx);
         cx.notify();
     }
@@ -123,7 +123,7 @@ impl WtmApp {
         }
         let state = RemoveState::new(info, &repo.config.prune.protected_branches);
         self.dialog = Some(Dialog::Remove(state));
-        window.focus(&self.dialog_safe_focus, cx);
+        self.focus_overlay(&self.dialog_safe_focus.clone(), window, cx);
         cx.notify();
     }
 
@@ -151,8 +151,29 @@ impl WtmApp {
         let mut state = PruneState::new();
         state.recompute(&repo, &self.rows);
         self.dialog = Some(Dialog::Prune(state));
-        window.focus(&self.dialog_safe_focus, cx);
+        self.focus_overlay(&self.dialog_safe_focus.clone(), window, cx);
         cx.notify();
+    }
+
+    /// Move the keyboard into an overlay that is opening. A keyboard or screen
+    /// reader user gets back to the control they opened it from; after a mouse
+    /// click the list gets the focus, so ↑/↓/Enter work on it right away.
+    pub(super) fn focus_overlay(
+        &mut self,
+        target: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let returns = window.last_input_was_keyboard() || window.is_a11y_active();
+        self.focus_before_overlay = window.focused(cx).filter(|_| returns);
+        window.focus(target, cx);
+    }
+
+    /// Undo [`Self::focus_overlay`]. `render` moves the focus to the list when
+    /// the control is gone.
+    fn restore_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.focus_before_overlay.take();
+        window.focus(target.as_ref().unwrap_or(&self.focus_handle), cx);
     }
 
     pub(super) fn on_close_dialog(
@@ -161,6 +182,11 @@ impl WtmApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.context_menu.is_open() {
+            // The menu closes itself.
+            cx.propagate();
+            return;
+        }
         self.close_dialog(window, cx);
     }
 
@@ -170,7 +196,7 @@ impl WtmApp {
     /// field's own binding first, never [`CloseDialog`] (see the module doc
     /// on why arrow keys need the same treatment).
     ///
-    /// Explicitly refocuses the root when a dialog actually closes, rather
+    /// Explicitly moves the focus when a dialog actually closes, rather
     /// than counting on the reclaim check at the top of `render` to notice:
     /// that check is skipped outright while `self.dialog` is `Some` (see its
     /// comment), and by the time this runs `self.dialog` has already been
@@ -223,7 +249,7 @@ impl WtmApp {
             || closed_host_dialog
             || closed_editor_prompt
         {
-            window.focus(&self.focus_handle, cx);
+            self.restore_focus(window, cx);
             cx.notify();
             return;
         }
@@ -613,13 +639,9 @@ impl WtmApp {
         state.start_progress(branch.clone());
         // The form's branch/base fields are unmounted the moment the
         // progress view replaces them, taking whatever had focus (the
-        // branch field, ordinarily) with them. Root's own key bindings all
-        // guard on `self.dialog.is_some()` (see `on_select_next` and
-        // friends), so handing focus back to it here is safe even though
-        // the dialog is still open — it just means Escape (bound at the
-        // root) keeps closing the dialog while the create streams in,
-        // instead of focus dangling on an unmounted element.
-        window.focus(&self.focus_handle, cx);
+        // branch field, ordinarily) with them. The card keeps the focus in
+        // the dialog, where Escape still closes it.
+        window.focus(&self.dialog_focus, cx);
         cx.notify();
 
         // `create_worktree_streaming` is blocking and calls its sink from a
@@ -1059,13 +1081,13 @@ impl WtmApp {
         let state = PaletteState::new(window, cx);
         let input_focus = state.input.focus_handle(cx);
         self.palette = Some(state);
-        window.focus(&input_focus, cx);
+        self.focus_overlay(&input_focus, window, cx);
         cx.notify();
     }
 
     pub(crate) fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.palette.take().is_some() {
-            window.focus(&self.focus_handle, cx);
+            self.restore_focus(window, cx);
             cx.notify();
         }
     }
@@ -1297,7 +1319,7 @@ impl WtmApp {
             return;
         }
         self.bulk_remove = Some(BulkRemoveState::new(candidates));
-        window.focus(&self.dialog_safe_focus, cx);
+        self.focus_overlay(&self.dialog_safe_focus.clone(), window, cx);
         cx.notify();
     }
 
@@ -1367,7 +1389,7 @@ impl WtmApp {
         let state = RunCommandState::new(info, window, cx);
         let input_focus = state.command_input.focus_handle(cx);
         self.run_command = Some(state);
-        window.focus(&input_focus, cx);
+        self.focus_overlay(&input_focus, window, cx);
         cx.notify();
     }
 
@@ -1419,10 +1441,9 @@ impl WtmApp {
 
         state.start_running(command.clone());
         // The form's command field is unmounted the moment the running
-        // phase replaces it, taking its focus with it — hand focus back to
-        // the root explicitly, the same reasoning
-        // `submit_create_dialog` documents for the identical situation.
-        window.focus(&self.focus_handle, cx);
+        // phase replaces it, taking its focus with it — the card takes it,
+        // as in `submit_create_dialog`.
+        window.focus(&self.dialog_focus, cx);
         cx.notify();
 
         if let Some(repo_key) = self.active.as_ref().map(|r| r.path().to_path_buf()) {
@@ -1518,6 +1539,6 @@ impl WtmApp {
             .and_then(|repo| self.prefs.recent_commands.get(repo.path()))
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        run_panel::render(state, recent, theme, cx)
+        run_panel::render(state, recent, &self.dialog_focus, theme, cx)
     }
 }

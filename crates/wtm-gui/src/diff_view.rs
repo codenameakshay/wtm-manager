@@ -25,7 +25,7 @@
 use std::collections::HashSet;
 
 use gpui::prelude::*;
-use gpui::{div, px, svg, AnyElement, Div, Hsla, SharedString, Stateful};
+use gpui::{div, px, svg, AnyElement, Div, Hsla, Role, SharedString, Stateful};
 
 use crate::assets::icons;
 use crate::data::{DiffLineKind, FileDiff, FileStatus};
@@ -271,6 +271,7 @@ pub enum ChangesState {
 /// directly to attach their `.on_click(..)` handler (since `diff_view` owns
 /// no `Context<WtmApp>`).
 pub fn render_display_row(row_ix: usize, row: &DiffDisplayRow, theme: &Theme) -> AnyElement {
+    let row_id = ("diff-row", row_ix);
     match row {
         DiffDisplayRow::FileSpacer => div().h(px(DIFF_ROW_HEIGHT)).w_full().into_any_element(),
         DiffDisplayRow::FileHeader {
@@ -279,6 +280,7 @@ pub fn render_display_row(row_ix: usize, row: &DiffDisplayRow, theme: &Theme) ->
             collapsed,
             collapsible,
         } => render_file_header(row_ix, path, *status, *collapsed, *collapsible, theme)
+            .role(Role::Heading)
             .into_any_element(),
         DiffDisplayRow::TruncatedBanner => truncated_banner(theme).into_any_element(),
         DiffDisplayRow::EmptyNote(text) => inline_empty_note(text, theme).into_any_element(),
@@ -286,7 +288,12 @@ pub fn render_display_row(row_ix: usize, row: &DiffDisplayRow, theme: &Theme) ->
             header,
             is_first,
             is_last,
-        } => render_hunk_header(header.clone(), *is_first, *is_last, theme).into_any_element(),
+        } => ui::reads_as(
+            render_hunk_header(header.clone(), *is_first, *is_last, theme),
+            row_id,
+            header.clone(),
+        )
+        .into_any_element(),
         DiffDisplayRow::Line {
             kind,
             old_lineno,
@@ -294,18 +301,38 @@ pub fn render_display_row(row_ix: usize, row: &DiffDisplayRow, theme: &Theme) ->
             gutter_px,
             text,
             is_last,
-        } => render_flat_line(
-            row_ix,
-            *kind,
-            *old_lineno,
-            *new_lineno,
-            *gutter_px,
-            text.clone(),
-            *is_last,
-            theme,
+        } => ui::reads_as(
+            render_flat_line(
+                row_ix,
+                *kind,
+                *old_lineno,
+                *new_lineno,
+                *gutter_px,
+                text.clone(),
+                *is_last,
+                theme,
+            ),
+            row_id,
+            spoken_line(
+                *kind,
+                old_lineno.or(*new_lineno),
+                new_lineno.or(*old_lineno),
+                text,
+            ),
         )
         .into_any_element(),
     }
+}
+
+/// A diff line in words: what the line's color, marker and number say.
+fn spoken_line(kind: DiffLineKind, old: Option<u32>, new: Option<u32>, text: &str) -> String {
+    let (kind, number) = match kind {
+        DiffLineKind::Added => ("added ", new),
+        DiffLineKind::Removed => ("removed ", old),
+        DiffLineKind::Context => ("", new),
+    };
+    let number = number.map(|n| n.to_string()).unwrap_or_default();
+    format!("{kind}{number}: {text}")
 }
 
 /// Render a file header row as a `Stateful<Div>` so callers (like the Changes
@@ -335,6 +362,14 @@ pub fn render_file_header(
 
     div()
         .id(("diff-file-header", row_ix))
+        .role(Role::Button)
+        .aria_label(format!("{path}, {}", status_label(status)))
+        .when(collapsible, |d| {
+            d.aria_expanded(!collapsed)
+                .tab_index(0)
+                .tab_stop(theme.tab_stops)
+                .focus(ui::focus_ring(theme))
+        })
         .h(px(DIFF_ROW_HEIGHT))
         .w_full()
         .flex()
@@ -390,7 +425,9 @@ fn truncated_banner(theme: &Theme) -> impl IntoElement {
         })
         .text_size(px(ui::TEXT_XS))
         .text_color(theme.warning)
-        .child("Diff truncated at 2,000 lines for this file — later changes in it aren't shown.")
+        .child(ui::text(
+            "Diff truncated at 2,000 lines for this file — later changes in it aren't shown.",
+        ))
 }
 
 /// Centered empty-state note used when the Changes tab itself has no diffs.
@@ -403,7 +440,7 @@ pub fn empty_note(text: &'static str, theme: &Theme) -> AnyElement {
         .justify_center()
         .text_size(px(ui::TEXT_SM))
         .text_color(theme.text_faint)
-        .child(text)
+        .child(ui::text(text))
         .into_any_element()
 }
 
@@ -418,15 +455,10 @@ fn inline_empty_note(text: &'static str, theme: &Theme) -> impl IntoElement {
         .px(px(SPACE_8))
         .text_size(px(ui::TEXT_SM))
         .text_color(theme.text_faint)
-        .child(text)
+        .child(ui::text(text))
 }
 
-fn render_hunk_header(
-    header: SharedString,
-    is_first: bool,
-    is_last: bool,
-    theme: &Theme,
-) -> impl IntoElement {
+fn render_hunk_header(header: SharedString, is_first: bool, is_last: bool, theme: &Theme) -> Div {
     div()
         .h(px(DIFF_ROW_HEIGHT))
         .w_full()
@@ -462,7 +494,7 @@ fn render_flat_line(
     text: SharedString,
     is_last: bool,
     theme: &Theme,
-) -> impl IntoElement {
+) -> Div {
     div()
         .h(px(DIFF_ROW_HEIGHT))
         .flex()

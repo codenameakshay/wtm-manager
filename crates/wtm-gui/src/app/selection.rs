@@ -245,10 +245,15 @@ impl WtmApp {
     pub(super) fn on_select_next(
         &mut self,
         _: &SelectNext,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.overlay_open() || self.rows.is_empty() {
+        if self.overlay_open() {
+            // For the overlay's own ↑/↓: the palette, a menu, the Base list.
+            cx.propagate();
+            return;
+        }
+        if self.rows.is_empty() {
             return;
         }
         let Some(&first) = self.visible_rows.first() else {
@@ -262,6 +267,7 @@ impl WtmApp {
             Some(pos) => (self.visible_rows[pos], pos),
             None => (first, 0),
         };
+        self.focus_list(window, cx);
         self.select_with_debounce(next, true, cx);
         self.scroll_selected_into_view(display_ix);
     }
@@ -269,10 +275,15 @@ impl WtmApp {
     pub(super) fn on_select_prev(
         &mut self,
         _: &SelectPrev,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.overlay_open() || self.rows.is_empty() {
+        if self.overlay_open() {
+            // For the overlay's own ↑/↓: the palette, a menu, the Base list.
+            cx.propagate();
+            return;
+        }
+        if self.rows.is_empty() {
             return;
         }
         let Some(&first) = self.visible_rows.first() else {
@@ -286,8 +297,17 @@ impl WtmApp {
             Some(pos) => (self.visible_rows[pos], pos),
             None => (first, 0),
         };
+        self.focus_list(window, cx);
         self.select_with_debounce(prev, true, cx);
         self.scroll_selected_into_view(display_ix);
+    }
+
+    /// ↑/↓ move the selection, so the keyboard goes back to the list, where
+    /// the selected row counts as focused. Typing in the filter goes on.
+    fn focus_list(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.filter_input.focus_handle(cx).is_focused(window) {
+            window.focus(&self.focus_handle, cx);
+        }
     }
 
     /// Whether the row at `display_ix` — its 0-based position in the

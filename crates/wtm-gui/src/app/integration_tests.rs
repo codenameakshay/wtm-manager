@@ -420,6 +420,10 @@ fn open_app_with_prefs(
     // and confirming `main.rs` already performs the equivalent activation
     // at real startup, before any user interaction is possible.
     cx.update(|window, _| window.activate_window());
+    // As if a screen reader were running. In debug builds gpui then panics on
+    // two elements with the same id and on focus it cannot report, so every
+    // test in this crate checks for those.
+    cx.simulate_accessibility_activation();
     (view, cx)
 }
 
