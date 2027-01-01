@@ -384,6 +384,9 @@ mod tests {
         assert!(say(true, "2 worktrees").is_empty(), "a dialog covers it");
         assert_eq!(say(false, "2 worktrees"), ["2 worktrees"]);
         assert!(say(true, "2 worktrees").is_empty());
-        assert!(say(false, "2 worktrees").is_empty(), "said before the dialog");
+        assert!(
+            say(false, "2 worktrees").is_empty(),
+            "said before the dialog"
+        );
     }
 }
