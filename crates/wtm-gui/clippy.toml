@@ -1,3 +1,6 @@
+# The same method of the two engines: each target has one of them, and clippy
+# skips the other (`allow-invalid`).
 disallowed-methods = [
-    { path = "gpui::StatefulInteractiveElement::on_click", reason = "use `ui::Press::on_press`, which screen readers can use too" },
+    { path = "gpui::StatefulInteractiveElement::on_click", reason = "use `ui::Press::on_press`, which screen readers can use too", allow-invalid = true },
+    { path = "wtm_coffee::StatefulInteractiveElement::on_click", reason = "use `ui::Press::on_press`, which screen readers can use too", allow-invalid = true },
 ]

@@ -1576,7 +1576,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2322,7 +2322,7 @@ dependencies = [
  "log",
  "presser",
  "thiserror 2.0.19",
- "windows 0.61.3",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -3223,6 +3223,12 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "instant-coffee"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "98ee202f3e685532db1e4bf11d3a20d57f8286ad6f5d89d6851626f1115c951f"
 
 [[package]]
 name = "interpolate_name"
@@ -6198,7 +6204,7 @@ dependencies = [
  "parking_lot",
  "rustix",
  "signal-hook",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -7862,6 +7868,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "wtm-coffee"
+version = "0.13.1"
+dependencies = [
+ "accesskit",
+ "anyhow",
+ "instant-coffee",
+ "objc2 0.6.4",
+ "objc2-foundation 0.3.2",
+ "serde_json",
+ "wtm-coffee-macros",
+]
+
+[[package]]
+name = "wtm-coffee-macros"
+version = "0.13.1"
+
+[[package]]
 name = "wtm-gui"
 version = "0.13.1"
 dependencies = [
@@ -7882,6 +7905,7 @@ dependencies = [
  "unicode-segmentation",
  "url",
  "wtm",
+ "wtm-coffee",
 ]
 
 [[package]]

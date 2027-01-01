@@ -1,0 +1,37 @@
+[package]
+name = "wtm-coffee"
+version = "0.13.1"
+edition = "2021"
+description = "Runs the wtm app's interface on Coffee on Apple silicon Macs"
+repository = "https://github.com/codenameakshay/wtm-manager"
+license = "MIT OR Apache-2.0"
+rust-version = "1.100"
+publish = false
+
+[lib]
+name = "wtm_coffee"
+
+# Drives a hidden window drawn by Coffee. It needs the main thread, which the
+# standard test harness does not give a test.
+[[test]]
+name = "real_window"
+harness = false
+required-features = ["test-support"]
+
+[features]
+# The headless window the app's tests drive (`TestAppContext`).
+test-support = ["dep:serde_json", "dep:wtm-coffee-macros"]
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+anyhow = "1.0.104"
+# The types GPUI re-exports for screen readers, so both engines share them.
+accesskit = "0.24"
+# Pinned exactly: Coffee is days old and 0.x releases may change behaviour.
+instant-coffee = "=0.1.3"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSString"] }
+serde_json = { version = "1.0.151", optional = true }
+wtm-coffee-macros = { path = "../wtm-coffee-macros", optional = true }
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dev-dependencies]
+serde_json = "1.0.151"

@@ -1,0 +1,325 @@
+//! What a screen reader gets: roles and states for Coffee's elements, and the
+//! two things Coffee leaves out. It reports the keyboard only for text fields,
+//! and it has no live regions.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::ffi::CStr;
+
+use accesskit::{Live, Node, Role, Toggled};
+use objc2::ffi::{class_getInstanceMethod, method_setImplementation};
+use objc2::rc::Retained;
+use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
+use objc2::{class, msg_send, sel};
+use objc2_foundation::{NSArray, NSString};
+
+use crate::element::Frame;
+
+/// Coffee's role for `role`, and the macOS subrole that narrows it.
+fn coffee_role(role: Role) -> (coffee::Role, Option<&'static str>) {
+    use coffee::Role as C;
+    match role {
+        Role::Button => (C::Button, None),
+        Role::CheckBox => (C::Checkbox, None),
+        Role::RadioButton => (C::Radio, None),
+        Role::RadioGroup => (C::Other("AXRadioGroup"), None),
+        Role::Tab => (C::Radio, Some("AXTabButton")),
+        Role::TabList => (C::TabGroup, None),
+        Role::ListBox => (C::List, None),
+        Role::ListBoxOption => (C::Row, None),
+        Role::Tree => (C::Outline, None),
+        Role::TreeItem => (C::Row, Some("AXOutlineRow")),
+        Role::Heading => (C::Other("AXHeading"), None),
+        Role::Label => (C::StaticText, None),
+        Role::Menu => (C::Other("AXMenu"), None),
+        Role::MenuItem => (C::Other("AXMenuItem"), None),
+        Role::Dialog => (C::Group, Some("AXApplicationDialog")),
+        Role::AlertDialog => (C::Group, Some("AXApplicationAlertDialog")),
+        Role::Log => (C::Group, Some("AXApplicationLog")),
+        Role::Navigation => (C::Group, Some("AXLandmarkNavigation")),
+        Role::Main => (C::Group, Some("AXLandmarkMain")),
+        Role::Complementary => (C::Group, Some("AXLandmarkComplementary")),
+        _ => (C::Group, None),
+    }
+}
+
+/// Describe `to` as `node` says.
+pub(crate) fn describe(mut to: coffee::Node, node: &Node, id: &str) -> coffee::Node {
+    if node.is_hidden() {
+        return to.ax_hidden();
+    }
+    let (role, subrole) = coffee_role(node.role());
+    to = to.ax(role).ax_id(id);
+    if let Some(subrole) = subrole {
+        to = to.ax_subrole(subrole);
+    }
+    match (node.label(), node.description()) {
+        (Some(label), Some(more)) => to = to.label(format!("{label}, {more}")),
+        (Some(label), None) => to = to.label(label),
+        _ => {}
+    }
+    if let Some(value) = node.value() {
+        to = to.ax_value(value);
+    }
+    if let Some(toggled) = node.toggled() {
+        to = to.ax_value(u8::from(toggled == Toggled::True));
+    }
+    if let Some(selected) = node.is_selected() {
+        to = to.ax_selected(selected);
+        if node.role() == Role::Tab {
+            to = to.ax_value(u8::from(selected));
+        }
+    }
+    if let Some(level) = node.level() {
+        to = to.ax_level(level.saturating_sub(1) as _);
+    }
+    if node.is_disabled() {
+        to = to.ax_enabled(false);
+    }
+    to
+}
+
+// ---------------------------------------------------------------------------
+// Announcements
+// ---------------------------------------------------------------------------
+
+/// Text a screen reader should say now: live elements that are new or say
+/// something else than before.
+pub(crate) fn announcements(
+    frame: &Frame,
+    spoken: &mut HashMap<String, String>,
+) -> Vec<(String, bool)> {
+    let mut now = HashMap::new();
+    let mut say = Vec::new();
+    for entry in &frame.a11y {
+        let Some(live) = entry.node.live().filter(|live| *live != Live::Off) else {
+            continue;
+        };
+        let text = entry.node.value().or(entry.node.label()).unwrap_or("");
+        if !text.is_empty() && spoken.get(&entry.id).is_none_or(|before| before != text) {
+            say.push((text.to_string(), live == Live::Assertive));
+        }
+        now.insert(entry.id.clone(), text.to_string());
+    }
+    *spoken = now;
+    say
+}
+
+#[link(name = "AppKit", kind = "framework")]
+extern "C" {
+    static NSAccessibilityAnnouncementRequestedNotification: *const NSString;
+    static NSAccessibilityFocusedUIElementChangedNotification: *const NSString;
+    static NSAccessibilityAnnouncementKey: *const NSString;
+    static NSAccessibilityPriorityKey: *const NSString;
+    fn NSAccessibilityPostNotification(element: *const AnyObject, name: *const NSString);
+    fn NSAccessibilityPostNotificationWithUserInfo(
+        element: *const AnyObject,
+        name: *const NSString,
+        info: *const AnyObject,
+    );
+}
+
+/// Have the screen reader say `text`, interrupting it when `urgent`.
+///
+/// # Safety
+///
+/// `window` is a live `NSWindow`, on the main thread.
+pub(crate) unsafe fn announce(window: *const AnyObject, text: &str, urgent: bool) {
+    const MEDIUM: isize = 50;
+    const HIGH: isize = 90;
+    let text = NSString::from_str(text);
+    let priority = if urgent { HIGH } else { MEDIUM };
+    let priority: *const AnyObject = msg_send![class!(NSNumber), numberWithInteger: priority];
+    let values = [std::ptr::from_ref(&*text).cast::<AnyObject>(), priority];
+    let keys = [NSAccessibilityAnnouncementKey, NSAccessibilityPriorityKey];
+    let info: *const AnyObject = msg_send![
+        class!(NSDictionary),
+        dictionaryWithObjects: values.as_ptr(),
+        forKeys: keys.as_ptr(),
+        count: 2usize,
+    ];
+    NSAccessibilityPostNotificationWithUserInfo(
+        window,
+        NSAccessibilityAnnouncementRequestedNotification,
+        info,
+    );
+}
+
+thread_local! {
+    /// What a test says instead of the system.
+    static PRETEND: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn pretend_screen_reader(running: bool) {
+    PRETEND.set(Some(running));
+}
+
+/// Whether VoiceOver is on.
+pub(crate) fn is_screen_reader_running() -> bool {
+    if let Some(pretend) = PRETEND.get() {
+        return pretend;
+    }
+    // SAFETY: a documented property of a shared object, on the main thread.
+    unsafe {
+        let workspace: *const AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+        msg_send![workspace, isVoiceOverEnabled]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard focus
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    /// The id of the element to report as focused, unless a text field is.
+    static FOCUSED: RefCell<Option<String>> = const { RefCell::new(None) };
+    static COFFEE_ANSWER: Cell<Option<Imp>> = const { Cell::new(None) };
+}
+
+/// The accessibility element with the identifier `id` under `element`.
+unsafe fn find(element: &AnyObject, id: &str) -> Option<Retained<AnyObject>> {
+    let children: Option<Retained<NSArray<AnyObject>>> = msg_send![element, accessibilityChildren];
+    for child in children.iter().flat_map(|children| children.to_vec()) {
+        let has_id: bool = msg_send![&*child, respondsToSelector: sel!(accessibilityIdentifier)];
+        if has_id {
+            let found: Option<Retained<NSString>> = msg_send![&*child, accessibilityIdentifier];
+            if found.is_some_and(|found| found.to_string() == id) {
+                return Some(child);
+            }
+        }
+        if let Some(found) = find(&child, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+unsafe extern "C-unwind" fn focused_element(view: &AnyObject, name: Sel) -> *mut AnyObject {
+    let id = FOCUSED.with_borrow(Clone::clone);
+    if let Some(found) = id.and_then(|id| find(view, &id)) {
+        return Retained::autorelease_return(found);
+    }
+    let Some(answer) = COFFEE_ANSWER.get() else {
+        return std::ptr::null_mut();
+    };
+    let answer: unsafe extern "C-unwind" fn(&AnyObject, Sel) -> *mut AnyObject =
+        std::mem::transmute(answer);
+    answer(view, name)
+}
+
+/// Have Coffee's view answer with [`FOCUSED`] first. Does nothing when a later
+/// Coffee names its view or the method differently.
+pub(crate) fn install() {
+    const VIEW: &CStr = c"CoffeeView";
+    let Some(class) = AnyClass::get(VIEW) else {
+        return;
+    };
+    // SAFETY: the new function has the signature of the method it replaces.
+    unsafe {
+        let method = class_getInstanceMethod(class, sel!(accessibilityFocusedUIElement));
+        if method.is_null() || COFFEE_ANSWER.get().is_some() {
+            return;
+        }
+        let ours: Imp = std::mem::transmute(focused_element as *const ());
+        COFFEE_ANSWER.set(method_setImplementation(method.cast_mut(), ours));
+    }
+}
+
+/// Say that the element with identifier `id` has the keyboard, or that Coffee
+/// knows better.
+///
+/// # Safety
+///
+/// `view` is Coffee's live view, on the main thread.
+pub(crate) unsafe fn focus_moved(view: *const AnyObject, id: Option<&str>) {
+    let before = FOCUSED.replace(id.map(str::to_string));
+    if before.as_deref() == id {
+        return;
+    }
+    let Some(view) = view.as_ref() else { return };
+    let mark = |id: &str, on: bool| {
+        let element = find(view, id)?;
+        let can: bool = msg_send![&*element, respondsToSelector: sel!(setAccessibilityFocused:)];
+        if can {
+            let _: () = msg_send![&*element, setAccessibilityFocused: on];
+        }
+        Some(element)
+    };
+    if let Some(before) = before {
+        mark(&before, false);
+    }
+    if let Some(element) = id.and_then(|id| mark(id, true)) {
+        NSAccessibilityPostNotification(
+            &*element,
+            NSAccessibilityFocusedUIElementChangedNotification,
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// For tests
+// ---------------------------------------------------------------------------
+
+/// The tree in the shape of GPUI's `debug_a11y_tree_json`, for the tests that
+/// read it.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn tree_json(frame: &Frame, tab_stops: usize) -> String {
+    use serde_json::{json, Map, Value};
+
+    let key = |index: usize| format!("n{index:04}");
+    let mut nodes = Map::new();
+    for (index, entry) in frame.a11y.iter().enumerate() {
+        let node = &entry.node;
+        let mut aria = Map::new();
+        aria.insert("role".into(), json!(format!("{:?}", node.role())));
+        let actions: Vec<String> = [accesskit::Action::Click, accesskit::Action::Focus]
+            .into_iter()
+            .filter(|action| node.supports_action(*action))
+            .map(|action| format!("{action:?}"))
+            .collect();
+        for (name, value) in [
+            ("label", node.label().map(Value::from)),
+            ("description", node.description().map(Value::from)),
+            ("value", node.value().map(Value::from)),
+            (
+                "keyboard_shortcut",
+                node.keyboard_shortcut().map(Value::from),
+            ),
+            ("placeholder", node.placeholder().map(Value::from)),
+            ("selected", node.is_selected().map(Value::from)),
+            ("expanded", node.is_expanded().map(Value::from)),
+            ("toggled", node.toggled().map(|t| json!(format!("{t:?}")))),
+            ("level", node.level().map(Value::from)),
+            ("position_in_set", node.position_in_set().map(Value::from)),
+            ("size_of_set", node.size_of_set().map(Value::from)),
+            ("on_action", (!actions.is_empty()).then(|| json!(actions))),
+        ] {
+            if let Some(value) = value {
+                aria.insert(name.into(), value);
+            }
+        }
+        let children: Vec<String> = entry.children.iter().copied().map(key).collect();
+        nodes.insert(
+            key(index),
+            json!({
+                "accesskit_id": crate::element::node_id(&entry.id).to_string(),
+                "element_id": entry.id,
+                "children": children,
+                "aria": aria,
+            }),
+        );
+    }
+    let focus = frame.focused.and_then(|focused| {
+        let at = frame.a11y.iter().position(|n| n.focus == Some(focused));
+        at.map(key)
+    });
+    json!({
+        "root": (!frame.a11y.is_empty()).then(|| key(0)),
+        "gpui_focus": focus,
+        "active_descendant_focus": frame.active_descendant.map(key),
+        "frame": { "tab_stop_count": tab_stops },
+        "nodes": nodes,
+    })
+    .to_string()
+}

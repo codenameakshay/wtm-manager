@@ -625,7 +625,11 @@ mod tests {
     // so `Window::mouse_hit_test` is genuinely populated, not stubbed), so
     // this is exactly the "reachable headlessly" case, not an event-routing
     // behavior `TestAppContext` cannot drive.
+    //
+    // Not under Coffee: its tests have no layout, and its scrolling is not
+    // gpui's. `wtm-coffee/tests/real_window.rs` checks the same there.
 
+    #[cfg(not(coffee))]
     use gpui::{
         point, size, Render, ScrollDelta, ScrollEvent, ScrollHandle, TestAppContext, Window,
     };
@@ -635,11 +639,13 @@ mod tests {
     /// `file-diff-scroll`) wrapping an inner horizontally-scrolling one
     /// (`render_hunks`'s diff body). Sized so both axes genuinely overflow
     /// — asserted below — rather than trusting the layout by construction.
+    #[cfg(not(coffee))]
     struct ScrollNestingTestView {
         outer: ScrollHandle,
         inner: ScrollHandle,
     }
 
+    #[cfg(not(coffee))]
     impl Render for ScrollNestingTestView {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
             div()
@@ -660,6 +666,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(coffee))]
     #[gpui::test]
     fn vertical_wheel_over_a_horizontally_scrolling_child_moves_only_the_ancestor(
         cx: &mut TestAppContext,
