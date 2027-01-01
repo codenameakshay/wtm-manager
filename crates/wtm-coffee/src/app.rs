@@ -12,7 +12,9 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::rc::{Rc, Weak};
+use std::task::{Context as TaskContext, Waker};
 
 use crate::backend::Op;
 use crate::executor::{oneshot, BackgroundExecutor, ForegroundExecutor, Receiver, Task};
@@ -328,6 +330,8 @@ pub struct PathPromptOptions {
 
 type GlobalActionListener = Rc<dyn Fn(&dyn Any, &mut App)>;
 type EventListeners = Listeners<dyn Fn(&dyn Any, &mut App)>;
+type QuitFuture = Pin<Box<dyn Future<Output = ()>>>;
+type QuitListeners = Listeners<dyn Fn(&mut App) -> QuitFuture>;
 
 pub struct App {
     entities: Entities,
@@ -338,7 +342,7 @@ pub struct App {
     updates: usize,
     event_listeners: HashMap<EntityId, EventListeners>,
     action_listeners: HashMap<TypeId, Vec<GlobalActionListener>>,
-    quit_listeners: Listeners<dyn Fn(&mut App)>,
+    quit_listeners: QuitListeners,
     keymap: Rc<RefCell<Keymap>>,
     pub(crate) propagate: bool,
     pub(crate) ops: Vec<Op>,
@@ -394,6 +398,8 @@ impl App {
     }
 
     fn flush(&mut self) {
+        const MAX_DRAWS_PER_FLUSH: usize = 16;
+        let mut draws = 0;
         loop {
             self.release_dropped();
             match self.effects.pop_front() {
@@ -405,15 +411,18 @@ impl App {
                 }
                 Some(Effect::Defer(f)) => f(self),
                 None => {
-                    let dirty = self.windows.iter().find_map(|(id, window)| {
-                        window.as_ref().filter(|w| w.is_dirty()).map(|_| *id)
+                    let dirty = (draws < MAX_DRAWS_PER_FLUSH).then(|| {
+                        self.windows.iter().find_map(|(id, window)| {
+                            window.as_ref().filter(|w| w.is_dirty()).map(|_| *id)
+                        })
                     });
-                    let Some(id) = dirty else {
+                    let Some(id) = dirty.flatten() else {
                         if self.entities.dropped.borrow().is_empty() {
                             return;
                         }
                         continue;
                     };
+                    draws += 1;
                     self.update_window(id, |window, cx| window.draw(cx));
                 }
             }
@@ -581,7 +590,11 @@ impl App {
     pub fn dispatch_action(&mut self, action: &dyn Action) {
         let action = action.boxed_clone();
         self.defer(move |cx| {
-            let window = cx.windows.keys().next_back().copied();
+            let window = cx
+                .windows
+                .iter()
+                .find_map(|(id, w)| w.as_ref().filter(|w| w.is_window_active()).map(|_| *id))
+                .or_else(|| cx.windows.keys().next_back().copied());
             let sent = window.and_then(|id| {
                 cx.update_window(id, |window, cx| window.send_action(action.as_ref(), cx))
             });
@@ -691,15 +704,20 @@ impl App {
         &self,
         f: impl Fn(&mut App) -> F + 'static,
     ) -> Subscription {
-        self.quit_listeners.add(Rc::new(move |cx| drop(f(cx))))
+        self.quit_listeners.add(Rc::new(move |cx| Box::pin(f(cx))))
     }
 
-    pub(crate) fn quitting(&mut self) {
-        self.update(|cx| {
-            for listener in cx.quit_listeners.iter() {
-                listener(cx);
-            }
-        });
+    /// Run quit listeners and return their futures to be polled once the app
+    /// borrow has ended.
+    pub(crate) fn start_quit(&mut self) -> Vec<QuitFuture> {
+        self.update(|cx| cx.quit_listeners.iter().map(|l| l(cx)).collect())
+    }
+
+    pub(crate) fn poll_quit_futures(futures: Vec<QuitFuture>) {
+        let mut cx = TaskContext::from_waker(Waker::noop());
+        for mut future in futures {
+            let _ = future.as_mut().poll(&mut cx);
+        }
     }
 
     pub fn open_url(&self, url: &str) {
@@ -1144,5 +1162,152 @@ impl WindowContext for AsyncWindowContext {
         self.app
             .update(|cx| cx.update_window(window, f))
             .ok_or(Released)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prelude::*;
+    use crate::{actions, div, FocusHandle, WindowOptions};
+
+    actions!(app_tests, [Ping]);
+
+    #[test]
+    fn on_app_quit_polls_its_future() {
+        let app = App::new(Rc::new(()), true);
+        let ran = Rc::new(Cell::new(false));
+        let async_cx = app.borrow().to_async();
+        let updated_via_async = Rc::new(Cell::new(false));
+        app.borrow_mut()
+            .on_app_quit({
+                let (ran, async_cx, updated_via_async) =
+                    (ran.clone(), async_cx.clone(), updated_via_async.clone());
+                move |_| {
+                    let (ran, async_cx, updated_via_async) =
+                        (ran.clone(), async_cx.clone(), updated_via_async.clone());
+                    async move {
+                        ran.set(true);
+                        async_cx.update(|_| updated_via_async.set(true));
+                    }
+                }
+            })
+            .detach();
+        let futures = app.borrow_mut().start_quit();
+        App::poll_quit_futures(futures);
+        assert!(ran.get(), "async quit listener must be polled");
+        assert!(
+            updated_via_async.get(),
+            "async quit listener must be able to borrow the app"
+        );
+    }
+
+    #[test]
+    fn focus_change_during_render_redraws_in_the_same_flush() {
+        struct View {
+            a: FocusHandle,
+            b: FocusHandle,
+            saw_a_focused: Rc<Cell<bool>>,
+            moved: bool,
+        }
+        impl Render for View {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.saw_a_focused.set(self.a.is_focused(window));
+                if !self.moved {
+                    self.moved = true;
+                    window.focus(&self.b, cx);
+                }
+                div()
+                    .child(div().track_focus(&self.a))
+                    .child(div().track_focus(&self.b))
+            }
+        }
+
+        let app = App::new(Rc::new(()), true);
+        let saw_a_focused = Rc::new(Cell::new(true));
+        app.borrow_mut().open_window_now(WindowOptions::default(), {
+            let saw_a_focused = saw_a_focused.clone();
+            move |window, cx| {
+                let a = cx.focus_handle();
+                let b = cx.focus_handle();
+                window.focus(&a, cx);
+                cx.new(|_| View {
+                    a,
+                    b,
+                    saw_a_focused,
+                    moved: false,
+                })
+            }
+        });
+        assert!(
+            !saw_a_focused.get(),
+            "window must redraw after render() moves focus"
+        );
+    }
+
+    #[test]
+    fn a_view_that_notifies_every_render_does_not_hang_flush() {
+        struct Loopy(Rc<Cell<usize>>);
+        impl Render for Loopy {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let count = self.0.get() + 1;
+                self.0.set(count);
+                assert!(count <= 32, "infinite redraw loop in App::flush");
+                cx.notify();
+                div()
+            }
+        }
+
+        let app = App::new(Rc::new(()), true);
+        let renders = Rc::new(Cell::new(0));
+        app.borrow_mut().open_window_now(WindowOptions::default(), {
+            let renders = renders.clone();
+            move |_, cx| cx.new(|_| Loopy(renders))
+        });
+        assert!(renders.get() >= 1 && renders.get() <= 32);
+    }
+
+    #[test]
+    fn dispatch_action_prefers_the_active_window() {
+        struct Receiver {
+            focus: FocusHandle,
+            hits: Rc<Cell<usize>>,
+        }
+        impl Render for Receiver {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let hits = self.hits.clone();
+                div()
+                    .track_focus(&self.focus)
+                    .on_action(cx.listener(move |_, _: &Ping, _, _| {
+                        hits.set(hits.get() + 1);
+                    }))
+            }
+        }
+
+        let app = App::new(Rc::new(()), true);
+        let first_hits = Rc::new(Cell::new(0));
+        let second_hits = Rc::new(Cell::new(0));
+        let w1 = app.borrow_mut().open_window_now(WindowOptions::default(), {
+            let hits = first_hits.clone();
+            move |window, cx| {
+                let focus = cx.focus_handle();
+                window.focus(&focus, cx);
+                cx.new(|_| Receiver { focus, hits })
+            }
+        });
+        let _w2 = app.borrow_mut().open_window_now(WindowOptions::default(), {
+            let hits = second_hits.clone();
+            move |window, cx| {
+                let focus = cx.focus_handle();
+                window.focus(&focus, cx);
+                cx.new(|_| Receiver { focus, hits })
+            }
+        });
+        app.borrow_mut().update(|cx| {
+            cx.update_window(w1.id, |window, cx| window.set_active(true, cx));
+        });
+        app.borrow_mut().update(|cx| cx.dispatch_action(&Ping));
+        assert_eq!(first_hits.get(), 1, "active window must receive the action");
+        assert_eq!(second_hits.get(), 0);
     }
 }

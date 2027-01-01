@@ -64,10 +64,17 @@ pub(crate) enum Op {
 /// A window on screen.
 struct Live {
     window: coffee::WindowId,
+    view: usize,
     root: coffee::Entity<Root>,
     /// The text field Coffee was last told to focus.
     field: Option<String>,
     spoken: HashMap<String, String>,
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        a11y::window_closed(self.view as *const AnyObject);
+    }
 }
 
 struct Backend {
@@ -92,7 +99,17 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 
 /// Run `f` on a window after an event from Coffee.
 fn dispatch(window: u64, cx: &mut Cx, f: impl FnOnce(&mut Window, &mut App)) {
-    with_app(|app| app.update_window(window, f));
+    let bounds = with_backend(|b| b.windows.get(&window).map(|l| l.window))
+        .flatten()
+        .map(|live| bounds_of(cx.window_frame(live)));
+    with_app(|app| {
+        app.update_window(window, |w, app| {
+            if let Some(bounds) = bounds {
+                w.bounds = bounds;
+            }
+            f(w, app);
+        })
+    });
     settle(cx, Some(window));
 }
 
@@ -431,7 +448,8 @@ impl Application {
         });
         cx.on_quit(&host, |_: &mut Host, cx| {
             sync_bounds(cx);
-            with_app(App::quitting);
+            let futures = with_app(App::start_quit).unwrap_or_default();
+            App::poll_quit_futures(futures);
         });
     }
 }
@@ -490,6 +508,7 @@ fn open_window(id: u64, options: WindowOptions, cx: &mut Cx) {
         drawn: 0,
     });
     let opened = cx.window(window, root);
+    let view = cx.ns_view(opened) as usize;
     // Coffee makes its view's class with the first window.
     a11y::install();
     with_backend(|backend| {
@@ -497,6 +516,7 @@ fn open_window(id: u64, options: WindowOptions, cx: &mut Cx) {
             id,
             Live {
                 window: opened,
+                view,
                 root,
                 field: None,
                 spoken: HashMap::new(),
@@ -545,6 +565,9 @@ impl Root {
     /// things were laid out and scrolled to.
     fn sync(&self, cx: &mut Cx) {
         let view = cx.window_size();
+        let frame_bounds = with_backend(|b| b.windows.get(&self.window).map(|l| l.window))
+            .flatten()
+            .map(|live| bounds_of(cx.window_frame(live)));
         let appearance = if cx.is_dark() {
             WindowAppearance::Dark
         } else {
@@ -574,6 +597,11 @@ impl Root {
         with_app(|app| {
             let changed = std::mem::replace(&mut app.appearance, appearance) != appearance;
             app.update_window(self.window, |w, app| {
+                w.press_focused = false;
+                w.press_claimed = false;
+                if let Some(bounds) = frame_bounds {
+                    w.bounds = bounds;
+                }
                 let viewport = size(px(view.w), px(view.h));
                 if std::mem::replace(&mut w.viewport, viewport) != viewport {
                     w.refresh();
@@ -846,8 +874,18 @@ impl Draw<'_> {
                 }
             });
         // Coffee dims the field's own colour for a placeholder. The app names
-        // one, so it is drawn on top.
-        coffee::stack().w_full().child(input).child(placeholder)
+        // one, so it is drawn on top. Claim the press so an outer focusable
+        // container does not steal focus back and blur this field.
+        coffee::stack()
+            .w_full()
+            .on_press(move |_: &mut Root, _: &Event, cx: &mut Cx| {
+                dispatch(window, cx, |w, _| {
+                    w.last_input_was_key = false;
+                    claim_press(window, w, true);
+                });
+            })
+            .child(input)
+            .child(placeholder)
     }
 
     fn container(&self, built: &Built, flow: Flow) -> coffee::Node {
@@ -927,7 +965,9 @@ impl Draw<'_> {
         let (left, right) = (pick(MouseButton::Left), pick(MouseButton::Right));
         let is_field = matches!(built.kind, Kind::Field(_));
         let focus = built.focus.clone().filter(|_| !is_field);
-        if !left.is_empty() || focus.is_some() {
+        let interactive =
+            !left.is_empty() || focus.is_some() || !built.clicks.is_empty() || built.drag.is_some();
+        if interactive {
             node = node.on_press(move |_: &mut Root, e: &Event, cx: &mut Cx| {
                 let event = mouse_down(e, MouseButton::Left);
                 dispatch(window, cx, |w, app| {
@@ -937,14 +977,10 @@ impl Draw<'_> {
                     }
                     // The innermost element takes the keyboard. Coffee tells
                     // the ones around it too, in this same turn.
-                    if let Some(focus) = focus.as_ref().filter(|_| !w.press_focused) {
-                        w.press_focused = true;
+                    let takes_focus = focus.is_some() && !w.press_focused;
+                    claim_press(window, w, takes_focus);
+                    if let Some(focus) = focus.as_ref().filter(|_| takes_focus) {
                         w.focus(focus, app);
-                        coffee::post(move |_| {
-                            with_app(|app| {
-                                app.update_window(window, |w, _| w.press_focused = false)
-                            });
-                        });
                     }
                 });
             });
@@ -996,7 +1032,11 @@ impl Draw<'_> {
                 .titlebar_drag()
                 .on_press(move |_: &mut Root, e: &Event, cx: &mut Cx| {
                     if e.clicks == 2 {
-                        dispatch(window, cx, |window, _| window.zoom_window());
+                        dispatch(window, cx, |window, _| {
+                            if !window.press_claimed {
+                                window.zoom_window();
+                            }
+                        });
                     }
                 });
         }
@@ -1022,6 +1062,24 @@ fn reacts(built: &Built) -> bool {
         || !built.clicks.is_empty()
         || !built.presses.is_empty()
         || !built.hovers.is_empty()
+}
+
+fn claim_press(window: u64, w: &mut Window, focus: bool) {
+    let was_claimed = w.press_claimed || w.press_focused;
+    w.press_claimed = true;
+    if focus {
+        w.press_focused = true;
+    }
+    if !was_claimed {
+        coffee::on_main(move |_| {
+            with_app(|app| {
+                app.update_window(window, |w, _| {
+                    w.press_focused = false;
+                    w.press_claimed = false;
+                })
+            });
+        });
+    }
 }
 
 fn set_live_field(window: u64, field: Option<String>) {
@@ -1318,6 +1376,7 @@ fn more_shadows(style: &Style) -> Vec<coffee::Node> {
 // ---------------------------------------------------------------------------
 
 fn run_menu_action(action: &dyn Action, cx: &mut Cx) {
+    sync_bounds(cx);
     with_app(|app| app.dispatch_action(action));
     settle(cx, None);
 }

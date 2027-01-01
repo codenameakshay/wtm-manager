@@ -317,6 +317,8 @@ pub struct Window {
     pub(crate) last_input_was_key: bool,
     /// A press already gave its element the keyboard.
     pub(crate) press_focused: bool,
+    /// An interactive child already took this press.
+    pub(crate) press_claimed: bool,
     /// What elements keep between frames, by their id.
     pub(crate) element_state: HashMap<String, Box<dyn Any>>,
     /// The [`group`](crate::InteractiveElement::group) under the pointer.
@@ -359,6 +361,7 @@ impl Window {
             pending_click: None,
             last_input_was_key: false,
             press_focused: false,
+            press_claimed: false,
             element_state: HashMap::new(),
             hovered_group: None,
             files_over: false,
@@ -402,11 +405,11 @@ impl Window {
             .focused
             .is_some_and(|id| self.frame.focus_node(id).is_some());
 
+        self.dirty = false;
         let frame = Builder::build(root, self, cx);
         self.frame = frame;
         self.frames += 1;
         self.frame.focused = self.focus_id();
-        self.dirty = false;
         self.drawn_active = self.active;
         let live = &self.frame.live_ids;
         self.element_state.retain(|id, _| live.contains(id));

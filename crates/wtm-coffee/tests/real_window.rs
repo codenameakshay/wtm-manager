@@ -25,9 +25,96 @@ mod mac {
         Role, ScrollHandle, UniformListScrollHandle, Window, WindowBounds, WindowOptions,
     };
 
-    actions!(test, [Find, Accept]);
+    actions!(test, [Find, Accept, OpenMenu, ReadBounds, FocusBare]);
 
     type Log = Rc<RefCell<Vec<String>>>;
+
+    struct EdgeCases {
+        log: Log,
+        outer: FocusHandle,
+        bare_field: FocusHandle,
+        bare_text: String,
+        menu: bool,
+    }
+
+    impl Render for EdgeCases {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("edge-root")
+                .size_full()
+                .flex()
+                .flex_col()
+                .track_focus(&self.outer)
+                .on_action(cx.listener(|this, _: &OpenMenu, _, cx| {
+                    this.menu = true;
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|this, _: &ReadBounds, window, _| {
+                    let b = window.window_bounds().get_bounds();
+                    this.log.borrow_mut().push(format!(
+                        "bounds {} {} {} {}",
+                        f32::from(b.origin.x).round(),
+                        f32::from(b.origin.y).round(),
+                        f32::from(b.size.width).round(),
+                        f32::from(b.size.height).round(),
+                    ));
+                }))
+                .on_action(cx.listener(|this, _: &FocusBare, window, cx| {
+                    window.focus(&this.bare_field.clone(), cx);
+                }))
+                // 0..40: titlebar drag area with a button inside it.
+                .child(
+                    div()
+                        .id("titlebar")
+                        .window_drag_area()
+                        .h(px(40.0))
+                        .flex()
+                        .flex_none()
+                        .child(
+                            div()
+                                .id("tb-btn")
+                                .w(px(40.0))
+                                .h(px(40.0))
+                                .on_click(cx.listener(|this, _, _, _| {
+                                    this.log.borrow_mut().push("tb-btn".into());
+                                })),
+                        ),
+                )
+                // 40..70: a bare text_field directly inside a focusable parent.
+                .child(
+                    div()
+                        .id("bare-box")
+                        .h(px(30.0))
+                        .flex_none()
+                        .child(text_field(
+                            &self.bare_field,
+                            self.bare_text.clone(),
+                            cx.listener(|this, text: &str, _, cx| {
+                                this.bare_text = text.to_string();
+                                this.log.borrow_mut().push(format!("bare {text}"));
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .when(self.menu, |this| {
+                    let menu = div()
+                        .id("edge-menu")
+                        .role(Role::Menu)
+                        .aria_label("EdgeMenu")
+                        .occlude()
+                        .w(px(120.0))
+                        .h(px(80.0));
+                    this.child(deferred(
+                        div().absolute().inset_0().child(
+                            anchored()
+                                .position(point(px(395.0), px(20.0)))
+                                .snap_to_window_with_margin(px(8.0))
+                                .child(menu),
+                        ),
+                    ))
+                })
+        }
+    }
 
     struct Demo {
         log: Log,
@@ -271,6 +358,64 @@ mod mac {
         let before = d.frames_drawn();
         d.settle();
         assert_eq!(d.frames_drawn(), before, "an idle window draws no frames");
+        drop(d);
+
+        // Second window: no scroll containers, no animations.
+        let edge_window = cx.windows()[1];
+        cx.activate_window(edge_window);
+        let mut d2 = cx.driver(edge_window);
+        d2.settle();
+
+        // An anchored menu snaps into view even without scroll containers.
+        d2.key("cmd-o");
+        let edge_menu = line(&mut d2, "label \"EdgeMenu\"");
+        assert!(
+            edge_menu.contains("120×80 at (272, 20)"),
+            "anchored menu must snap without scroll containers: {edge_menu}"
+        );
+
+        // Window bounds reflect moves and resizes before key actions (such as Cmd+W).
+        drop(d2);
+        cx.set_window_frame(edge_window, coffee::Rect::new(50.0, 60.0, 480.0, 360.0));
+        let mut d2 = cx.driver(edge_window);
+        d2.key("cmd-g");
+        assert_eq!(
+            take(),
+            ["bounds 50 60 480 360"],
+            "window_bounds must match the moved/resized window frame"
+        );
+
+        // Double-clicking a button inside a window_drag_area does not zoom,
+        // while double-clicking empty titlebar space still zooms.
+        let frame_before_dblclick = d2.cx().window_frame(edge_window);
+        d2.double_click(20.0, 20.0);
+        let frame_after_btn_dblclick = d2.cx().window_frame(edge_window);
+        assert_eq!(
+            (frame_after_btn_dblclick.w, frame_after_btn_dblclick.h),
+            (frame_before_dblclick.w, frame_before_dblclick.h),
+            "double-clicking a titlebar button must not zoom the window"
+        );
+        d2.double_click(200.0, 20.0);
+        let frame_after_bar_dblclick = d2.cx().window_frame(edge_window);
+        assert_ne!(
+            (frame_after_bar_dblclick.w, frame_after_bar_dblclick.h),
+            (frame_before_dblclick.w, frame_before_dblclick.h),
+            "double-clicking empty titlebar space must still zoom the window"
+        );
+        take();
+
+        // Clicking inside an already-focused bare text_field keeps focus.
+        d2.key("cmd-b");
+        d2.type_text("a");
+        assert_eq!(take(), ["bare a"]);
+        d2.click(100.0, 55.0);
+        d2.type_text("b");
+        assert_eq!(
+            take(),
+            ["bare ab"],
+            "clicking inside a focused text_field must not blur it"
+        );
+
         println!("real_window: ok");
     }
 
@@ -281,6 +426,9 @@ mod mac {
             cx.bind_keys([
                 KeyBinding::new("cmd-f", Find, None),
                 KeyBinding::new("enter", Accept, Some("Field")),
+                KeyBinding::new("cmd-o", OpenMenu, None),
+                KeyBinding::new("cmd-g", ReadBounds, None),
+                KeyBinding::new("cmd-b", FocusBare, None),
             ]);
             let bounds = Bounds {
                 origin: point(px(0.0), px(0.0)),
@@ -290,7 +438,8 @@ mod mac {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             };
-            cx.open_window(options, move |_, cx| {
+            let edge_log = log.clone();
+            cx.open_window(options.clone(), move |_, cx| {
                 cx.new(|cx| Demo {
                     log,
                     list_focus: cx.focus_handle(),
@@ -299,6 +448,18 @@ mod mac {
                     outer: ScrollHandle::new(),
                     inner: ScrollHandle::new(),
                     rows: UniformListScrollHandle::new(),
+                    menu: false,
+                })
+            })
+            .detach();
+            cx.open_window(options, move |window, cx| {
+                let outer = cx.focus_handle();
+                window.focus(&outer, cx);
+                cx.new(|cx| EdgeCases {
+                    log: edge_log,
+                    outer,
+                    bare_field: cx.focus_handle(),
+                    bare_text: String::new(),
                     menu: false,
                 })
             })

@@ -136,6 +136,13 @@ impl Render for TextInput {
             .aria_placeholder(self.placeholder.clone())
             .key_context("TextInput")
             .track_focus(&self.focus_handle)
+            // Coffee handles Edit menu commands directly when enabled; absorb
+            // them here too so an unavailable shortcut (like Cmd+C with no
+            // selection) never falls through to outer WtmApp bindings.
+            .on_action(|_: &Cut, _, _| {})
+            .on_action(|_: &Copy, _, _| {})
+            .on_action(|_: &Paste, _, _| {})
+            .on_action(|_: &SelectAll, _, _| {})
             .on_action(cx.listener(Self::submit))
             .on_action(cx.listener(Self::cancel))
             .w_full()
@@ -169,5 +176,66 @@ impl Render for TextInput {
 impl Focusable for TextInput {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use super::*;
+    use gpui::{Entity, KeyBinding};
+
+    actions!(text_input_coffee_test, [OuterCopy]);
+
+    struct Harness {
+        input: Entity<TextInput>,
+        outer_copied: Rc<Cell<usize>>,
+    }
+
+    impl Render for Harness {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let copied = self.outer_copied.clone();
+            div()
+                .key_context("WtmApp")
+                .on_action(cx.listener(move |_, _: &OuterCopy, _, _| {
+                    copied.set(copied.get() + 1);
+                }))
+                .child(self.input.clone())
+        }
+    }
+
+    #[gpui::test]
+    fn edit_shortcuts_in_focused_text_input_do_not_leak_to_parent(cx: &mut gpui::TestAppContext) {
+        let outer_copied = Rc::new(Cell::new(0));
+        cx.update(|cx| {
+            crate::theme::init(cx);
+            cx.bind_keys([
+                KeyBinding::new("cmd-c", OuterCopy, Some("WtmApp")),
+                KeyBinding::new("cmd-x", Cut, Some("TextInput")),
+                KeyBinding::new("cmd-c", Copy, Some("TextInput")),
+                KeyBinding::new("cmd-v", Paste, Some("TextInput")),
+                KeyBinding::new("cmd-a", SelectAll, Some("TextInput")),
+            ]);
+        });
+        let (view, cx) = cx.add_window_view({
+            let outer_copied = outer_copied.clone();
+            move |window, cx| {
+                let input = cx.new(|cx| TextInput::new("Filter", "Filter...", window, cx));
+                window.focus(&input.focus_handle(cx), cx);
+                Harness {
+                    input,
+                    outer_copied,
+                }
+            }
+        });
+        let _ = view;
+        cx.simulate_keystrokes("cmd-c");
+        assert_eq!(
+            outer_copied.get(),
+            0,
+            "cmd-c inside a focused TextInput must not fall through to WtmApp"
+        );
     }
 }

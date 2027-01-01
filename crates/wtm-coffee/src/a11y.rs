@@ -194,9 +194,14 @@ pub(crate) fn is_screen_reader_running() -> bool {
 // Keyboard focus
 // ---------------------------------------------------------------------------
 
+struct TrackedFocus {
+    id: String,
+    notified: bool,
+}
+
 thread_local! {
-    /// The id of the element to report as focused, unless a text field is.
-    static FOCUSED: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Per-view id of the element to report as focused, unless a text field is.
+    static FOCUSED: RefCell<HashMap<usize, TrackedFocus>> = RefCell::default();
     static COFFEE_ANSWER: Cell<Option<Imp>> = const { Cell::new(None) };
 }
 
@@ -219,7 +224,8 @@ unsafe fn find(element: &AnyObject, id: &str) -> Option<Retained<AnyObject>> {
 }
 
 unsafe extern "C-unwind" fn focused_element(view: &AnyObject, name: Sel) -> *mut AnyObject {
-    let id = FOCUSED.with_borrow(Clone::clone);
+    let key = std::ptr::from_ref(view) as usize;
+    let id = FOCUSED.with_borrow(|map| map.get(&key).map(|entry| entry.id.clone()));
     if let Some(found) = id.and_then(|id| find(view, &id)) {
         return Retained::autorelease_return(found);
     }
@@ -249,6 +255,14 @@ pub(crate) fn install() {
     }
 }
 
+/// Forget the focus tracked for a closed view so a reopened window at the same
+/// address starts fresh.
+pub(crate) fn window_closed(view: *const AnyObject) {
+    if !view.is_null() {
+        FOCUSED.with_borrow_mut(|map| map.remove(&(view as usize)));
+    }
+}
+
 /// Say that the element with identifier `id` has the keyboard, or that Coffee
 /// knows better.
 ///
@@ -256,27 +270,55 @@ pub(crate) fn install() {
 ///
 /// `view` is Coffee's live view, on the main thread.
 pub(crate) unsafe fn focus_moved(view: *const AnyObject, id: Option<&str>) {
-    let before = FOCUSED.replace(id.map(str::to_string));
-    if before.as_deref() == id {
+    let Some(view_ref) = view.as_ref() else {
+        return;
+    };
+    let key = view as usize;
+    let before = FOCUSED.with_borrow(|map| {
+        map.get(&key)
+            .map(|entry| (entry.id.clone(), entry.notified))
+    });
+    if before.as_ref().map(|(before, _)| before.as_str()) == id
+        && (id.is_none() || before.as_ref().is_some_and(|(_, notified)| *notified))
+    {
         return;
     }
-    let Some(view) = view.as_ref() else { return };
     let mark = |id: &str, on: bool| {
-        let element = find(view, id)?;
+        let element = find(view_ref, id)?;
         let can: bool = msg_send![&*element, respondsToSelector: sel!(setAccessibilityFocused:)];
         if can {
             let _: () = msg_send![&*element, setAccessibilityFocused: on];
         }
         Some(element)
     };
-    if let Some(before) = before {
-        mark(&before, false);
+    if let Some((before_id, _)) = before {
+        if Some(before_id.as_str()) != id {
+            mark(&before_id, false);
+        }
     }
-    if let Some(element) = id.and_then(|id| mark(id, true)) {
-        NSAccessibilityPostNotification(
-            &*element,
-            NSAccessibilityFocusedUIElementChangedNotification,
-        );
+    match id {
+        Some(target) => {
+            let element = mark(target, true);
+            let notified = element.is_some();
+            if let Some(element) = element {
+                NSAccessibilityPostNotification(
+                    &*element,
+                    NSAccessibilityFocusedUIElementChangedNotification,
+                );
+            }
+            FOCUSED.with_borrow_mut(|map| {
+                map.insert(
+                    key,
+                    TrackedFocus {
+                        id: target.to_string(),
+                        notified,
+                    },
+                );
+            });
+        }
+        None => {
+            FOCUSED.with_borrow_mut(|map| map.remove(&key));
+        }
     }
 }
 
@@ -388,5 +430,74 @@ mod tests {
             say(false, "2 worktrees").is_empty(),
             "said before the dialog"
         );
+    }
+
+    #[test]
+    fn focus_moved_is_per_view_and_retries_when_element_appears_later() {
+        unsafe fn make_element(id: &str) -> Retained<AnyObject> {
+            let el: *mut AnyObject = msg_send![class!(NSAccessibilityElement), alloc];
+            let el: Retained<AnyObject> =
+                Retained::from_raw(msg_send![el, init]).expect("NSAccessibilityElement");
+            let ident = NSString::from_str(id);
+            let _: () = msg_send![&*el, setAccessibilityIdentifier: &*ident];
+            el
+        }
+
+        unsafe fn set_children(parent: &AnyObject, children: &[&AnyObject]) {
+            let ptrs: Vec<*const AnyObject> =
+                children.iter().map(|c| std::ptr::from_ref(*c)).collect();
+            let array: Retained<AnyObject> = msg_send![
+                class!(NSArray),
+                arrayWithObjects: ptrs.as_ptr(),
+                count: ptrs.len(),
+            ];
+            let _: () = msg_send![parent, setAccessibilityChildren: &*array];
+        }
+
+        unsafe fn is_focused(el: &AnyObject) -> bool {
+            msg_send![el, isAccessibilityFocused]
+        }
+
+        unsafe {
+            let view1 = make_element("view1");
+            let child1 = make_element("same-id");
+            set_children(&view1, &[&child1]);
+
+            let view2 = make_element("view2");
+            let child2 = make_element("same-id");
+            set_children(&view2, &[&child2]);
+
+            // Focus same-id in view1, then in view2 (reopened or second window).
+            focus_moved(&*view1, Some("same-id"));
+            assert!(is_focused(&child1));
+            focus_moved(&*view2, Some("same-id"));
+            assert!(
+                is_focused(&child2),
+                "a second or reopened view must still focus its own element with the same id"
+            );
+
+            // Focus an id before its element exists in the view, then after it appears.
+            focus_moved(&*view1, Some("late-id"));
+            let late = make_element("late-id");
+            set_children(&view1, &[&child1, &late]);
+            focus_moved(&*view1, Some("late-id"));
+            assert!(
+                is_focused(&late),
+                "focus_moved must retry once the element appears in the view"
+            );
+
+            // Closing a view forgets its tracked focus so a new element with
+            // the same id is focused again after reopen.
+            window_closed(&*view1);
+            let reopened = make_element("late-id");
+            set_children(&view1, &[&reopened]);
+            focus_moved(&*view1, Some("late-id"));
+            assert!(
+                is_focused(&reopened),
+                "window_closed must clear tracked focus for a view"
+            );
+            window_closed(&*view1);
+            window_closed(&*view2);
+        }
     }
 }

@@ -8,7 +8,7 @@
 use std::any::{Any, TypeId};
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 #[cfg(any(test, feature = "test-support"))]
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::marker::PhantomData;
@@ -287,6 +287,7 @@ pub(crate) struct Builder {
     a11y_parent: Option<usize>,
     text: TextStyle,
     deferred: Vec<(usize, Built)>,
+    anon_ids: HashMap<String, usize>,
 }
 
 impl Builder {
@@ -298,6 +299,7 @@ impl Builder {
             a11y_parent: None,
             text: TextStyle::default(),
             deferred: Vec::new(),
+            anon_ids: HashMap::new(),
         };
         let root = root.into_any_element();
         let mut root = root.0.build(&mut builder, window, cx);
@@ -310,6 +312,19 @@ impl Builder {
 
     fn child_id(&self, id: &ElementId) -> String {
         format!("{}/{id}", self.path)
+    }
+
+    /// A generated id that stays unique among siblings under the same path.
+    fn next_id(&mut self, kind: &str) -> String {
+        let base = format!("{}/{kind}", self.path);
+        let count = self.anon_ids.entry(base.clone()).or_insert(0);
+        let index = *count;
+        *count += 1;
+        if index == 0 {
+            base
+        } else {
+            format!("{base}-{index}")
+        }
     }
 
     fn enter<R>(&mut self, id: String, f: impl FnOnce(&mut Self) -> R) -> R {
@@ -1052,7 +1067,7 @@ impl Interactivity {
 
         if self.drag_move.is_some() && id.is_none() {
             // Its place is looked up by id while something is dragged.
-            id = Some(format!("{}/follows-drag-{}", b.path, b.frame.scrolls.len()));
+            id = Some(b.next_id("follows-drag"));
         }
 
         Built {
@@ -1227,7 +1242,7 @@ impl TextField {
 
 impl Build for TextField {
     fn build(self: Box<Self>, b: &mut Builder, _: &mut Window, _: &mut App) -> Built {
-        let id = format!("{}/field", b.path);
+        let id = format!("{}/field-{}", b.path, self.focus.id());
         let field = Rc::new(self.field);
         b.frame.live_ids.insert(id.clone());
         b.frame
@@ -1598,7 +1613,7 @@ fn snap(at: f32, length: f32, window: f32, margin: f32) -> f32 {
 
 impl Build for Anchored {
     fn build(mut self: Box<Self>, b: &mut Builder, window: &mut Window, cx: &mut App) -> Built {
-        let id = format!("{}/anchored", b.path);
+        let id = b.next_id("anchored");
         let mut built = Built::new(Kind::Box, b.text.clone());
         if let Some(child) = self.child.take() {
             built.children.push(child.0.build(b, window, cx));
@@ -1792,5 +1807,44 @@ mod tests {
         assert_eq!(still.progress(Duration::ZERO), (1.0, false));
         let again = Animation::new(Duration::from_millis(100)).repeat();
         assert!(again.progress(Duration::from_millis(250)).1);
+    }
+
+    #[test]
+    fn generated_ids_do_not_collide_for_siblings() {
+        use crate::app::AppContext as _;
+        struct DragTag;
+        struct Siblings {
+            f1: FocusHandle,
+            f2: FocusHandle,
+        }
+        impl Render for Siblings {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .child(div().on_drag_move(|_: &DragMoveEvent<DragTag>, _, _| {}))
+                    .child(div().on_drag_move(|_: &DragMoveEvent<DragTag>, _, _| {}))
+                    .child(text_field(&self.f1, "", |_, _, _| {}))
+                    .child(text_field(&self.f2, "", |_, _, _| {}))
+                    .child(anchored().child(div()))
+                    .child(anchored().child(div()))
+            }
+        }
+
+        let app = App::new(Rc::new(()), true);
+        let handle = app
+            .borrow_mut()
+            .open_window_now(crate::WindowOptions::default(), |_, cx| {
+                let (f1, f2) = (cx.focus_handle(), cx.focus_handle());
+                cx.new(|_| Siblings { f1, f2 })
+            });
+        let app_ref = app.borrow();
+        let window = app_ref.windows.get(&handle.id).unwrap().as_ref().unwrap();
+        let root = window.frame.root.as_ref().unwrap();
+        let ids: Vec<&str> = root
+            .children
+            .iter()
+            .map(|c| c.id.as_deref().expect("generated id"))
+            .collect();
+        let unique: HashSet<&str> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), ids.len(), "sibling ids collided: {ids:?}");
     }
 }

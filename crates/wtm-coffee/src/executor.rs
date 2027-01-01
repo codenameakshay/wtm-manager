@@ -199,8 +199,8 @@ pub(crate) struct Queue {
     tasks: RefCell<HashMap<u64, LocalFuture>>,
     ready: Arc<Ready>,
     next_id: Cell<u64>,
-    /// The task being polled, which can drop its own handle.
-    running: Cell<Option<u64>>,
+    /// Tasks currently being polled (a stack, in case `tick` is re-entered).
+    running: RefCell<Vec<u64>>,
     cancelled: RefCell<HashSet<u64>>,
     test: Option<TestClock>,
 }
@@ -214,7 +214,7 @@ impl Queue {
                 live: !test,
             }),
             next_id: Cell::new(0),
-            running: Cell::new(None),
+            running: RefCell::default(),
             cancelled: RefCell::default(),
             test: test.then(|| TestClock {
                 start: Instant::now(),
@@ -246,7 +246,7 @@ impl Queue {
     }
 
     fn cancel(&self, id: u64) {
-        if self.running.get() == Some(id) {
+        if self.running.borrow().contains(&id) {
             self.cancelled.borrow_mut().insert(id);
         }
         // Dropped outside the borrow: the future may own other tasks.
@@ -263,13 +263,13 @@ impl Queue {
             let Some(mut task) = self.tasks.borrow_mut().remove(&id) else {
                 continue;
             };
-            let before = self.running.replace(Some(id));
+            self.running.borrow_mut().push(id);
             let waker = self.waker(id);
             let pending = task
                 .as_mut()
                 .poll(&mut Context::from_waker(&waker))
                 .is_pending();
-            self.running.set(before);
+            self.running.borrow_mut().pop();
             let cancelled = self.cancelled.borrow_mut().remove(&id);
             if pending && !cancelled {
                 self.tasks.borrow_mut().insert(id, task);
@@ -383,18 +383,24 @@ impl BackgroundTask {
         extern "C" fn poll(context: *mut c_void) {
             // SAFETY: the pointer `schedule` made, given to this call alone.
             let task = unsafe { Arc::from_raw(context.cast::<BackgroundTask>()) };
-            let mut future = lock(&task.future);
-            if task.cancelled.load(Ordering::Acquire) {
-                *future = None;
-                return;
-            }
-            let waker = Waker::from(task.clone());
-            let finished = future
-                .as_mut()
-                .is_some_and(|f| f.as_mut().poll(&mut Context::from_waker(&waker)).is_ready());
-            if finished {
-                *future = None;
-            }
+            let dropped = {
+                let mut future = lock(&task.future);
+                if task.cancelled.load(Ordering::Acquire) {
+                    future.take()
+                } else {
+                    let waker = Waker::from(task.clone());
+                    let finished = future.as_mut().is_some_and(|f| {
+                        f.as_mut().poll(&mut Context::from_waker(&waker)).is_ready()
+                    });
+                    if finished || task.cancelled.load(Ordering::Acquire) {
+                        future.take()
+                    } else {
+                        None
+                    }
+                }
+            };
+            // Drop outside the mutex in case the future owns other tasks.
+            drop(dropped);
         }
         // SAFETY: `poll` takes back the reference passed as its context.
         unsafe { dispatch_async_f(global_queue(), Arc::into_raw(self).cast_mut().cast(), poll) }
@@ -403,15 +409,16 @@ impl BackgroundTask {
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
         // While it runs, the thread that runs it drops the future.
-        if let Ok(mut future) = self.future.try_lock() {
-            *future = None;
-        }
+        let dropped = self.future.try_lock().ok().and_then(|mut f| f.take());
+        drop(dropped);
     }
 }
 
 impl Wake for BackgroundTask {
     fn wake(self: Arc<Self>) {
-        self.schedule();
+        if !self.cancelled.load(Ordering::Acquire) {
+            self.schedule();
+        }
     }
 }
 
@@ -578,5 +585,90 @@ mod tests {
             .detach();
         let there = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_ne!(here, there);
+    }
+
+    #[test]
+    fn cancelling_a_running_background_task_drops_its_future() {
+        struct PendingOnce {
+            entered: Option<std::sync::mpsc::Sender<()>>,
+            release: std::sync::mpsc::Receiver<()>,
+            waker: Arc<Mutex<Option<Waker>>>,
+            dropped: Arc<AtomicBool>,
+        }
+        impl Future for PendingOnce {
+            type Output = ();
+            fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+                *lock(&self.waker) = Some(cx.waker().clone());
+                if let Some(entered) = self.entered.take() {
+                    let _ = entered.send(());
+                    let _ = self.release.recv();
+                }
+                Poll::Pending
+            }
+        }
+        impl Drop for PendingOnce {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+
+        let background = ForegroundExecutor::new(false).background();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let held_waker = Arc::new(Mutex::new(None));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let task = background.spawn(PendingOnce {
+            entered: Some(entered_tx),
+            release: release_rx,
+            waker: held_waker.clone(),
+            dropped: dropped.clone(),
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Cancel while the background thread holds the future mutex.
+        drop(task);
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while !dropped.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let was_dropped = dropped.load(Ordering::Acquire);
+        drop(held_waker);
+        assert!(
+            was_dropped,
+            "future must be dropped when cancelled during poll, even while a waker lives"
+        );
+    }
+
+    #[test]
+    fn cancelling_an_outer_task_during_reentrant_tick_stops_it() {
+        let (foreground, background) = executors();
+        let ran = Rc::new(Cell::new(0));
+        let outer: Rc<RefCell<Option<Task<()>>>> = Rc::default();
+        let task = foreground.spawn({
+            let (ran, outer, foreground, background) = (
+                ran.clone(),
+                outer.clone(),
+                foreground.clone(),
+                background.clone(),
+            );
+            async move {
+                ran.set(1);
+                let inner = foreground.spawn({
+                    let outer = outer.clone();
+                    async move {
+                        outer.borrow_mut().take();
+                    }
+                });
+                // Re-entrantly poll the inner task, which cancels this outer task.
+                assert!(foreground.0.tick());
+                inner.detach();
+                background.timer(Duration::from_secs(1)).await;
+                ran.set(2);
+            }
+        });
+        *outer.borrow_mut() = Some(task);
+        background.advance_clock(Duration::from_secs(5));
+        assert_eq!(ran.get(), 1, "outer task must stay cancelled");
+        assert!(foreground.0.tasks.borrow().is_empty());
     }
 }
