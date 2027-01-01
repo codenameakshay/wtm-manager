@@ -118,8 +118,26 @@ pub(crate) fn run_tasks(cx: &mut Cx) {
     let app = with_backend(|backend| backend.app.clone());
     let Some(app) = app else { return };
     let foreground = app.borrow().foreground();
-    foreground.0.run_turn();
+    if foreground.0.run_turn() {
+        settle(cx, None);
+    }
+}
+
+/// Run foreground tasks that are already ready (such as `open_window` from
+/// `start`) and settle what they ask for, capped so a self-waking task cannot
+/// stall startup.
+fn drain_tasks(cx: &mut Cx) {
+    const MAX_TURNS: usize = 16;
+    let app = with_backend(|backend| backend.app.clone());
+    let Some(app) = app else { return };
+    let foreground = app.borrow().foreground();
     settle(cx, None);
+    for _ in 0..MAX_TURNS {
+        if !foreground.0.run_turn() {
+            break;
+        }
+        settle(cx, None);
+    }
 }
 
 /// Do what the app asked for. `rendering` is the window Coffee will draw
@@ -357,7 +375,10 @@ impl Host {
                 app.appearance = system_appearance();
                 start(app);
             });
-            settle(cx, None);
+            // Run ready startup tasks (such as `open_window`) now so windows
+            // exist before `on_launched` returns, instead of racing the main
+            // queue against `coffee::run_test`'s run-loop timer.
+            drain_tasks(cx);
         }
     }
 }
@@ -384,7 +405,8 @@ impl Application {
     }
 
     /// The system asks the app to open files or folders, as `file://` URLs.
-    /// Those the app was started for come before `run`'s callback.
+    /// Those the app was started for come before `run`'s callback if they
+    /// arrive during the launch wait, or after it if they arrive later.
     pub fn on_open_urls(&self, f: impl FnMut(Vec<String>) + 'static) -> &Self {
         *self.open_urls.borrow_mut() = Some(Box::new(f));
         self

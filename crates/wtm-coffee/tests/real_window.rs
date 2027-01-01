@@ -301,6 +301,11 @@ mod mac {
     }
 
     fn scenario(cx: &mut Cx, log: Log) {
+        assert_eq!(
+            cx.windows().len(),
+            3,
+            "all windows opened during start must exist before scenario runs"
+        );
         let window = cx.windows()[0];
         cx.activate_window(window);
         let mut d = cx.driver(window);
@@ -452,7 +457,7 @@ mod mac {
                 })
             })
             .detach();
-            cx.open_window(options, move |window, cx| {
+            cx.open_window(options.clone(), move |window, cx| {
                 let outer = cx.focus_handle();
                 window.focus(&outer, cx);
                 cx.new(|cx| EdgeCases {
@@ -462,6 +467,12 @@ mod mac {
                     bare_text: String::new(),
                     menu: false,
                 })
+            })
+            .detach();
+            // A window opened from a startup task (taking a second foreground
+            // turn) must also exist before `scenario` runs.
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.open_window(options, |_, cx| cx.new(|_| Ghost)).detach());
             })
             .detach();
         };

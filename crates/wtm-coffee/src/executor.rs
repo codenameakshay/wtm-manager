@@ -284,17 +284,21 @@ impl Queue {
     }
 
     /// Run what is ready now. What those tasks wake waits for the next turn,
-    /// so a busy task cannot keep the window from drawing.
-    pub fn run_turn(&self) {
+    /// so a busy task cannot keep the window from drawing. Returns whether any
+    /// task ran.
+    pub fn run_turn(&self) -> bool {
         let ready = lock(&self.ready.ids).len();
+        let mut ran = false;
         for _ in 0..ready {
             if !self.tick() {
-                return;
+                break;
             }
+            ran = true;
         }
         if !lock(&self.ready.ids).is_empty() {
             coffee::post(crate::backend::run_tasks);
         }
+        ran
     }
 
     #[cfg(any(test, feature = "test-support"))]
