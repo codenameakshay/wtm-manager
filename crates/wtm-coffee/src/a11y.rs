@@ -83,18 +83,41 @@ pub(crate) fn describe(mut to: coffee::Node, node: &Node, id: &str) -> coffee::N
 // Announcements
 // ---------------------------------------------------------------------------
 
+/// Elements a screen reader skips, because they or something around them is
+/// hidden.
+fn hidden(frame: &Frame) -> Vec<bool> {
+    let mut hidden = vec![false; frame.a11y.len()];
+    // An element comes after the one it is in.
+    for (index, entry) in frame.a11y.iter().enumerate() {
+        hidden[index] |= entry.node.is_hidden();
+        if hidden[index] {
+            for child in &entry.children {
+                hidden[*child] = true;
+            }
+        }
+    }
+    hidden
+}
+
 /// Text a screen reader should say now: live elements that are new or say
-/// something else than before.
+/// something else than before. What changes behind a dialog is said when the
+/// dialog closes.
 pub(crate) fn announcements(
     frame: &Frame,
     spoken: &mut HashMap<String, String>,
 ) -> Vec<(String, bool)> {
     let mut now = HashMap::new();
     let mut say = Vec::new();
-    for entry in &frame.a11y {
+    for (entry, hidden) in frame.a11y.iter().zip(hidden(frame)) {
         let Some(live) = entry.node.live().filter(|live| *live != Live::Off) else {
             continue;
         };
+        if hidden {
+            if let Some(before) = spoken.remove(&entry.id) {
+                now.insert(entry.id.clone(), before);
+            }
+            continue;
+        }
         let text = entry.node.value().or(entry.node.label()).unwrap_or("");
         if !text.is_empty() && spoken.get(&entry.id).is_none_or(|before| before != text) {
             say.push((text.to_string(), live == Live::Assertive));
@@ -322,4 +345,45 @@ pub(crate) fn tree_json(frame: &Frame, tab_stops: usize) -> String {
         "nodes": nodes,
     })
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::element::A11yNode;
+
+    fn frame(covered: bool, text: &str) -> Frame {
+        let mut pane = Node::new(Role::Main);
+        if covered {
+            pane.set_hidden();
+        }
+        let mut status = Node::new(Role::Label);
+        status.set_value(text);
+        status.set_live(Live::Polite);
+        let node = |node, id: &str, children| A11yNode {
+            node,
+            id: id.to_string(),
+            children,
+            focus: None,
+        };
+        Frame {
+            a11y: vec![node(pane, "pane", vec![1]), node(status, "status", vec![])],
+            ..Frame::default()
+        }
+    }
+
+    #[test]
+    fn live_text_is_said_once_and_not_behind_a_dialog() {
+        let mut spoken = HashMap::new();
+        let mut say = |covered, text: &str| {
+            let said = announcements(&frame(covered, text), &mut spoken);
+            said.into_iter().map(|(text, _)| text).collect::<Vec<_>>()
+        };
+        assert_eq!(say(false, "3 worktrees"), ["3 worktrees"]);
+        assert!(say(false, "3 worktrees").is_empty(), "nothing changed");
+        assert!(say(true, "2 worktrees").is_empty(), "a dialog covers it");
+        assert_eq!(say(false, "2 worktrees"), ["2 worktrees"]);
+        assert!(say(true, "2 worktrees").is_empty());
+        assert!(say(false, "2 worktrees").is_empty(), "said before the dialog");
+    }
 }

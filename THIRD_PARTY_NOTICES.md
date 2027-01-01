@@ -27,6 +27,20 @@ medium/semibold text would otherwise silently paint at weight 400.
 - **License:** ISC License
 - **License text:** `crates/wtm-gui/assets/icons/NOTICE.md`
 
+## Coffee
+
+- **Component:** the `instant-coffee` crate, in the Apple silicon build of the
+  desktop app. Its source is not in this repository.
+- **Source:** https://github.com/Cafekery/Coffee
+- **Required Notice:** Coffee. Copyright 2026 Noah Dunnagan and Jace Attard.
+  https://instant.coffee
+- **License:** Coffee License, the PolyForm Perimeter License 1.0.1 with
+  additional terms. This is not an open source license: it does not allow
+  offering a UI framework that includes Coffee.
+- **License text:** https://github.com/Cafekery/Coffee/blob/main/LICENSE
+
+The app's credit is in the README: Made with Coffee, https://instant.coffee.
+
 ## Everything else
 
 All other code and assets in this repository are wtm's own and remain under

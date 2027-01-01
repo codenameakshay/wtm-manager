@@ -25,8 +25,9 @@ This reaches VoiceOver on macOS, Orca on Linux and Narrator or NVDA on Windows
 through each system's own accessibility interface. What the systems receive
 was checked on all three. The screen readers themselves were not run yet, so
 please [report](https://github.com/codenameakshay/wtm-manager/issues) what
-sounds wrong. GPUI's support is new, and Zed, which GPUI comes from, still
-keeps it behind an experimental setting.
+sounds wrong. On Linux, Windows and Intel Macs the support comes from GPUI. It
+is new there, and Zed, which GPUI comes from, still keeps it behind an
+experimental setting.
 
 - **The list.** ↑ and ↓ move through the worktrees. Each one is read with its
   branch, status, path and age. Enter opens it in your editor.
@@ -598,7 +599,7 @@ exist only for the app's own sidebar and window state.
 ## Testing
 
 `cargo test -p wtm-gui` runs a headless integration suite alongside the
-crate's unit tests, driving the real app through gpui's `TestAppContext`
+crate's unit tests, driving the real app through `TestAppContext`
 (simulated keystrokes and clicks against a real temporary git repository)
 rather than launching it by hand or relying on screen capture, neither of
 which has been reliable in this environment. It asserts against git's own
@@ -617,6 +618,10 @@ host and a repository, and an ssh failure, with `$WTM_SSH` pointing at a
 script that runs the host script locally), and Escape's layered
 close/collapse behavior.
 
+On Apple silicon these tests run on `crates/wtm-coffee`, without a window.
+`cargo test -p wtm-coffee --features test-support` adds a hidden window that
+Coffee really draws: layout, clicks, typing, scrolling and drags.
+
 `accessibility_tests.rs` checks what a screen reader gets: it presses Tab
 through every screen and dialog and reads the accessibility tree. Every other
 test runs with accessibility on too, so two elements with the same id, or a
@@ -634,7 +639,7 @@ faking it:
   that's only ever safe on the real app's dedicated background thread. Tests
   disable the watcher and instead trigger the same `reload` it would
   eventually cause directly (⌘R, or a create/remove/prune completing).
-- **The native folder picker** behind "Add Repository". gpui's
+- **The native folder picker** behind "Add Repository". GPUI's
   `TestPlatform` has no way to simulate the open/choose-existing dialog
   `cx.prompt_for_paths` calls — it's `unimplemented!()` and panics if
   invoked. What happens once folders come back is still tested directly,
@@ -643,9 +648,19 @@ faking it:
 ## Platform support
 
 **macOS.** The release build (`WTM-macOS.zip`, attached to GitHub Releases
-by `.github/workflows/release-app.yml`) runs on Apple silicon and Intel. It is
+by `.github/workflows/release-app.yml`) runs on Apple silicon with macOS 14 or
+later, and on Intel with macOS 12 or later. It is
 signed with a Developer ID and notarized by Apple. A bundle you build yourself
 with `scripts/bundle-mac.sh` is ad-hoc signed by default.
+
+The two halves are drawn by different engines. On Apple silicon it is
+[Coffee](https://instant.coffee), which draws with Metal and gives text fields
+the system's editing keys and undo. Coffee does not run on Intel, so there, as
+on Linux and Windows, it is GPUI. The screens are the same code:
+`crates/wtm-coffee` has the part of GPUI's API that the app uses and draws it
+with Coffee, and `main.rs` gives the one or the other the name `gpui`. A change
+to a screen therefore reaches every system. A GPUI feature that the app has not
+used before must first be added to `wtm-coffee`; the compiler says so.
 
 **Linux.** `wtm-gui` also builds and runs on Linux, against both X11 and
 Wayland sessions through GPUI's Linux backend, for `x86_64` and `aarch64`.

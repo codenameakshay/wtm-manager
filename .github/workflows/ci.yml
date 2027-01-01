@@ -165,6 +165,22 @@ jobs:
       - name: Test (wtm-gui)
         run: cargo test -p wtm-gui --locked
 
+      # Coffee draws the app on Apple silicon, through crates/wtm-coffee. The
+      # second command also draws a hidden window.
+      - name: Clippy and test (wtm-coffee)
+        if: matrix.os == 'macos-latest'
+        run: |
+          cargo clippy -p wtm-coffee -p wtm-coffee-macros --all-targets --features wtm-coffee/test-support --locked -- -D warnings
+          cargo test -p wtm-coffee --features test-support --locked
+
+      # Intel Macs keep GPUI. This runner is Apple silicon, so only check that
+      # half; its tests run with GPUI on the other two systems.
+      - name: Clippy (wtm-gui for Intel Macs)
+        if: matrix.os == 'macos-latest'
+        run: |
+          rustup target add x86_64-apple-darwin
+          cargo clippy -p wtm-gui --all-targets --target x86_64-apple-darwin --locked -- -D warnings
+
       # Debug build only — a release build of a ~750-crate dependency tree
       # would blow the runner's time budget for what this job needs to prove
       # (that wtm-gui compiles and links). Release builds happen in the

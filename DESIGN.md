@@ -591,7 +591,9 @@ Interactive picker cancellation is a silent success. No other logic.
 ## crates/wtm-gui/src/{theme,motion,ui}.rs — visual system
 
 A separate crate from everything above (`crates/wtm-gui/`, the desktop app;
-depends on `gpui = "0.3.0"` from crates.io, not a Zed git fork). The `src/`
+depends on `gpui = "0.3.0"` from crates.io, not a Zed git fork, except on
+Apple silicon Macs, where `crates/wtm-coffee` stands in for it under the same
+name and draws with Coffee). The `src/`
 convention at the top of this file (`crate::error::Result`) does not apply
 here — `wtm-gui` is a `gpui::App` with its own error handling. This section
 is the contract for its token/motion system, the thing most likely to be

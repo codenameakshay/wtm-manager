@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **On Apple silicon Macs, [Coffee](https://instant.coffee) draws the app**
+  instead of GPUI. It looks and works the same. Text fields now have the
+  system's editing keys and undo, tooltips are the system's, and headings are
+  drawn in the weight they were designed in. Intel Macs, Linux and Windows
+  keep GPUI.
+- **On Apple silicon the app needs macOS 14 or later.** Intel Macs still need
+  macOS 12. The command line tool has not changed.
+
+### Fixed
+
+- The highlight of a selected worktree fills the whole row on Apple silicon
+  Macs.
+
 ## [0.13.1] - 2026-12-30
 
 ### Added

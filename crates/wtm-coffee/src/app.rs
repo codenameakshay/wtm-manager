@@ -538,7 +538,9 @@ impl App {
     /// The key to show next to a menu item.
     pub(crate) fn shortcut_for(&self, action: &dyn Action) -> Option<Keystroke> {
         let keymap = self.keymap.borrow();
-        let binding = keymap.bindings_for_action(action).last()?;
+        // The first is the main one. A later one can be a bare key, which the
+        // menu bar would take from a text field.
+        let binding = keymap.bindings_for_action(action).next()?;
         Some(binding.keystrokes()[0].clone())
     }
 

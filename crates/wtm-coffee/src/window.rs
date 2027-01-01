@@ -410,6 +410,7 @@ impl Window {
         self.drawn_active = self.active;
         let live = &self.frame.live_ids;
         self.element_state.retain(|id, _| live.contains(id));
+        self.measured.retain(|id, _| live.contains(id));
 
         let after = self.frame.focus_path(self.focus_id()).last().copied();
         if was_focused && after.is_none() {

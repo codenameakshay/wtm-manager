@@ -12,7 +12,7 @@ doesn't show up in the Dock, Spotlight, or `open -a`.
 ```
 scripts/bundle-mac.sh --debug --open      # fast local loop while iterating
 scripts/bundle-mac.sh                     # release build → target/bundle/WTM.app
-scripts/bundle-mac.sh --universal         # Apple silicon and Intel in one app
+scripts/bundle-mac.sh --universal         # Apple silicon (Coffee) and Intel (GPUI) in one app
 scripts/bundle-mac.sh --sign "Developer ID Application: Jane Doe (TEAMID)"
 ```
 

@@ -2,7 +2,7 @@
 name = "wtm-gui"
 version = "0.13.1"
 edition = "2021"
-description = "The wtm desktop app: a native Git worktree manager built with GPUI"
+description = "The wtm desktop app: a native Git worktree manager"
 repository = "https://github.com/codenameakshay/wtm-manager"
 license = "MIT OR Apache-2.0"
 rust-version = "1.100"
