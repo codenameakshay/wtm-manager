@@ -428,8 +428,11 @@ impl Application {
                 this.start(cx);
                 return;
             }
-            // `on_open_urls` is next. Start anyway if it never comes.
-            let late = Duration::from_secs(1);
+            // `on_open_urls` is next, if there really is something to open.
+            // macOS says so for a start from a terminal as well, so do not
+            // keep the user waiting for long. A folder that comes later still
+            // opens in the window.
+            let late = Duration::from_millis(50);
             cx.after(late, &cx.entity(), |this: &mut Host, cx| this.start(cx))
                 .detach();
         });
