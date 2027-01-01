@@ -397,7 +397,7 @@ impl Application {
     }
 
     pub fn run(self, start: impl FnOnce(&mut App) + 'static) {
-        coffee::run(move |cx| self.set_up(start, cx))
+        coffee::run(move |cx| self.set_up(start, true, cx))
     }
 
     /// Run `scenario` on the real windows, which stay hidden, and exit.
@@ -407,10 +407,12 @@ impl Application {
         start: impl FnOnce(&mut App) + 'static,
         scenario: impl FnOnce(&mut Cx) + 'static,
     ) -> ! {
-        coffee::run_test(move |cx| self.set_up(start, cx), scenario)
+        // The scenario follows the launch at once, so the windows can't wait
+        // for something to open, whatever macOS says.
+        coffee::run_test(move |cx| self.set_up(start, false, cx), scenario)
     }
 
-    fn set_up(self, start: impl FnOnce(&mut App) + 'static, cx: &mut Cx) {
+    fn set_up(self, start: impl FnOnce(&mut App) + 'static, wait_for_urls: bool, cx: &mut Cx) {
         let app = App::new(self.assets, false);
         let host = cx.new(Host {
             start: Some(Box::new(start)),
@@ -423,8 +425,8 @@ impl Application {
             windows: HashMap::new(),
         }));
         cx.stay_open_without_windows();
-        cx.on_launched(&host, |this: &mut Host, to_open, cx| {
-            if !to_open {
+        cx.on_launched(&host, move |this: &mut Host, to_open, cx| {
+            if !(to_open && wait_for_urls) {
                 this.start(cx);
                 return;
             }
