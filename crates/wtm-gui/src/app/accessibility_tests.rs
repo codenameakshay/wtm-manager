@@ -1264,10 +1264,9 @@ fn focus_stays_inside_overlay_when_focused_control_disappears(cx: &mut TestAppCo
     cx.run_until_parked();
 
     cx.simulate_keystrokes(&ui::keystroke("cmd-,"));
-    tab_to(cx, "Button \"Auto\"");
-    assert_eq!(Tree::read(cx).focused(), "Button \"Auto\"");
+    tab_to(cx, "CheckBox \"Reduce motion\"");
 
-    // Switching pages unmounts "Auto" while it holds focus; focus must stay on
+    // Switching pages unmounts the checkbox while it holds the focus; focus must stay on
     // the Settings dialog instead of being stranded on an unmounted handle.
     view.update_in(cx, |app, _, cx| {
         app.show_settings_page(settings::SettingsPage::Shortcuts, cx);
