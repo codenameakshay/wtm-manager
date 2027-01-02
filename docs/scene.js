@@ -52,10 +52,14 @@ scene.add(light);
 /* The app window: four real captures, stacked and cross-faded */
 
 const UNIT = 400; // capture pixels per scene unit
-const HEIGHT = 1520;
+const WIDTH = 2360, HEIGHT = 1520, CORNER = 32; // of a capture, in its own pixels
+/* Where things are in the captures. Retake one, and these have to follow. */
+const ROW = { x: 472, y: 290, pitch: 104, last: 10 }; // app.webp: the mark of the first worktree, and the last row that fits
+const NEW_BUTTON = { x: 2140, y: 48 }; // app.webp
+const DIALOG_ROW = { x: 1180, y: 690, pitch: 82 }; // app-hosts-cleanup.webp: the first worktree to go
 const textures = new THREE.TextureLoader();
 let ready = false;
-const load = (file) => { const t = textures.load(new URL(`media/${file}`, import.meta.url).href, () => { renderer.initTexture(t); if (reduced && ready) redraw(); }); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = renderer.capabilities.getMaxAnisotropy(); return t; };
+const load = (file) => { const t = textures.load(new URL(`media/${file}?v=2`, import.meta.url).href, () => { renderer.initTexture(t); if (reduced && ready) redraw(); }); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = renderer.capabilities.getMaxAnisotropy(); return t; };
 
 function roundedRect(w, h, r) {
   const x = w / 2, y = h / 2, shape = new THREE.Shape();
@@ -68,12 +72,10 @@ function roundedRect(w, h, r) {
 
 const appWindow = new THREE.Group();
 scene.add(appWindow);
-const edge = 3; // the captures have a soft edge a few pixels wide
-const W = (2360 - edge * 2) / UNIT, H = (HEIGHT - edge * 2) / UNIT;
-const face = new THREE.ShapeGeometry(roundedRect(W, H, 28 / UNIT), 12);
+const W = WIDTH / UNIT, H = HEIGHT / UNIT;
+const face = new THREE.ShapeGeometry(roundedRect(W, H, CORNER / UNIT), 12);
 for (let i = 0; i < face.attributes.uv.count; i++) {
-  const u = face.attributes.position.getX(i) / W + 0.5, v = face.attributes.position.getY(i) / H + 0.5;
-  face.attributes.uv.setXY(i, lerp(edge / 2360, 1 - edge / 2360, u), lerp(edge / HEIGHT, 1 - edge / HEIGHT, v));
+  face.attributes.uv.setXY(i, face.attributes.position.getX(i) / W + 0.5, face.attributes.position.getY(i) / H + 0.5);
 }
 const captures = ["app.webp", "app-palette.webp", "app-hosts.webp", "app-hosts-cleanup.webp"].map((file, i) => {
   const front = new THREE.Mesh(face, new THREE.MeshBasicMaterial({ map: load(file), toneMapped: false, transparent: true }));
@@ -81,17 +83,17 @@ const captures = ["app.webp", "app-palette.webp", "app-hosts.webp", "app-hosts-c
   return { front, shown: i ? 0 : 1 };
 });
 const frame = new THREE.Mesh(
-  new THREE.ExtrudeGeometry(roundedRect(W, H, 28 / UNIT), { depth: 0.1, bevelEnabled: false, curveSegments: 12 }),
-  new THREE.MeshStandardMaterial({ color: 0x2b2b2f, roughness: 0.45, metalness: 0.4 }));
+  new THREE.ExtrudeGeometry(roundedRect(W, H, CORNER / UNIT), { depth: 0.1, bevelEnabled: false, curveSegments: 12 }),
+  new THREE.MeshStandardMaterial({ color: 0xd8d8de, roughness: 0.45, metalness: 0.4 }));
 frame.position.z = -0.105;
 frame.castShadow = true;
-const shade = new THREE.Mesh(face, new THREE.ShadowMaterial({ opacity: 0.4 })); // folders cast shadows on the screen
+const shade = new THREE.Mesh(face, new THREE.ShadowMaterial({ color: 0x22104d, opacity: 0.2 })); // folders cast shadows on the screen
 shade.position.z = 0.03;
 shade.renderOrder = 3;
 shade.receiveShadow = true;
 appWindow.add(frame, shade);
 /** A point on the capture, in its own pixels, as a place in the scene. */
-const onScreen = (out, x, y) => appWindow.localToWorld(out.set((x - 1180) / UNIT, (HEIGHT / 2 - y) / UNIT, 0.05));
+const onScreen = (out, x, y) => appWindow.localToWorld(out.set((x - WIDTH / 2) / UNIT, (HEIGHT / 2 - y) / UNIT, 0.05));
 
 /* Folders: a back board with a tab, a sheet of paper, and a front flap on a hinge */
 
@@ -215,8 +217,8 @@ function update(dt, time) {
     if (narrow) { at.x *= 0.5; at.y = at.y * 0.52 + 3.3; }
     at.lerp(to.copy(f.pile).add(narrow ? to2.set(-2.3, 1.2, 0) : to2.set(0, 0, 0)), pile);
     at.y += Math.sin(pile * Math.PI) * 1.1;
-    // Each folder lands on its own icon in the list. The rest slip below the fold, where the list scrolls.
-    at.lerp(onScreen(to, 596, 399 + Math.min(i, 10) * 116), home);
+    // Each folder lands on its own mark in the list. The rest go to the last row, where the list scrolls on.
+    at.lerp(onScreen(to, ROW.x, ROW.y + Math.min(i, ROW.last) * ROW.pitch), home);
     at.z += Math.sin(home * Math.PI) * 1.4;
     f.group.position.copy(at);
     qa.setFromEuler(euler.set(Math.sin(time * f.rate + f.spin[0]) * 0.5, Math.sin(time * f.rate * 0.8 + f.spin[1]) * 0.6, Math.sin(time * f.rate * 0.6 + f.spin[2]) * 0.4, "XYZ"));
@@ -227,13 +229,13 @@ function update(dt, time) {
     f.group.visible = home < 0.985;
   });
 
-  // "New ones start ready": one folder comes out of the list and opens.
+  // "New ones start ready": one folder comes out of the New Worktree button and opens.
   fresh.sheet.position.y = 0.03;
   making = damp(making, targetMaking, 7, dt, snap);
   if (making > 0.002) {
     const { group, hinge } = fresh, open = ramp(making, 0.55, 1);
     group.visible = true;
-    group.position.copy(onScreen(to, 596, 747)).lerp(narrow ? to2.set(0.7, 0.7, 1.4) : to2.set(sideX + 1.75, -0.95 + Math.sin(time * 0.9) * 0.05, 1.7), making);
+    group.position.copy(onScreen(to, NEW_BUTTON.x, NEW_BUTTON.y)).lerp(narrow ? to2.set(0.7, 0.7, 1.4) : to2.set(sideX + 1.75, -0.95 + Math.sin(time * 0.9) * 0.05, 1.7), making);
     group.position.z += Math.sin(making * Math.PI) * 0.6;
     group.quaternion.copy(appWindow.quaternion).slerp(qb.setFromEuler(euler.set(-0.12, -0.3, 0.07, "XYZ")), making);
     group.scale.setScalar(lerp(0.04, narrow ? 1.35 : 1.6, making));
@@ -247,7 +249,7 @@ function update(dt, time) {
     const start = 0.3 + i * 0.13, out = ramp(clearing, start, start + 0.2), fall = clamp((clearing - start - 0.16) / 0.28, 0, 1) ** 2;
     if (out < 0.002) return;
     f.group.visible = fall < 1;
-    onScreen(at, 1180, 746 + i * 82).lerp(narrow ? to2.set((i - 1) * 1.3, 1.7, 1.6) : to2.set(sideX + (i - 1) * 1.55, 0.35 - i * 0.2, 2), out);
+    onScreen(at, DIALOG_ROW.x, DIALOG_ROW.y + i * DIALOG_ROW.pitch).lerp(narrow ? to2.set((i - 1) * 1.3, 1.7, 1.6) : to2.set(sideX + (i - 1) * 1.55, 0.35 - i * 0.2, 2), out);
     at.y -= fall * 9;
     f.group.position.copy(at);
     f.group.quaternion.copy(appWindow.quaternion).multiply(qb.setFromEuler(euler.set(fall * 2.4, (i - 1) * 0.35 * out, ((i % 2 ? 1 : -1) * (0.12 + fall * 1.5)) * out, "XYZ")));
