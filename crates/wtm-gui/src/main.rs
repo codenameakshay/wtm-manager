@@ -22,6 +22,11 @@
 // Debug builds keep the console so `cargo run` output stays visible.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+// One name for both engines, so the rest of the app does not say which draws
+// it. See `wtm-coffee` for how the Mac one works.
+#[cfg(coffee)]
+extern crate wtm_coffee as gpui;
+
 mod app;
 mod assets;
 mod context_menu;
@@ -31,7 +36,7 @@ mod dialogs;
 mod diff_view;
 mod editors;
 mod file_browser;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(coffee)))]
 mod macos_focus;
 mod menus;
 mod motion;
@@ -41,6 +46,7 @@ mod run_panel;
 mod settings;
 #[cfg(any(test, not(target_os = "macos")))]
 mod single_instance;
+#[cfg_attr(coffee, path = "text_input_coffee.rs")]
 mod text_input;
 mod theme;
 mod ui;
@@ -399,7 +405,11 @@ fn main() {
     wtm::shell_env::load_in_background();
 
     let requests = Rc::new(RefCell::new(OpenRequests::default()));
-    let application = gpui_platform::application().with_assets(Assets);
+    #[cfg(coffee)]
+    use gpui::application;
+    #[cfg(not(coffee))]
+    use gpui_platform::application;
+    let application = application().with_assets(Assets);
     application.on_open_urls({
         let requests = requests.clone();
         move |urls| requests.borrow_mut().receive(&urls)
@@ -419,7 +429,7 @@ fn main() {
         }
     });
     application.run(move |cx: &mut App| {
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", not(coffee)))]
         macos_focus::install();
         #[cfg(not(target_os = "macos"))]
         let mut later_launches = later_launches;
@@ -572,6 +582,8 @@ fn open_window(folders: Vec<PathBuf>, cx: &mut App) {
         .map(window_frame_bounds)
         .unwrap_or(default_bounds);
 
+    // GPUI has more options than `wtm-coffee`, where these are all of them.
+    #[cfg_attr(coffee, allow(clippy::needless_update))]
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         // The app draws its own title bar so the sidebar can run to
@@ -675,7 +687,7 @@ fn open_window(folders: Vec<PathBuf>, cx: &mut App) {
     });
     cx.spawn(async move |cx| {
         let opened = opening.await;
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", not(coffee)))]
         if opened.is_ok() {
             macos_focus::window_opened();
         }

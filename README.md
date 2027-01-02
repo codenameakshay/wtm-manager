@@ -150,9 +150,10 @@ status badges filled in for each:
 
 ## App
 
-`wtm` also ships a native desktop app, built with
+`wtm` also ships a native desktop app.
+[Made with Coffee](https://instant.coffee) on Apple silicon Macs, and with
 [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui) (the UI
-framework behind Zed). On a terminal, bare `wtm` opens it — falling back to
+framework behind Zed) on Intel Macs, Linux and Windows. On a terminal, bare `wtm` opens it — falling back to
 the [TUI](#tui) when the app isn't installed, and to the TUI (with a warning)
 if the app is installed but fails to launch. `wtm app` (alias `wtm gui`)
 opens it explicitly and errors instead of falling back if it isn't
@@ -172,7 +173,7 @@ UI.
 
 - Download
   [`WTM-macOS.zip`](https://github.com/codenameakshay/wtm-manager/releases/latest/download/WTM-macOS.zip)
-  (Apple silicon and Intel, macOS 12 or later), unzip it, move `WTM.app` to
+  (Apple silicon with macOS 14 or later, Intel with macOS 12 or later), unzip it, move `WTM.app` to
   `/Applications` and open it. It is signed and notarized by Apple.
 - Or build it yourself: `scripts/bundle-mac.sh` assembles `WTM.app` from
   source (see [`scripts/README.md`](scripts/README.md)). Install with

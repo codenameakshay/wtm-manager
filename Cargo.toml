@@ -4,7 +4,7 @@
 # `wtm` package alone — gpui is only compiled when a command explicitly asks
 # for `-p wtm-gui`.
 [workspace]
-members = ["crates/wtm-gui"]
+members = ["crates/wtm-coffee", "crates/wtm-coffee-macros", "crates/wtm-gui"]
 default-members = ["."]
 resolver = "2"
 
@@ -67,6 +67,10 @@ assert_fs = "1.1.4"
 criterion = "0.8.2"
 predicates = "3.1.4"
 tempfile = "3.27.0"
+
+# Debug builds still draw smoothly with the engine itself optimized.
+[profile.dev.package.instant-coffee]
+opt-level = 1
 
 [profile.release]
 opt-level = 3

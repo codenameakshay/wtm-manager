@@ -995,6 +995,8 @@ mod sort_tests {
         }
     }
 
+    // Needs text layout, which Coffee's tests have only in a real window.
+    #[cfg(not(coffee))]
     #[gpui::test]
     fn path_box_is_not_clipped_below_its_shaped_width(cx: &mut gpui::TestAppContext) {
         struct RowHarness {

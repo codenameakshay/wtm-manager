@@ -33,10 +33,10 @@ use std::sync::OnceLock;
 use gpui::accesskit::{Action as A11yAction, Live, Node};
 use gpui::prelude::*;
 use gpui::{
-    div, linear_color_stop, linear_gradient, point, px, svg, Action, AnyElement, AnyView, App,
-    ClickEvent, Context, Div, Element, ElementId, Font, FontWeight, Hsla, KeyBinding,
-    KeyboardButton, KeyboardClickEvent, Modifiers, Render, Role, ScrollHandle, SharedString,
-    Stateful, Text, Toggled, Window,
+    div, linear_color_stop, linear_gradient, point, px, svg, Action, AnyElement, App, ClickEvent,
+    Context, Div, Element, ElementId, Font, FontWeight, Hsla, KeyBinding, KeyboardButton,
+    KeyboardClickEvent, Modifiers, Render, Role, ScrollHandle, SharedString, Stateful, Text,
+    Toggled, Window,
 };
 
 use crate::motion;
@@ -134,6 +134,14 @@ pub fn icon(path: &'static str, size: f32, color: Hsla) -> impl IntoElement {
         .size(px(size))
         .flex_none()
         .text_color(color)
+}
+
+/// Lets the user move the window by `el`, which lies under the transparent
+/// title bar. Only Coffee has to be told; GPUI leaves that area to the system.
+pub fn drags_window(el: Div) -> Div {
+    #[cfg(coffee)]
+    let el = el.window_drag_area();
+    el
 }
 
 /// A 1px hairline divider, full width. Structural separators only (pane
@@ -757,10 +765,12 @@ pub fn glyph_button(
 /// gpui 0.2.2 ships no built-in tooltip widget — `.tooltip(..)` only takes a
 /// closure that builds an `AnyView`, so *some* `Render` type has to exist to
 /// produce one.
+#[cfg(not(coffee))]
 struct Tooltip {
     text: SharedString,
 }
 
+#[cfg(not(coffee))]
 impl Render for Tooltip {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx);
@@ -794,12 +804,19 @@ impl Render for Tooltip {
 /// anywhere in the crate can call `.tooltip(ui::tooltip("some text"))`
 /// directly now — [`icon_button_with_tooltip`] below is just the first call
 /// site, kept as its own helper because it also owns the icon button itself.
+#[cfg(not(coffee))]
 pub fn tooltip(
     text: impl Into<SharedString>,
-) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
     let text: SharedString = text.into();
     let text = SharedString::from(key_label(&text).into_owned());
     move |_window, cx| cx.new(|_cx| Tooltip { text: text.clone() }).into()
+}
+
+/// The text of a tooltip, which macOS draws itself when Coffee draws the app.
+#[cfg(coffee)]
+pub fn tooltip(text: impl Into<SharedString>) -> SharedString {
+    text.into()
 }
 
 /// A square icon button with a named-and-shortcut tooltip, for a titlebar or

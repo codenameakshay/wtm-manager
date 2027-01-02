@@ -52,7 +52,9 @@ impl WtmApp {
             .border_color(theme.border)
             // The title bar is transparent, so the sidebar starts under the
             // traffic lights and has to leave room for them.
-            .child(div().h(px(ui::TITLEBAR_HEIGHT)).flex_none())
+            .child(ui::drags_window(
+                div().w_full().h(px(ui::TITLEBAR_HEIGHT)).flex_none(),
+            ))
             .child(
                 div()
                     .px(px(theme::SPACE_8))
@@ -290,7 +292,7 @@ impl WtmApp {
         // keeps it on real traffic lights without needing a `#[cfg]` here.
         let csd = matches!(window.window_decorations(), Decorations::Client { .. });
 
-        div()
+        ui::drags_window(div())
             .h(px(ui::TITLEBAR_HEIGHT))
             .w_full()
             .flex()

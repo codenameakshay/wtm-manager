@@ -45,14 +45,20 @@
 	<key>CFBundleVersion</key>
 	<string>__VERSION__</string>
 	<!--
-	  GPUI (the UI framework, originally built for Zed) targets the Metal 3
-	  and modern AppKit APIs that shipped starting in Monterey; Zed itself
-	  publishes the same 12.0 floor. Older systems would fail to launch the
-	  binary at all rather than degrade gracefully, so it is worth declaring
-	  here even though nothing currently enforces it at build time.
+	  The app has two halves. Coffee draws it on Apple silicon and needs
+	  macOS 14. GPUI draws it on Intel and targets the Metal 3 and AppKit APIs
+	  that shipped starting in Monterey. An older system would fail to launch
+	  the binary at all, so macOS has to know and say so.
 	-->
 	<key>LSMinimumSystemVersion</key>
 	<string>12.0</string>
+	<key>LSMinimumSystemVersionByArchitecture</key>
+	<dict>
+		<key>arm64</key>
+		<string>14.0</string>
+		<key>x86_64</key>
+		<string>12.0</string>
+	</dict>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>LSApplicationCategoryType</key>

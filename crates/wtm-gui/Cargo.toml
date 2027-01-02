@@ -2,7 +2,7 @@
 name = "wtm-gui"
 version = "0.13.1"
 edition = "2021"
-description = "The wtm desktop app: a native Git worktree manager built with GPUI"
+description = "The wtm desktop app: a native Git worktree manager"
 repository = "https://github.com/codenameakshay/wtm-manager"
 license = "MIT OR Apache-2.0"
 rust-version = "1.100"
@@ -31,15 +31,6 @@ anyhow = "1.0.104"
 # branches directly via git2 (cheap reads only — mutations still go through
 # `wtm::gitcmd`/the shared cores).
 git2 = { version = "0.21.0", default-features = false }
-# Metal shaders default to runtime compilation via the `runtime-shaders`
-# feature above so builds work on stock Xcode installs without the separate
-# MetalToolchain component. Release macOS bundles pass `--no-default-features`
-# when `xcrun -f metal` is available so gpui precompiles `shaders.metallib`
-# into the binary and skips cold Metal compilation on first window open.
-gpui = "0.3.0"
-# The window and text backend for each system. gpui 0.3 moved them out of the
-# main crate.
-gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
 # Live refresh: watch each repo's .git directory so worktrees created or
 # switched outside the app show up without a manual reload.
 notify = "8.2.0"
@@ -69,15 +60,36 @@ futures = "0.3"
 # `macos_focus.rs` also needs the runtime itself.
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSWorkspace"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSString", "NSURL"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSEnumerator", "NSString", "NSURL"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+# The engine. Coffee draws the app on Apple silicon Macs, GPUI everywhere else.
+# `build.rs` sets `cfg(coffee)` for the same targets as the first table, and
+# `main.rs` gives both engines the name `gpui`.
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+wtm-coffee = { path = "../wtm-coffee" }
+
+[target.'cfg(not(all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
+# Metal shaders default to runtime compilation via the `runtime-shaders`
+# feature above so builds work on stock Xcode installs without the separate
+# MetalToolchain component. Release macOS bundles pass `--no-default-features`
+# when `xcrun -f metal` is available so gpui precompiles `shaders.metallib`
+# into the binary and skips cold Metal compilation on first window open.
+gpui = "0.3.0"
+# The window and text backend for each system. gpui 0.3 moved them out of the
+# main crate.
+gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
 # Headless integration-test harness only: `TestAppContext`, `#[gpui::test]`,
-# and the input/window simulation helpers. Dev-dependency only so release
+# and the input/window simulation helpers. Dev-dependencies only so release
 # builds never pull in test scaffolding — see
 # `crates/wtm-gui/src/app/integration_tests.rs`. Shader mode is inherited
 # from `[features]` above (`runtime-shaders` by default).
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dev-dependencies]
+wtm-coffee = { path = "../wtm-coffee", features = ["test-support"] }
+
+[target.'cfg(not(all(target_os = "macos", target_arch = "aarch64")))'.dev-dependencies]
 gpui = { version = "0.3.0", features = ["test-support"] }
 
 # Embeds the app icon in wtm-gui.exe. `build.rs` only calls it for Windows

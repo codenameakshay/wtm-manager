@@ -24,7 +24,7 @@ cat <<EOF
 <!-- wtm-app-notes -->
 ## Desktop app
 
-- **macOS** (\`WTM-macOS.zip\`, Apple silicon and Intel). $macos
+- **macOS** (\`WTM-macOS.zip\`, Apple silicon with macOS 14 or later, Intel with macOS 12 or later). $macos
 - **Linux** (\`WTM-linux-x86_64\` and \`WTM-linux-aarch64\`, \`.deb\` or \`.tar.xz\`). Needs glibc 2.35 or later: Ubuntu 22.04, Debian 12, Fedora 36, or newer. On an older system, use the terminal tool. The packages are not signed. The app is built and tested in CI, but the maintainer has not run it on a Linux desktop.
 - **Windows** (\`wtm-gui-<version>-x86_64-windows.zip\`). Extract it and run \`install.ps1\`. The app is not code-signed, so SmartScreen may warn. Click **More info**, then **Run anyway**.
 
