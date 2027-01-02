@@ -298,6 +298,8 @@ impl WtmApp {
             .child(body)
             .child(
                 ui::modal_footer(theme)
+                    .px(px(theme::SPACE_16))
+                    .pb(px(theme::SPACE_16))
                     .child(
                         ui::button(
                             "editor-prompt-cancel",

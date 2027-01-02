@@ -859,7 +859,10 @@ impl WtmApp {
             }
             let details = cx
                 .background_spawn(async move {
-                    data::worktree_details_with_known_dirty(&path, known_dirty_count)
+                    // The page lists the changed files, so only a clean
+                    // worktree can skip reading its status again.
+                    let known_clean = known_dirty_count.filter(|n| *n == 0);
+                    data::worktree_details_with_known_dirty(&path, known_clean)
                 })
                 .await;
             this.update(cx, |this, cx| {

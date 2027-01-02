@@ -25,30 +25,11 @@ impl WtmApp {
     pub(super) fn on_toggle_detail_panel(
         &mut self,
         _: &ToggleDetailPanel,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Judged by what is on screen: a panel the width hid must open on the
-        // first press, not count as open already.
-        let width = f32::from(window.viewport_size().width);
-        self.detail_panel_visible = !layout::detail_panel_should_show(
-            width,
-            self.detail_tab,
-            self.detail_panel_visible,
-            self.detail_panel_narrow_override,
-        );
+        self.detail_panel_visible = !self.detail_panel_visible;
         self.prefs.detail_panel_visible = self.detail_panel_visible;
-        // An explicit reopen while the window is too narrow for the panel
-        // to fit on its own (`layout::DETAIL_PANEL_BREAKPOINT`) is the one
-        // thing that's allowed to override the width-driven auto-collapse
-        // — see `layout::detail_panel_should_show`'s doc for why this is a
-        // separate bit from `detail_panel_visible` rather than folded into
-        // it. Closing always clears the override: there's nothing left to
-        // override once the panel is hidden by an explicit user choice, and
-        // leaving it set would let a *later* reopen at a wide width (which
-        // needs no override at all) carry a stale one for no reason.
-        self.detail_panel_narrow_override =
-            self.detail_panel_visible && width < layout::DETAIL_PANEL_BREAKPOINT;
         self.save_prefs();
         if self.detail_panel_visible {
             self.ensure_visible_panel_loaded(cx);
@@ -139,6 +120,17 @@ impl WtmApp {
     // Settings sheet
     // -------------------------------------------------------------
 
+    pub(crate) fn show_settings_page(
+        &mut self,
+        page: settings::SettingsPage,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_page = page;
+        self.settings_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
+        cx.notify();
+    }
+
     pub(crate) fn on_open_settings(
         &mut self,
         _: &OpenSettings,
@@ -149,6 +141,7 @@ impl WtmApp {
             return;
         }
         self.settings_config_paths = settings::ConfigPathsStatus::probe(self.active.as_ref());
+        self.settings_page = settings::SettingsPage::default();
         self.settings_open = true;
         self.focus_overlay(&self.dialog_focus.clone(), window, cx);
         self.refresh_editors(window, cx);
@@ -347,10 +340,16 @@ impl WtmApp {
             MenuItem::action("open-editor", "Open in Editor")
                 .icon(icons::OPEN_EXTERNAL)
                 .shortcut("⏎"),
-            MenuItem::action("run-command", "Run Command…").shortcut("⌘E"),
-            MenuItem::action("open-terminal", "Open in Terminal").shortcut("⌘⇧T"),
+            MenuItem::action("run-command", "Run Command…")
+                .icon(icons::PLAY)
+                .shortcut("⌘E"),
+            MenuItem::action("open-terminal", "Open in Terminal")
+                .icon(icons::TERMINAL)
+                .shortcut("⌘⇧T"),
             self.open_remote_menu_item(&info),
-            MenuItem::action("reveal-finder", ui::REVEAL_LABEL).shortcut("⌘⇧R"),
+            MenuItem::action("reveal-finder", ui::REVEAL_LABEL)
+                .icon(icons::FOLDER_OPEN)
+                .shortcut("⌘⇧R"),
             MenuItem::action("copy-path", "Copy Path")
                 .icon(icons::COPY)
                 .shortcut("⌘C"),
@@ -387,17 +386,17 @@ impl WtmApp {
         // rather than that helper's single `has_repo` check.
         let fetch_item = if !has_repo {
             MenuItem::action("fetch", "Fetch")
-                .icon(icons::REFRESH)
+                .icon(icons::FETCH)
                 .disabled()
                 .shortcut("open a repository first")
         } else if self.fetching {
             MenuItem::action("fetch", "Fetch")
-                .icon(icons::REFRESH)
+                .icon(icons::FETCH)
                 .disabled()
                 .shortcut("fetching…")
         } else {
             MenuItem::action("fetch", "Fetch")
-                .icon(icons::REFRESH)
+                .icon(icons::FETCH)
                 .shortcut("⌘⇧F")
         };
         let items = vec![
@@ -437,7 +436,7 @@ impl WtmApp {
 
         let items = vec![
             MenuItem::action("open", "Open").icon(icons::FOLDER),
-            MenuItem::action("reveal-finder", ui::REVEAL_LABEL),
+            MenuItem::action("reveal-finder", ui::REVEAL_LABEL).icon(icons::FOLDER_OPEN),
             MenuItem::action("copy-path", "Copy Path").icon(icons::COPY),
             MenuItem::separator(),
             // "from Sidebar" is deliberate: this only forgets the registry
@@ -667,7 +666,7 @@ impl WtmApp {
     /// work than this), so this follows existing precedent rather than
     /// setting a new one.
     fn open_remote_menu_item(&self, info: &WorktreeInfo) -> MenuItem {
-        let base = MenuItem::action("open-remote", "Open on Remote…").icon(icons::OPEN_EXTERNAL);
+        let base = MenuItem::action("open-remote", "Open on Remote…").icon(icons::GLOBE);
         let Some(repo) = self.active.as_ref() else {
             return base.disabled().shortcut("open a repository first");
         };

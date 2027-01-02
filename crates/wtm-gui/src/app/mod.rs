@@ -30,6 +30,7 @@ mod layout;
 mod loading;
 #[cfg(test)]
 mod open_folders_tests;
+mod page;
 mod selection;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -222,7 +223,7 @@ pub struct WtmApp {
     /// Cached default prunable count for the toolbar's `Prune… (N)` button,
     /// recomputed only when `rows` or `active` changes instead of cloning
     /// `WorktreeInfo`s into a `Vec<PruneCandidate>` on every frame.
-    cached_prunable_count: usize,
+    cached_finished_count: usize,
     /// Index into `rows`, kept in range whenever rows change.
     selected: Option<usize>,
     /// True until a listing carrying status fields has arrived, so the status
@@ -309,16 +310,6 @@ pub struct WtmApp {
     /// from the tree (for example, hiding the sidebar or dismissing a banner).
     _focus_lost_sub: Subscription,
     detail_panel_visible: bool,
-    /// True once the user has explicitly reopened the detail panel
-    /// (`commands::on_toggle_detail_panel`) while the window was too narrow
-    /// for it to fit under `layout::DETAIL_PANEL_BREAKPOINT` — see
-    /// `layout::detail_panel_should_show`'s doc for what this overrides and
-    /// why. Session-only, never persisted to `Prefs`: it describes "the
-    /// window is narrow right now and I asked for this anyway," not a
-    /// standing preference, and `layout::narrow_override_after_resize`
-    /// (called once per render in `Render::render`) drops it again the
-    /// moment the window is wide enough that it isn't doing anything.
-    detail_panel_narrow_override: bool,
     /// Detail data for the selected worktree, loaded in the background by
     /// [`WtmApp::load_details_for_selection`]. `None` while loading or when
     /// nothing is selected.
@@ -392,6 +383,7 @@ pub struct WtmApp {
     /// The settings sheet, mutually exclusive with `dialog` — see
     /// [`WtmApp::on_open_settings`].
     settings_open: bool,
+    settings_page: settings::SettingsPage,
     /// Snapshot of global/repo config file existence probed once when opening
     /// Settings so `settings::render` never stats the filesystem per frame.
     settings_config_paths: settings::ConfigPathsStatus,
@@ -459,6 +451,8 @@ pub struct WtmApp {
     /// own — see that module's doc — so this lives here like every other
     /// overlay's scroll handle).
     settings_scroll: ScrollHandle,
+    /// Scroll position of the page's first tab.
+    overview_scroll: ScrollHandle,
     /// Saved remote hosts, in the order they were added.
     hosts: Vec<Host>,
     /// The remote host shown in place of the worktree list. Mutually
@@ -556,7 +550,8 @@ impl WtmApp {
             recent.truncate(run_panel::MAX_RECENT_STORED);
         }
 
-        let filter_input = cx.new(|cx| TextInput::new("Filter worktrees", "Filter", window, cx));
+        let filter_input =
+            cx.new(|cx| TextInput::new("Filter worktrees", "Filter", window, cx).borderless());
         // Only ever calls back through `WtmApp`'s own methods — same
         // discipline `dialogs::CreateState::new` and `palette::PaletteState::new`
         // follow; see the latter's comment for why.
@@ -607,7 +602,7 @@ impl WtmApp {
             rows: Vec::new(),
             rows_version: 0,
             visible_rows: Vec::new(),
-            cached_prunable_count: 0,
+            cached_finished_count: 0,
             selected: None,
             awaiting_status: true,
             status: None,
@@ -641,7 +636,6 @@ impl WtmApp {
                 }
             }),
             detail_panel_visible: prefs.detail_panel_visible,
-            detail_panel_narrow_override: false,
             details: None,
             details_path: None,
             details_loaded: false,
@@ -666,6 +660,7 @@ impl WtmApp {
             context_menu: ContextMenu::new(),
             context_menu_target: None,
             settings_open: false,
+            settings_page: settings::SettingsPage::default(),
             settings_config_paths: settings::ConfigPathsStatus::default(),
             newer_version: None,
             prefs,
@@ -688,6 +683,7 @@ impl WtmApp {
             files_tree_scroll: UniformListScrollHandle::new(),
             files_diff_scroll: UniformListScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
+            overview_scroll: ScrollHandle::new(),
             hosts: remote::load_hosts(),
             host: None,
             host_cache: HashMap::new(),
@@ -855,16 +851,6 @@ impl Render for WtmApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx);
 
-        // Width-adaptive state, resolved once per render before anything
-        // below reads it — see `layout`'s module doc. The detail panel's
-        // `narrow_override` (see that field's doc) is dropped the instant the
-        // window is wide enough that it isn't overriding anything — so a
-        // *future* narrowing auto-collapses fresh rather than staying silently
-        // exempted by a click from an earlier, unrelated narrow session.
-        let viewport_width = f32::from(window.viewport_size().width);
-        self.detail_panel_narrow_override =
-            layout::narrow_override_after_resize(viewport_width, self.detail_panel_narrow_override);
-
         // The list is the window's subject, so it holds focus by default —
         // but only when no overlay is open. When an overlay closes without a
         // window handle (async completion of Remove/Prune/BulkRemove/Host),
@@ -888,6 +874,7 @@ impl Render for WtmApp {
         // the tree below.
         let overlay = if self.settings_open {
             Some(settings::render(
+                self.settings_page,
                 &self.prefs,
                 self.active.as_ref(),
                 &self.settings_config_paths,
@@ -987,6 +974,8 @@ impl Render for WtmApp {
             // The root itself stays unpainted so the window's blurred backing
             // shows through the sidebar, the way a native source list does.
             // Only the content column gets an opaque surface.
+            // The desk. On macOS the blurred desktop shows through it.
+            .bg(theme.glass())
             .when(self.panes(window).sidebar, |this| {
                 this.child(self.render_sidebar(cx))
             })
@@ -1003,16 +992,10 @@ impl Render for WtmApp {
                 .h_full()
                 .flex()
                 .flex_col()
-                .bg(theme.bg)
-                .child(self.render_titlebar(window, cx))
-                .child(if self.host.is_some() {
-                    self.render_host_pane(window, cx)
-                } else {
-                    self.render_list(window, cx).into_any_element()
-                })
-                .child(self.render_footer(window, cx)),
+                .child(self.render_toolbar(window, cx))
+                .child(self.render_body(window, cx))
+                .child(self.render_footer(cx)),
             )
-            .child(self.render_detail_panel(window, cx))
             .child(self.render_drop_target(&theme, cx))
             // Rendered last and via `deferred` so it paints above the list
             // and sidebar regardless of source order, and is never clipped

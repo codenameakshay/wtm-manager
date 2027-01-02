@@ -45,10 +45,9 @@ use crate::app::WtmApp;
 use crate::assets::icons;
 use crate::motion;
 use crate::text_input::{InputEvent, TextInput};
-use crate::theme::{
-    scrim, Theme, RADIUS_CONTROL, SCRIM_ALPHA_DARK, SPACE_12, SPACE_2, SPACE_4, SPACE_6, SPACE_8,
-};
+use crate::theme::{scrim, Theme, SCRIM_ALPHA_DARK, SPACE_12, SPACE_16, SPACE_2, SPACE_6, SPACE_8};
 use crate::ui::{self, Press as _};
+use crate::worktree_list;
 
 /// Width of the palette card. Deliberately wider than the ~400-440px
 /// dialogs in `dialogs.rs`: a search result list reads two branch names or
@@ -515,7 +514,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::OpenTerminal,
         label: "Open in Terminal",
         shortcut: "⌘⇧T",
-        icon: icons::OPEN_EXTERNAL,
+        icon: icons::TERMINAL,
     },
     CommandSpec {
         id: CommandId::RevealFinder,
@@ -537,9 +536,9 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         id: CommandId::ToggleDetailPanel,
-        label: "Toggle Detail Panel",
+        label: "Toggle Worktree Page",
         shortcut: "⌘I",
-        icon: icons::PANEL_LEFT,
+        icon: icons::PANEL_RIGHT,
     },
     CommandSpec {
         id: CommandId::Settings,
@@ -551,7 +550,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::FetchRemote,
         label: "Fetch",
         shortcut: "⌘⇧F",
-        icon: icons::REFRESH,
+        icon: icons::FETCH,
     },
     CommandSpec {
         id: CommandId::AddRepository,
@@ -563,7 +562,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::AddHost,
         label: "Add Host…",
         shortcut: "",
-        icon: icons::PLUS,
+        icon: icons::SERVER,
     },
     CommandSpec {
         id: CommandId::RemoveMissingRepos,
@@ -573,27 +572,27 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         id: CommandId::ShowDetailsTab,
-        label: "Detail Panel: Details Tab",
+        label: "Show Overview",
         shortcut: "⌘1",
-        icon: icons::PANEL_LEFT,
+        icon: icons::HOUSE,
     },
     CommandSpec {
         id: CommandId::ShowFilesTab,
-        label: "Detail Panel: Files Tab",
+        label: "Show Files",
         shortcut: "⌘2",
-        icon: icons::FOLDER,
+        icon: icons::FILE,
     },
     CommandSpec {
         id: CommandId::ShowChangesTab,
-        label: "Detail Panel: Changes Tab",
+        label: "Show Changes",
         shortcut: "⌘3",
-        icon: icons::GIT_BRANCH,
+        icon: icons::PENCIL,
     },
     CommandSpec {
         id: CommandId::RunCommand,
         label: "Run Command…",
         shortcut: "⌘E",
-        icon: icons::CHECK,
+        icon: icons::PLAY,
     },
     CommandSpec {
         id: CommandId::OpenRemote,
@@ -603,7 +602,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         // selected worktree's branch/remote and so isn't a good fit for a
         // fixed, always-on global shortcut.
         shortcut: "",
-        icon: icons::OPEN_EXTERNAL,
+        icon: icons::GLOBE,
     },
     CommandSpec {
         id: CommandId::CopyTeammateSetup,
@@ -878,33 +877,24 @@ pub fn render(
         .px(px(SPACE_6))
         .py(px(SPACE_6))
         .when(!worktree_entries.is_empty(), |this| {
-            this.children(
+            this.child(group_title("Worktrees", theme)).children(
                 worktree_entries
                     .iter()
                     .enumerate()
-                    .map(|(ix, e)| render_entry(ix, e, ix == highlighted, theme, cx)),
+                    .map(|(ix, e)| render_entry(ix, e, rows, ix == highlighted, theme, cx)),
             )
         })
         // No "Worktrees" / "Commands" eyebrow labels: a hairline divider
         // between the groups (only when both are present) carries the
         // grouping instead, alongside the per-row icon that already differs
         // (branch glyph vs. command glyph, see `render_entry`).
-        .when(
-            !worktree_entries.is_empty() && !command_entries.is_empty(),
-            |this| {
-                this.child(
-                    div()
-                        .px(px(SPACE_6))
-                        .py(px(SPACE_4))
-                        .child(ui::divider(theme)),
-                )
-            },
-        )
         .when(!command_entries.is_empty(), |this| {
-            this.children(command_entries.iter().enumerate().map(|(offset, e)| {
-                let ix = worktree_count + offset;
-                render_entry(ix, e, ix == highlighted, theme, cx)
-            }))
+            this.child(group_title("Commands", theme)).children(
+                command_entries.iter().enumerate().map(|(offset, e)| {
+                    let ix = worktree_count + offset;
+                    render_entry(ix, e, rows, ix == highlighted, theme, cx)
+                }),
+            )
         })
         .when(results.is_empty(), |this| {
             // A one-line empty state, not the full icon+headline
@@ -941,19 +931,15 @@ pub fn render(
     // `surface_inset` at `RADIUS_CONTROL`, concentric with the card's own
     // `RADIUS_PANEL` (10) at `SPACE_4` (4) padding: `10 - 4 == 6 ==
     // RADIUS_CONTROL`.
-    let search = div().p(px(SPACE_4)).child(
-        div()
-            .id("palette-search")
-            .flex()
-            .items_center()
-            .gap(px(SPACE_8))
-            .h(px(ui::ROW_HEIGHT))
-            .px(px(SPACE_12))
-            .rounded(px(RADIUS_CONTROL))
-            .bg(theme.surface_inset)
-            .child(ui::icon(icons::SEARCH, 14.0, theme.text_faint))
-            .child(div().flex_1().min_w_0().child(state.input.clone())),
-    );
+    let search = div()
+        .id("palette-search")
+        .flex()
+        .items_center()
+        .gap(px(SPACE_12))
+        .h(px(48.0))
+        .px(px(SPACE_16))
+        .child(ui::icon(icons::SEARCH, 16.0, theme.text_muted))
+        .child(div().flex_1().min_w_0().child(state.input.clone()));
 
     // `ui::popover`: `RADIUS_PANEL` + `shadow_popover`, the same overlay
     // surface the context menu uses — not `ui::modal_card`
@@ -1008,19 +994,40 @@ pub fn render(
     backdrop.into_any_element()
 }
 
+fn group_title(title: &'static str, theme: &Theme) -> impl IntoElement {
+    div()
+        .px(px(SPACE_8))
+        .pt(px(SPACE_8))
+        .pb(px(SPACE_2))
+        .text_size(px(ui::TEXT_XS))
+        .text_color(theme.text_muted)
+        .child(title)
+}
+
 fn render_entry(
     ix: usize,
     entry: &PaletteEntry,
+    rows: &[WorktreeInfo],
     highlighted: bool,
     theme: &Theme,
     cx: &mut Context<WtmApp>,
 ) -> AnyElement {
-    let (icon_path, label, indices, shortcut) = match entry {
-        PaletteEntry::Worktree { label, indices, .. } => {
-            (icons::GIT_BRANCH, label.as_str(), indices.as_slice(), None)
-        }
+    let ((icon_path, icon_color), label, indices, shortcut) = match entry {
+        // The same mark as in the list.
+        PaletteEntry::Worktree {
+            row_ix,
+            label,
+            indices,
+        } => (
+            rows.get(*row_ix)
+                .map(|info| worktree_list::mark(info, theme))
+                .unwrap_or((icons::GIT_BRANCH, theme.text_faint)),
+            label.as_str(),
+            indices.as_slice(),
+            None,
+        ),
         PaletteEntry::Command { spec, indices } => (
-            spec.icon,
+            (spec.icon, theme.text_muted),
             spec.label,
             indices.as_slice(),
             // Empty means "no keyboard binding" — see `CommandSpec::shortcut`'s
@@ -1042,7 +1049,7 @@ fn render_entry(
     .flex()
     .items_center()
     .gap(px(SPACE_8))
-    .child(ui::icon(icon_path, 13.0, theme.text_faint))
+    .child(ui::icon(icon_path, 14.0, icon_color))
     .child(
         div()
             .flex_1()

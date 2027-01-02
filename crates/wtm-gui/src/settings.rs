@@ -44,7 +44,10 @@
 use std::path::PathBuf;
 
 use gpui::prelude::*;
-use gpui::{div, px, AnyElement, Context, Div, Entity, FocusHandle, ScrollHandle, SharedString};
+use gpui::{
+    div, px, AnyElement, Context, Div, Entity, FocusHandle, FontWeight, Role, ScrollHandle,
+    SharedString,
+};
 use wtm::update::{self, Version};
 
 use crate::app::WtmApp;
@@ -53,12 +56,39 @@ use crate::dialogs;
 use crate::motion;
 use crate::prefs::{Appearance, Prefs};
 use crate::text_input::TextInput;
-use crate::theme::{Theme, SPACE_12, SPACE_16, SPACE_2, SPACE_20, SPACE_4, SPACE_6, SPACE_8};
-use crate::ui::{self, ButtonVariant, Press as _, TEXT_SM, TEXT_XS};
+use crate::theme::{
+    Theme, RADIUS_DIALOG, SPACE_12, SPACE_16, SPACE_2, SPACE_20, SPACE_4, SPACE_6, SPACE_8,
+};
+use crate::ui::{self, ButtonVariant, Press as _, TEXT_BASE, TEXT_LG, TEXT_SM, TEXT_XS};
+
+const NAV_WIDTH: f32 = 184.0;
 
 /// One keyboard shortcut as shown in the "Keyboard Shortcuts" section. Built
 /// by `main.rs`'s `key_bindings!` macro from the same list that registers
 /// the real bindings, so the sheet can never drift from them.
+/// The pages of Settings, by what someone comes to change.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsPage {
+    #[default]
+    General,
+    Apps,
+    Repository,
+    Shortcuts,
+}
+
+impl SettingsPage {
+    const ALL: [(Self, &'static str); 4] = [
+        (Self::General, "General"),
+        (Self::Apps, "Editor and Terminal"),
+        (Self::Repository, "Repository"),
+        (Self::Shortcuts, "Shortcuts"),
+    ];
+
+    fn title(self) -> &'static str {
+        Self::ALL.iter().find(|(page, _)| *page == self).unwrap().1
+    }
+}
+
 pub struct ShortcutMeta {
     /// Human-facing glyph, e.g. `"⌘R"`.
     pub display: &'static str,
@@ -96,6 +126,7 @@ impl ConfigPathsStatus {
 /// same backdrop, same card, same "click outside or Escape to dismiss".
 #[allow(clippy::too_many_arguments)]
 pub fn render(
+    page: SettingsPage,
     prefs: &Prefs,
     repo: Option<&OpenRepo>,
     config_paths: &ConfigPathsStatus,
@@ -117,45 +148,109 @@ pub fn render(
     // `.relative()` wrapper, sibling of the scrolling div — same reasoning
     // as `app::chrome`'s scroll regions (`ui::scrollbar`'s own doc): the
     // overlay must never be a descendant of the div it scrolls with.
-    let scroll_region = div()
-        .relative()
-        .max_h(px(480.0))
+    let content = div().flex().flex_col().gap(px(SPACE_20));
+    let content = match page {
+        SettingsPage::General => content
+            .child(render_appearance_section(prefs.appearance, theme, cx))
+            .child(ui::divider(theme))
+            .child(render_version_section(newer_version, theme)),
+        SettingsPage::Apps => content
+            .child(editor_section)
+            .child(ui::divider(theme))
+            .child(render_terminal_section(terminal_input, theme)),
+        SettingsPage::Repository => {
+            content.child(render_config_section(prefs, repo, config_paths, theme, cx))
+        }
+        SettingsPage::Shortcuts => content.child(render_shortcuts_section(theme)),
+    };
+
+    let nav = div()
+        .id("settings-pages")
+        .role(Role::TabList)
+        .aria_label("Settings pages")
+        .w(px(NAV_WIDTH))
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_2))
+        .p(px(SPACE_12))
+        .bg(theme.surface)
+        .rounded_tl(px(RADIUS_DIALOG))
+        .rounded_bl(px(RADIUS_DIALOG))
+        .border_r_1()
+        .border_color(theme.border)
         .child(
             div()
-                .id("settings-body")
+                .px(px(SPACE_8))
+                .pt(px(SPACE_4))
+                .pb(px(SPACE_12))
+                .text_size(px(TEXT_LG))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text)
+                .child("Settings"),
+        )
+        .children(SettingsPage::ALL.map(|(target, title)| {
+            ui::row(title, title, target == page, theme)
+                .role(Role::Tab)
+                .text_size(px(TEXT_BASE))
+                .text_color(theme.text)
+                .child(title)
+                .on_press(cx.listener(move |this, _, _, cx| this.show_settings_page(target, cx)))
+        }));
+
+    let body = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .px(px(SPACE_20))
+                .pt(px(SPACE_16))
+                .pb(px(SPACE_4))
+                .child(
+                    div()
+                        .id("settings-page-title")
+                        .role(Role::Heading)
+                        .aria_label(page.title())
+                        .text_size(px(TEXT_LG))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text)
+                        .child(page.title()),
+                ),
+        )
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
                 .flex()
                 .flex_col()
-                .gap(px(SPACE_20))
-                .px(px(SPACE_16))
-                .py(px(SPACE_12))
-                .max_h(px(480.0))
-                .overflow_y_scroll()
-                .track_scroll(scroll)
-                .child(render_version_section(newer_version, theme))
-                .child(ui::divider(theme))
-                .child(render_appearance_section(prefs.appearance, theme, cx))
-                .child(ui::divider(theme))
-                .child(editor_section)
-                .child(ui::divider(theme))
-                .child(render_terminal_section(terminal_input, theme))
-                .child(ui::divider(theme))
-                .child(render_config_section(prefs, repo, config_paths, theme, cx))
-                .child(ui::divider(theme))
-                .child(render_shortcuts_section(theme)),
+                .child(
+                    div()
+                        .id("settings-body")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(scroll)
+                        .px(px(SPACE_20))
+                        .py(px(SPACE_12))
+                        .child(content),
+                )
+                .child(ui::scrollbar("settings-scrollbar", scroll)),
         )
-        .child(ui::scrollbar("settings-scrollbar", scroll));
+        .child(
+            div().flex_none().px(px(SPACE_20)).pb(px(SPACE_16)).child(
+                ui::modal_footer(theme).child(
+                    ui::button("settings-done", "Done", ButtonVariant::Secondary, theme)
+                        .on_press(cx.listener(|this, _, window, cx| this.close_dialog(window, cx))),
+                ),
+            ),
+        );
 
-    let body = div().flex().flex_col().child(scroll_region).child(
-        ui::modal_footer(theme).child(
-            ui::button("settings-done", "Done", ButtonVariant::Secondary, theme)
-                .on_press(cx.listener(|this, _, window, cx| this.close_dialog(window, cx))),
-        ),
-    );
-
-    let card = ui::modal_card("settings-card", "Settings", 480.0, theme)
+    let card = ui::modal_card("settings-card", "Settings", 680.0, theme)
         .track_focus(focus)
-        .child(ui::modal_header("Settings", None, theme))
-        .child(body);
+        .child(div().h(px(460.0)).flex().child(nav).child(body));
 
     crate::app::present_modal("settings-dialog", card, cx)
 }
@@ -219,7 +314,8 @@ fn render_appearance_section(
         .flex()
         .flex_col()
         .gap(px(SPACE_8))
-        .child(ui::segmented(
+        .child(ui::section_title("Appearance", theme))
+        .child(div().flex().child(ui::segmented(
             "appearance",
             "Appearance",
             &options,
@@ -228,7 +324,7 @@ fn render_appearance_section(
             cx.listener(|this, value: &Appearance, window, cx| {
                 this.set_appearance(*value, window, cx);
             }),
-        ))
+        )))
         .child(
             dialogs::render_toggle(
                 "settings-reduce-motion",
@@ -257,7 +353,8 @@ fn render_terminal_section(terminal_input: Entity<TextInput>, theme: &Theme) -> 
     div()
         .flex()
         .flex_col()
-        .gap(px(SPACE_4))
+        .gap(px(SPACE_8))
+        .child(ui::section_title("Terminal app", theme))
         .child(terminal_input)
         .child(dim_note(
             if cfg!(windows) {

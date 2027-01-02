@@ -15,16 +15,16 @@ impl WtmApp {
     // Type-to-filter
     // -------------------------------------------------------------
 
-    /// Refresh all row-derived caches (`rows_version`, `cached_prunable_count`,
+    /// Refresh all row-derived caches (`rows_version`, `cached_finished_count`,
     /// and `visible_rows`). Called whenever `self.rows` is loaded, cleared, or
     /// re-sorted so render paths read cached values in O(1) instead of
     /// recomputing on every frame.
     pub(super) fn on_rows_changed(&mut self, cx: &App) {
         self.rows_version = self.rows_version.wrapping_add(1);
-        self.cached_prunable_count = self
+        self.cached_finished_count = self
             .active
             .as_ref()
-            .map(|repo| chrome::prunable_count(repo, &self.rows))
+            .map(|repo| chrome::finished_count(repo, &self.rows))
             .unwrap_or(0);
         self.refresh_visible_rows(cx);
     }

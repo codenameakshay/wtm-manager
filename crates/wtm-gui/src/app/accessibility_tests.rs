@@ -162,6 +162,19 @@ fn walk(cx: &mut VisualTestContext) -> Vec<String> {
     seen
 }
 
+/// Press Tab until the focus is on a control whose description starts with
+/// `wanted`.
+#[track_caller]
+fn tab_to(cx: &mut VisualTestContext, wanted: &str) {
+    for _ in 0..=Tree::read(cx).tab_stops {
+        if Tree::read(cx).focused().starts_with(wanted) {
+            return;
+        }
+        cx.simulate_keystrokes("tab");
+    }
+    panic!("Tab does not reach {wanted}: {:#?}", walk(cx));
+}
+
 /// A key press with its release, which is what clicks a focused control.
 fn press(cx: &mut VisualTestContext, key: &'static str) {
     cx.simulate_keystrokes(key);
@@ -223,7 +236,9 @@ fn the_main_window_names_every_control(cx: &mut TestAppContext) {
         "TabList \"Worktree details\"",
         "RadioGroup \"Sort by\"",
         "Label \"3 worktrees\"",
-        "Label \"Status: 1 dirty, new\"",
+        "Heading \"feature-x\"",
+        "Label \"1 file has changes that are not committed.\"",
+        "Label \"New. It has no commits of its own yet.\"",
         "CheckBox \"Select feature-x\" on",
         "CheckBox \"Select main\" off",
     ] {
@@ -238,7 +253,7 @@ fn the_main_window_names_every_control(cx: &mut TestAppContext) {
         let start = format!("ListBoxOption \"{start}");
         rows.iter().find(|r| r.starts_with(&start)).unwrap()
     };
-    let feature = row("feature-x, 1 dirty, new, ");
+    let feature = row("feature-x, 1 changed, new, ");
     let folder = Path::new("repo-worktrees").join("feature-x");
     // `describe` prints a Windows `\\` escaped.
     let folder = format!("{:?}", folder.display().to_string());
@@ -259,13 +274,18 @@ fn the_main_window_names_every_control(cx: &mut TestAppContext) {
             "Button \"Toggle Sidebar\"",
             "Button \"Open in Editor\"",
             "Button \"Reload\"",
-            "Button \"Toggle Detail Panel\"",
+            "Button \"Toggle Worktree Page\"",
             "Button \"Fetch\"",
             "Button \"Prune…\"",
             "RadioButton \"Name\" on",
             "RadioButton \"Recent\" off",
             "TextInput \"Filter worktrees\"",
-            "Tab \"Details\" selected",
+            "Button \"Open in Terminal\"",
+            "Button \"Run Command…\"",
+            "Button \"More Actions\"",
+            "Button \"Copy Path\"",
+            "Button \"Show Changes\"",
+            "Tab \"Overview\" selected",
             "Tab \"Files\"",
             "Tab \"Changes (1)\"",
         ],
@@ -277,12 +297,16 @@ fn the_main_window_names_every_control(cx: &mut TestAppContext) {
             "ListBoxOption \"repo, ",
             "Button \"Settings\"",
             "Button \"Toggle Sidebar\"",
+            "Button \"Search\"",
             "Button \"Fetch\"",
+            "Button \"New Worktree\"",
+            "TextInput \"Filter worktrees\"",
             "RadioButton \"Name\"",
             "RadioButton \"Status\"",
-            "TextInput \"Filter worktrees\"",
             "ListBoxOption \"feature-x, ",
-            "Tab \"Details\"",
+            "Button \"Prune…\"",
+            "Button \"Open in Editor\"",
+            "Tab \"Overview\"",
         ],
     );
 }
@@ -301,7 +325,7 @@ fn the_selected_row_is_the_focused_one(cx: &mut TestAppContext) {
 
     // From a button, the arrow keys go back to the list.
     cx.simulate_keystrokes("tab");
-    assert_eq!(focused(cx), "Button \"New Worktree\"");
+    assert_eq!(focused(cx), "Button \"Add Repository\"");
     cx.simulate_keystrokes("up");
     assert!(focused(cx).starts_with("ListBoxOption \"main, "));
 
@@ -324,7 +348,7 @@ fn dialogs_keep_the_focus_and_return_it(cx: &mut TestAppContext) {
     cx.run_until_parked();
     select(&view, cx, "feature-x");
     // Wherever the keyboard is, here on a button.
-    cx.simulate_keystrokes("tab tab");
+    tab_to(cx, "Button \"Search\"");
     let before = Tree::read(cx).focused();
     assert_eq!(before, "Button \"Search\"");
 
@@ -369,11 +393,11 @@ fn dialogs_keep_the_focus_and_return_it(cx: &mut TestAppContext) {
             "Dialog \"Settings\"",
             "Dialog \"Settings\"",
             &[
+                "Tab \"General\" selected",
+                "Tab \"Shortcuts\"",
                 "RadioButton \"System\" on",
                 "RadioButton \"Dark\" off",
                 "CheckBox \"Reduce motion\" off",
-                "TextInput \"Editor command\"",
-                "TextInput \"Terminal app\"",
                 "Button \"Done\"",
             ],
         ),
@@ -408,6 +432,45 @@ fn dialogs_keep_the_focus_and_return_it(cx: &mut TestAppContext) {
         }
         assert_eq!(Tree::read(cx).focused(), before, "after {dialog}");
     }
+}
+
+#[gpui::test]
+fn every_settings_page_is_reached_from_the_keyboard(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let (_view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+    cx.simulate_keystrokes(&ui::keystroke("cmd-,"));
+    cx.run_until_parked();
+    let mut open = |page: &str| {
+        tab_to(cx, &format!("Tab \"{page}\""));
+        press(cx, "enter");
+        let tree = Tree::read(cx);
+        tree.assert_has(&format!("Heading \"{page}\""));
+        let stops = walk(cx);
+        assert!(stops.contains(&"Button \"Done\"".to_string()), "{stops:#?}");
+        (tree.all(), stops)
+    };
+    let (_, stops) = open("Editor and Terminal");
+    assert_order(
+        &stops,
+        &["TextInput \"Editor command\"", "TextInput \"Terminal app\""],
+    );
+    let (all, stops) = open("Repository");
+    assert!(all.iter().any(|n| n.starts_with("Label \"Path template: ")));
+    assert!(
+        all.iter()
+            .any(|n| n == "Label \"Default base: origin/main (default)\""),
+        "{all:#?}"
+    );
+    assert!(stops
+        .iter()
+        .any(|s| s.contains("Reveal Folder: Repo config")));
+    let (all, _) = open("Shortcuts");
+    for entry in crate::REGISTERED_BINDINGS {
+        let line = format!("Label \"{}: ", entry.label);
+        assert!(all.iter().any(|n| n.starts_with(&line)), "no {line}");
+    }
+    open("General");
 }
 
 /// Without a screen reader, a dialog opened with the mouse gives the keyboard
@@ -557,12 +620,7 @@ fn context_menus_open_and_read_from_the_keyboard(cx: &mut TestAppContext) {
         .starts_with("ListBoxOption \"feature-x, "));
 
     // On a focused sidebar row it is that row's menu.
-    while !Tree::read(cx)
-        .focused()
-        .starts_with("ListBoxOption \"repo, ")
-    {
-        cx.simulate_keystrokes("tab");
-    }
+    tab_to(cx, "ListBoxOption \"repo, ");
     cx.simulate_keystrokes("shift-f10");
     Tree::read(cx).assert_has("MenuItem \"Remove from Sidebar\"");
 }
@@ -574,7 +632,7 @@ fn enter_goes_to_the_focused_control(cx: &mut TestAppContext) {
     let fx = Fixture::new();
     let (view, cx) = open_app(cx, Some(fx.open()));
     cx.run_until_parked();
-    cx.simulate_keystrokes("tab");
+    tab_to(cx, "Button \"New Worktree\"");
     press(cx, "enter");
     assert_eq!(Tree::read(cx).focused(), "TextInput \"Branch\"");
     view.read_with(cx, |app, _| assert!(app.opening_in_editor.is_empty()));
@@ -744,9 +802,7 @@ fn add_repositories_confirm_leaves_tab_order_when_none_selected(cx: &mut TestApp
 
     // Unselect every repository via the "Select None" button so the confirm
     // button becomes disabled.
-    while Tree::read(cx).focused() != "Button \"Select None\"" {
-        cx.simulate_keystrokes("tab");
-    }
+    tab_to(cx, "Button \"Select None\"");
     press(cx, "space");
     let tree = Tree::read(cx);
     assert!(!tree.can_press("Button \"Add 0 Repositories\""));
@@ -964,7 +1020,7 @@ fn choosing_editor_and_async_dialog_completion_restore_focus(cx: &mut TestAppCon
     cx.run_until_parked();
 
     // Move keyboard focus to a toolbar button.
-    cx.simulate_keystrokes("tab tab");
+    tab_to(cx, "Button \"Search\"");
     let before = Tree::read(cx).focused();
     assert_eq!(before, "Button \"Search\"");
 
@@ -1008,9 +1064,7 @@ fn vanished_focused_control_returns_focus_to_the_list(cx: &mut TestAppContext) {
         app.status.as_mut().unwrap().keep = true;
         cx.notify();
     });
-    while Tree::read(cx).focused() != "Button \"Dismiss message\"" {
-        cx.simulate_keystrokes("tab");
-    }
+    tab_to(cx, "Button \"Dismiss message\"");
     press(cx, "space");
     cx.run_until_parked();
     assert!(
@@ -1021,9 +1075,7 @@ fn vanished_focused_control_returns_focus_to_the_list(cx: &mut TestAppContext) {
     );
 
     // 2. Hiding the sidebar while a sidebar control has focus.
-    while Tree::read(cx).focused() != "Button \"Settings\"" {
-        cx.simulate_keystrokes("tab");
-    }
+    tab_to(cx, "Button \"Settings\"");
     cx.simulate_keystrokes(&ui::keystroke("cmd-b"));
     cx.run_until_parked();
     assert!(
@@ -1034,9 +1086,7 @@ fn vanished_focused_control_returns_focus_to_the_list(cx: &mut TestAppContext) {
     );
 
     // 3. Hiding the detail panel while a detail-panel tab has focus.
-    while Tree::read(cx).focused() != "Tab \"Details\" selected" {
-        cx.simulate_keystrokes("tab");
-    }
+    tab_to(cx, "Tab \"Overview\" selected");
     cx.simulate_keystrokes(&ui::keystroke("cmd-i"));
     cx.run_until_parked();
     assert!(

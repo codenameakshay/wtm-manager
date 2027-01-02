@@ -43,6 +43,18 @@ static ICONS: &[(&str, &[u8])] = &[
     icon!("trash-2"),
     icon!("triangle-alert"),
     icon!("x"),
+    icon!("arrow-down"),
+    icon!("arrow-up"),
+    icon!("circle-slash"),
+    icon!("arrow-down-to-line"),
+    icon!("git-merge"),
+    icon!("globe"),
+    icon!("house"),
+    icon!("ellipsis"),
+    icon!("pencil"),
+    icon!("play"),
+    icon!("server"),
+    icon!("terminal"),
 ];
 
 /// The embedded UI typefaces: variable-weight Geist plus Geist Mono, and on
@@ -126,6 +138,18 @@ pub mod icons {
     pub const TRASH: &str = "icons/trash-2.svg";
     pub const WARNING: &str = "icons/triangle-alert.svg";
     pub const CLOSE: &str = "icons/x.svg";
+    pub const ARROW_DOWN: &str = "icons/arrow-down.svg";
+    pub const ARROW_UP: &str = "icons/arrow-up.svg";
+    pub const CIRCLE_SLASH: &str = "icons/circle-slash.svg";
+    pub const FETCH: &str = "icons/arrow-down-to-line.svg";
+    pub const GIT_MERGE: &str = "icons/git-merge.svg";
+    pub const GLOBE: &str = "icons/globe.svg";
+    pub const HOUSE: &str = "icons/house.svg";
+    pub const MORE: &str = "icons/ellipsis.svg";
+    pub const PENCIL: &str = "icons/pencil.svg";
+    pub const PLAY: &str = "icons/play.svg";
+    pub const SERVER: &str = "icons/server.svg";
+    pub const TERMINAL: &str = "icons/terminal.svg";
 }
 
 #[cfg(test)]
@@ -155,6 +179,18 @@ mod tests {
             icons::TRASH,
             icons::WARNING,
             icons::CLOSE,
+            icons::ARROW_DOWN,
+            icons::ARROW_UP,
+            icons::CIRCLE_SLASH,
+            icons::FETCH,
+            icons::GIT_MERGE,
+            icons::GLOBE,
+            icons::HOUSE,
+            icons::MORE,
+            icons::PENCIL,
+            icons::PLAY,
+            icons::SERVER,
+            icons::TERMINAL,
         ] {
             assert!(
                 Assets.load(path).unwrap().is_some(),

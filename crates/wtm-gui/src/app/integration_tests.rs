@@ -2662,6 +2662,7 @@ fn settings_terminal_field_escape_closes_and_typing_updates_prefs(cx: &mut TestA
 
     view.update_in(cx, |app, window, cx| {
         app.on_open_settings(&OpenSettings, window, cx);
+        app.show_settings_page(settings::SettingsPage::Apps, cx);
         let handle = app.terminal_input.focus_handle(cx);
         window.focus(&handle, cx);
     });

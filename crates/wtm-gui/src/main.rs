@@ -121,10 +121,10 @@ key_bindings! {
     "cmd-shift-t", app::OpenInTerminal, Some("WtmApp"), "⌘⇧T", "Open in Terminal";
     "cmd-shift-r", app::RevealInFinder, Some("WtmApp"), "⌘⇧R", "Reveal in Finder";
     "escape", app::CloseDialog, Some("WtmApp"), "⎋", "Close Dialog or Menu";
-    "cmd-i", app::ToggleDetailPanel, Some("WtmApp"), "⌘I", "Toggle Detail Panel";
-    "cmd-1", app::ShowDetailsTab, Some("WtmApp"), "⌘1", "Detail Panel: Details Tab";
-    "cmd-2", app::ShowFilesTab, Some("WtmApp"), "⌘2", "Detail Panel: Files Tab";
-    "cmd-3", app::ShowChangesTab, Some("WtmApp"), "⌘3", "Detail Panel: Changes Tab";
+    "cmd-i", app::ToggleDetailPanel, Some("WtmApp"), "⌘I", "Toggle Worktree Page";
+    "cmd-1", app::ShowDetailsTab, Some("WtmApp"), "⌘1", "Show Overview";
+    "cmd-2", app::ShowFilesTab, Some("WtmApp"), "⌘2", "Show Files";
+    "cmd-3", app::ShowChangesTab, Some("WtmApp"), "⌘3", "Show Changes";
     "cmd-,", app::OpenSettings, Some("WtmApp"), "⌘,", "Settings";
     "cmd-k", app::OpenPalette, Some("WtmApp"), "⌘K", "Command Palette";
     "cmd-f", app::FocusFilter, Some("WtmApp"), "⌘F", "Filter Worktrees";

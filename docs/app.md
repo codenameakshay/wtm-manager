@@ -15,6 +15,33 @@ selection_candidates, execute}`, `commands::remove::remove`, and
 The app never talks to git directly and never rewrites `.worktree.toml` or
 `config.toml`; it only reads the same layered configuration the CLI does.
 
+## The window
+
+Three parts, from the general to the particular:
+
+- **The sidebar** lists repositories and hosts.
+- **The list** shows the worktrees of the open repository. The mark in front of
+  each name is its state, and the line under the name says it in words:
+
+  | Mark | Means |
+  |---|---|
+  | pencil | files are changed and not committed |
+  | arrow up, arrow down | commits to push, commits to pull |
+  | merge | its work is in the base branch |
+  | crossed circle | its branch was deleted on the remote |
+  | triangle | its folder is missing |
+  | house | the main worktree |
+  | branch | nothing to do |
+
+  With several states, the mark shows the one that needs you most.
+- **The page** of the selected worktree is the sheet on the right: its name and
+  folder, Open in Editor, Terminal, Run, a menu with everything else, and
+  three tabs.
+
+The toolbar above holds what applies to the whole repository: Search, Fetch,
+Reload and New Worktree. Prune is at the foot of the list. Without the page
+(`⌘I`) the list takes the whole width and also shows each folder and commit.
+
 ## Screen readers
 
 Every control has a role, a name and its state, and the app says what changes
@@ -70,7 +97,7 @@ forgets the registry entry; it never touches anything on disk. **Remove
 Missing from Sidebar** (command palette, or the empty-space context menu)
 forgets every greyed-out entry at once.
 
-**Adding a repository** — the sidebar's **Add Repository** row, `⌘⇧O`, the
+**Adding a repository** — the **+** beside Repositories, `⌘⇧O`, the
 first screen's **Choose Folder…** button, and the menus open a native folder
 picker that takes one or more folders. You can also drop folders on the window.
 
@@ -125,26 +152,21 @@ Watching can fail — a platform watch-descriptor limit, a permissions error —
 and that's never surfaced as an error message: it just means live refresh is
 unavailable for that repository and ⌘R keeps working normally.
 
-**Dirty counts.** A dirty row's status pill reads the exact count of dirty
-files (`3 dirty`) rather than just the word "dirty" — the same
-`worktree_list::dirty_pill_label` wording the detail panel's status pills
-use, so the list and the panel never disagree about what "N dirty" means.
-The count comes from `WorktreeStatus::dirty_count`, which `wtm list --json`
-also exposes as its own `dirty_count` field alongside the existing `dirty`
-boolean.
+**Status in words.** A row says "3 changed", "2 to push", "1 to pull",
+"upstream gone", "merged" or "new", most urgent first
+(`worktree_list::status_words`). A status that is not known yet says
+"checking…". It is never called clean. The count of changed files is exact. It
+comes from `WorktreeStatus::dirty_count`, which `wtm list --json` also has.
 
-The list toolbar carries labeled New Worktree and Prune… buttons above the
-rows — the same actions ⌘N/⌘⇧P and the command palette already reach, made
-into a visible door instead of something only a shortcut table names. The
-Prune… button's label includes a live count of prunable worktrees (using
-the same baseline candidate rules — nothing merged/gone-specific until you
-open the dialog and turn those toggles on), so there's a reason to click it
-beyond curiosity.
+**Prune** at the foot of the list shows how many worktrees are finished: merged,
+gone from the remote or missing, and with nothing that would be lost. Pressing
+it opens the dialog with those already ticked. `⌘⇧P` opens the same dialog with
+nothing ticked.
 
 **Activity and sorting.** Each row also shows its last-commit age
 (`data::worktree_activity`, loaded in the background after every listing
-lands) beside its status pills. A three-way segmented control in the
-toolbar — Name, Recent, Status — re-sorts the list (`worktree_list::sort_rows`)
+lands) on the right. A three-way control under the filter
+— Name, Recent, Status — re-sorts the list (`worktree_list::sort_rows`)
 the moment you click it, no reload needed; the main worktree is pinned
 first in every mode, since it's the repo's anchor, not just another row
 that happens to alphabetize or was touched first. Selection survives a
@@ -220,39 +242,32 @@ the main worktree and protected branches are never candidates), a Force
 toggle covers candidates whose work would be lost (without it, their rows say
 why they are kept), and the footer reports counts removed/skipped/failed
 honestly rather than claiming a uniform success. New branches, without commits
-of their own, carry a `new` pill and are never candidates.
+of their own, say `new` and are never candidates.
 
 Selecting more than one row (see Multi-select below) and pressing ⌘⌫ opens a
 bulk-remove confirmation instead of the single-target dialog, built from the
 same safety-filtered candidate list the Prune dialog uses.
 
-## Detail panel
+## The worktree's page
 
-Toggled with ⌘I: three tabs — Details, Files, Changes (⌘1/⌘2/⌘3) — for the
-selected worktree. The panel is 320px wide on Details and widens to 640px
-on Files/Changes, since a diff in a 320px column isn't one anyone can read.
+`⌘I` shows or hides it. It has three tabs: Overview, Files and Changes
+(`⌘1`/`⌘2`/`⌘3`).
 
-**Auto-collapse.** Below 860px wide the panel can no longer sit next to the
-sidebar without squeezing the worktree list unusably narrow, so it
-auto-collapses (`app::layout::detail_panel_should_show`); it comes back on
-its own once the window widens past that breakpoint again. This never
-touches the user's own open/closed preference (⌘I, persisted in `Prefs`) —
-a pane the width hid is still a pane the user asked for — and explicitly
-reopening it while still narrow is honored rather than immediately
-re-collapsed on the next frame.
+**Overview** starts with the worktree's state in sentences, most urgent first,
+each with the button for what to do about it: Show Changes, Remove… or Prune….
+Remove… is offered only when the worktree is merged or gone from the remote,
+nothing is uncommitted, and no commit would be lost
+(`detail_panel::notes`). Under it are the changed files, the recent commits, and
+the branch: its HEAD, upstream and remote, with a drawing of how far it and its
+remote have gone apart. It loads in the background per selection and is thrown
+away if the selection moves on, so fast arrow-key presses never show another
+worktree's page.
 
-**Files and Changes in a narrow window.** Both tabs work down to the 820px
-minimum window. Below 1180px, the default width, the sidebar, the list and the
-640px panel do not fit together, so the sidebar hides while one of these tabs
-is open and returns when you leave it. Below 932px the panel also shrinks, to
-528px at the minimum. ⌘B brings the sidebar back by switching to Details. The
-rule is `app::layout::panes`.
-
-**Details** shows upstream, path, HEAD, dirty files, and recent commits —
-the same facts the TUI's right-hand pane shows. Loaded in the background per
-selection and discarded if the selection moves on before it arrives, so a
-fast series of arrow-key presses never paints a stale worktree's details a
-moment late.
+**In a narrow window** the page keeps the room it needs: 320px for Overview,
+520px for Files and Changes. First the list narrows, from 304px to 264px, and
+then the sidebar hides, below 1004px with Files or Changes open. It returns on
+Overview or in a wider window. `⌘B` brings it back by switching to Overview.
+The rule is `app::layout::panes`.
 
 **Files** is a lazily-expanding tree of the worktree's working directory:
 one directory level loads per click, gitignore-aware, so an unexpanded
@@ -297,7 +312,7 @@ repository. They can include secrets you typed; clear them by editing
 
 ## Open in Editor
 
-⏎, a double-click, the title bar button and the row menu all open the
+⏎, a double-click, the button on the page and the row menu all open the
 worktree in your editor. When no editor is set, the app asks: it lists the
 editors it finds on the computer and takes any other command. It then opens
 the worktree and remembers the answer.
@@ -368,7 +383,7 @@ The sidebar's **Hosts** section lists machines the app reaches over SSH.
 It shows the same `hosts.json` that `wtm host` reads and writes
 (`src/remote.rs`), so a host added in either place shows up in both.
 
-**Adding a host.** **Add Host…** (under the host list, or in the command
+**Adding a host.** **Add Host…** (the **+** beside Hosts, or in the command
 palette) asks for three things:
 
 - **Name.** A label with no spaces.
@@ -387,7 +402,7 @@ yet stays saved.
 
 **The host view.** Selecting a host closes the open repository and shows
 the host in place of the worktree list. Nothing else stays live: no
-watcher, no detail panel, and no ssh call when the window gets focus.
+watcher, no page, and no ssh call when the window gets focus.
 The app never connects at launch either. A scan is one `ssh <destination>
 sh -s` call. It pipes a POSIX shell script that runs `git` and `du` on the
 host and prints records for the app to parse, so nothing is installed
@@ -402,7 +417,7 @@ order does not jump. Repositories are sorted by total size, biggest
 first. Inside each one, the main worktree comes first and the linked
 worktrees follow by size. A main worktree's size includes `.git` but not
 linked worktrees nested inside it, such as `.claude/worktrees/*`. Status
-pills mean the same as in the local list. One difference: `default_base`
+marks and words mean the same as in the local list. One difference: `default_base`
 is not read from the host, so merged is checked against `origin/HEAD`,
 `origin/main`, `origin/master`, then `HEAD`. Protected branches come from
 your global config merged with each repository's `.worktree.toml` and
@@ -470,13 +485,10 @@ visible.
 Shift-click selects every visible row between the anchor and the clicked
 row; ⌘-click toggles one row in or out of the selection and moves the anchor
 to it, the same "last-touched row is the anchor" convention Finder uses. A
-small checkbox at the left edge of each row is the mouse-only equivalent:
-hidden until you hover the row, except once a real multi-selection (two or
-more rows) exists, when every row's checkbox stays visible so the whole
-selection reads at a glance. Once that happens, an "N selected" bar appears
-between the toolbar and the list with Remove Selected and Clear buttons —
-the discoverable surface for the same bulk-remove path a multi-row ⌘⌫
-already reaches.
+checkbox takes the place of a row's mark while the pointer is over the row, and
+on every row once two or more are selected. An "N selected" bar with Clear and
+Remove… then takes the place of Prune at the foot of the list, so no row moves
+under the pointer. Remove… does what ⌘⌫ does.
 
 When no dialog, overlay, or menu is open, Escape's last resort — instead of
 doing nothing — is to collapse a multi-selection back to its anchor row;
@@ -487,15 +499,15 @@ consistent with Escape never falling through to anything that isn't.
 
 Tab moves focus through the app's interactive controls — buttons, rows,
 action rows, toolbar buttons, segmented controls — with a visible focus
-ring (`ui::focus_ring`: a 2px border in the theme's accent color, not just
-whatever the OS's own hidden default happens to be). Whether a component
+ring (`ui::focus_ring`: a 2px border in the theme's accent color). It shows
+while you use the keyboard, not after a mouse click. Whether a component
 registers as a Tab stop at all is a single `Theme::tab_stops` flag threaded
 through `ui.rs`'s component layer, rather than something decided
 separately at each of its call sites.
 
 **Dialogs trap Tab.** When a dialog, the settings sheet, the command
 palette, or a context menu is open, `app::WtmApp::render` paints the
-background shell (sidebar, titlebar, worktree list, footer, detail panel)
+background shell (sidebar, toolbar, worktree list, page, footer)
 from a *copy* of `Theme` with `tab_stops` forced to `false`, so none of it
 is reachable by Tab while it's covered. The same panes are hidden from screen
 readers for as long (`ui::region`). They stay focusable, so the focus can
@@ -532,7 +544,9 @@ registry entry, the same guarantee as the sidebar's own row menu above.
 
 ## Settings
 
-⌘, opens a settings sheet:
+⌘, opens the settings. They are on four pages: General (version, appearance,
+motion), Editor and Terminal, Repository (the configuration that applies to the
+open one) and Shortcuts.
 
 - **Version** — the installed version, and a "New version available" line
   with a **Get It** button that opens the releases page. Opening Settings
@@ -608,7 +622,7 @@ up in `git worktree list`, removing one checks it leaves disk, removing the
 main worktree checks it's refused. Coverage includes startup, create
 (including the base-ref picker), remove, prune, multi-select (both
 shift/⌘-click and the bulk-remove path), filtering, the command palette, the
-detail panel's Files/Changes tabs, adding a repository, sort-mode changes
+page's Files and Changes tabs, adding a repository, sort-mode changes
 (including that selection survives a re-sort by path, not index), Fetch
 (its in-flight guard and a failure when offline), the Run Command dialog
 (a successful run, a failing one presented as a completed run rather than

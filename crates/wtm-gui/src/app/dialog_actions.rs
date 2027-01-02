@@ -917,6 +917,22 @@ impl WtmApp {
         cx.notify();
     }
 
+    /// Turn on what the count beside the Prune button counted, if any.
+    pub(super) fn include_finished_in_prune(&mut self, cx: &mut Context<Self>) {
+        if self.cached_finished_count == 0 {
+            return;
+        }
+        let Some(repo) = self.active.clone() else {
+            return;
+        };
+        if let Some(Dialog::Prune(state)) = &mut self.dialog {
+            state.merged = true;
+            state.gone = true;
+            state.recompute(&repo, &self.rows);
+        }
+        cx.notify();
+    }
+
     // -------------------------------------------------------------
     // Prune dialog
     // -------------------------------------------------------------

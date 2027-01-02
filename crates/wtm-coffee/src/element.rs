@@ -550,6 +550,7 @@ pub struct Interactivity {
     hover: Option<Style>,
     active: Option<Style>,
     focus_style: Option<Style>,
+    focus_visible_style: Option<Style>,
     group: Option<SharedString>,
     group_hover: Option<(SharedString, Style)>,
     files_over: Option<Style>,
@@ -669,6 +670,12 @@ pub trait InteractiveElement: Sized {
     }
 
     /// Look different while it has the keyboard.
+    /// Like `focus`, but only while the keyboard is what moves the focus.
+    fn focus_visible(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self {
+        self.interactivity().focus_visible_style = Some(f(Style::default()));
+        self
+    }
+
     fn focus(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self {
         self.interactivity().focus_style = Some(f(Style::default()));
         self
@@ -964,6 +971,13 @@ impl Interactivity {
         }
         if let (Some(over), true) = (&self.focus_style, focus_id == window.focus_id()) {
             if focus_id.is_some() {
+                style.refine(over);
+            }
+            if let (Some(over), true, true) = (
+                &self.focus_visible_style,
+                focus_id == window.focus_id(),
+                window.last_input_was_keyboard(),
+            ) {
                 style.refine(over);
             }
         }

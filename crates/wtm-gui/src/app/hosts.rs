@@ -12,10 +12,11 @@
 use wtm::commands::prune;
 use wtm::remote::{RemoteRepo, RemoveOutcome};
 
-use super::chrome::{LIST_MAX_WIDTH, ROW_CHECKBOX_SIZE, SIDEBAR_PATH_MAX_CHARS};
+use super::chrome::{row_check, sidebar_hint, sidebar_row, sidebar_section};
 use super::dialog_forms::{destructive_count_line, labeled_field, uncommitted_changes_warning};
 use super::*;
 use crate::detail_panel::{truncate_path_tail, truncate_tail};
+use crate::worktree_list::RowView;
 
 /// One flattened, fixed-height row (`theme::LIST_ROW_PITCH`) in the
 /// virtualized Remote Host pane's `uniform_list`.
@@ -941,36 +942,21 @@ impl WtmApp {
 
     pub(super) fn render_host_section(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
         let shown = self.host.as_ref().map(|view| view.host.name.as_str());
-        div()
+        let rows = div()
+            .id("hosts")
+            .role(Role::ListBox)
+            .aria_label("Hosts")
             .flex()
             .flex_col()
-            .gap(px(theme::SPACE_2))
-            .pt(px(theme::SPACE_12))
-            .child(
-                div()
-                    .px(px(theme::SPACE_8))
-                    .pb(px(theme::SPACE_2))
-                    .text_size(px(ui::TEXT_XS))
-                    .text_color(theme.text_ghost)
-                    .child(ui::text("Hosts")),
-            )
-            .child(
-                div()
-                    .id("hosts")
-                    .role(Role::ListBox)
-                    .aria_label("Hosts")
-                    .flex()
-                    .flex_col()
-                    .gap(px(theme::SPACE_2))
-                    .children(self.hosts.iter().map(|host| {
-                        self.render_host_row(host, shown == Some(host.name.as_str()), theme, cx)
-                    })),
-            )
-            .child(
-                ui::action_row("add-host", icons::PLUS, "Add Host…", None, theme).on_press(
-                    cx.listener(|this, _, window, cx| this.open_add_host_dialog(window, cx)),
-                ),
-            )
+            .children(self.hosts.iter().map(|host| {
+                self.render_host_row(host, shown == Some(host.name.as_str()), theme, cx)
+            }))
+            .when(self.hosts.is_empty(), |this| {
+                this.child(sidebar_hint("Other machines, over SSH.", theme))
+            });
+        let add = ui::icon_button_with_tooltip("add-host", icons::PLUS, "Add Host…", theme)
+            .on_press(cx.listener(|this, _, window, cx| this.open_add_host_dialog(window, cx)));
+        sidebar_section("Hosts", add, rows, theme)
     }
 
     fn render_host_row(
@@ -980,27 +966,23 @@ impl WtmApp {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        ui::row(
+        sidebar_row(
             SharedString::from(format!("host-{}", host.name)),
             format!("{}, {}", host.name, host.destination),
             is_shown,
+            icons::SERVER,
+            theme.text_muted,
             theme,
         )
-        .flex()
-        .flex_col()
-        .gap(px(theme::SPACE_4))
         .child(
-            text_box(truncate_tail(&host.name, SIDEBAR_PATH_MAX_CHARS))
-                .line_height(px(18.0))
-                .text_size(px(ui::TEXT_BASE))
-                .text_color(theme.text),
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(theme.text)
+                .child(host.name.clone()),
         )
-        .child(
-            text_box(truncate_tail(&host.destination, SIDEBAR_PATH_MAX_CHARS))
-                .font_family(theme.font_mono)
-                .text_size(px(ui::TEXT_SM))
-                .text_color(theme.text_muted),
-        )
+        .tooltip(ui::tooltip(host.destination.clone()))
         .on_press(cx.listener({
             let host = host.clone();
             move |this, _, _window, cx| this.select_host(host.clone(), cx)
@@ -1062,7 +1044,7 @@ impl WtmApp {
             .justify_between()
             .gap(px(theme::SPACE_16))
             .px(px(theme::SPACE_16))
-            .pb(px(theme::SPACE_8))
+            .py(px(theme::SPACE_12))
             .child(
                 div()
                     .flex()
@@ -1072,17 +1054,9 @@ impl WtmApp {
                     .gap(px(theme::SPACE_8))
                     .text_size(px(ui::TEXT_SM))
                     .child(
-                        ui::reads_as(
-                            text_box(truncate_tail(&view.host.destination, 40)),
-                            "host-destination",
-                            view.host.destination.clone(),
-                        )
-                        .font_family(theme.font_mono)
-                        .text_color(theme.text_muted),
-                    )
-                    .child(
                         ui::announces(text_box(summary.clone()), "host-summary", summary, false)
-                            .text_color(theme.text_faint),
+                            .text_size(px(ui::TEXT_BASE))
+                            .text_color(theme.text_muted),
                     ),
             )
             .child(
@@ -1138,57 +1112,41 @@ impl WtmApp {
             .min_h_0()
             .min_w_0()
             .flex()
-            .justify_center()
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(LIST_MAX_WIDTH))
-                    .min_h_0()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(header)
-                    .when_some(view.error.clone(), |this, error| {
-                        this.child(
+            .flex_col()
+            .child(header)
+            .when_some(view.error.clone(), |this, error| {
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(theme::SPACE_12))
+                        .px(px(theme::SPACE_16))
+                        .pb(px(theme::SPACE_8))
+                        .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap(px(theme::SPACE_12))
-                                .px(px(theme::SPACE_16))
-                                .pb(px(theme::SPACE_8))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(ui::inline_error(error, &theme)),
-                                )
-                                .child(
-                                    ui::button(
-                                        "host-retry",
-                                        "Retry",
-                                        ButtonVariant::Secondary,
-                                        &theme,
-                                    )
-                                    .on_press(
-                                        cx.listener(|this, _, _window, cx| this.scan_host(cx)),
-                                    ),
-                                ),
+                                .flex_1()
+                                .min_w_0()
+                                .child(ui::inline_error(error, &theme)),
                         )
-                    })
-                    .when(!view.selected.is_empty(), |this| {
-                        this.child(self.render_selection_bar(
-                            view.selected.len(),
-                            if cfg!(windows) {
-                                "click toggles · Esc clears"
-                            } else {
-                                "click toggles · ⎋ clears"
-                            },
-                            &theme,
-                            cx,
-                        ))
-                    })
-                    .child(body),
-            )
+                        .child(
+                            ui::button("host-retry", "Retry", ButtonVariant::Secondary, &theme)
+                                .on_press(cx.listener(|this, _, _window, cx| this.scan_host(cx))),
+                        ),
+                )
+            })
+            .child(body)
+            .when(!view.selected.is_empty(), |this| {
+                this.child(self.render_selection_bar(
+                    view.selected.len(),
+                    if cfg!(windows) {
+                        "click toggles · Esc clears"
+                    } else {
+                        "click toggles · ⎋ clears"
+                    },
+                    &theme,
+                    cx,
+                ))
+            })
             .into_any_element()
     }
 
@@ -1225,7 +1183,8 @@ impl WtmApp {
                             return Vec::new();
                         };
                         let theme = this.chrome_theme(cx);
-                        let card_width = this.worktree_row_card_width(window);
+                        let card_width = this.row_width(window);
+                        let selecting = !view.selected.is_empty();
                         range
                             .filter_map(|display_ix| match *view.display_rows.get(display_ix)? {
                                 HostDisplayRow::RepoHeader { repo_ix } => {
@@ -1245,7 +1204,8 @@ impl WtmApp {
                                     let worktree = &repos[repo_ix].worktrees[wt_ix];
                                     let selected = view.selected.contains(&worktree.info.path);
                                     Some(Self::render_host_worktree_row(
-                                        worktree, row_ix, selected, card_width, &theme, cx,
+                                        worktree, row_ix, selected, selecting, card_width, &theme,
+                                        cx,
                                     ))
                                 }
                             })
@@ -1267,37 +1227,37 @@ impl WtmApp {
             .into_any_element()
     }
 
+    /// A worktree on a host. A click selects it for removal, so it has a
+    /// checkbox in place of its mark while the pointer is on it, or while any
+    /// is selected. The main worktree can't be removed and has none.
+    #[allow(clippy::too_many_arguments)]
     fn render_host_worktree_row(
         worktree: &wtm::remote::RemoteWorktree,
         row_ix: usize,
         selected: bool,
+        selecting: bool,
         card_width: f32,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let gutter = div()
-            .flex_none()
-            .w(px(ROW_CHECKBOX_SIZE))
-            .h(px(ROW_CHECKBOX_SIZE))
-            .flex()
-            .items_center()
-            .justify_center()
-            .when(selected, |this| {
-                this.child(ui::icon(icons::CHECK, 10.0, theme.accent))
-            });
-        let row = worktree_list::render_row(
-            &worktree.info,
-            row_ix,
+        let is_main = worktree.info.is_main;
+        let group = SharedString::from(if is_main {
+            String::new()
+        } else {
+            format!("host-row-{row_ix}")
+        });
+        let view = RowView {
             selected,
-            false,
-            worktree.size_bytes.map(remote::format_size),
-            card_width,
-            theme,
-            cx,
-        )
-        .flex_1()
-        .min_w_0();
-        let row = if worktree.info.is_main {
+            awaiting_status: false,
+            trailing: worktree.size_bytes.map(remote::format_size),
+            width: card_width,
+            checkbox: selecting && !is_main,
+            group: group.clone(),
+        };
+        let row = worktree_list::render_row(&worktree.info, row_ix, view, theme);
+        // The main worktree is the repository. `select_for_removal` refuses it,
+        // and the row says so by not being a control.
+        let row = if is_main {
             ui::disabled(row)
         } else {
             let path = worktree.info.path.clone();
@@ -1306,19 +1266,22 @@ impl WtmApp {
             }))
         };
         div()
+            .relative()
             .h(px(theme::LIST_ROW_PITCH))
-            .px(px(theme::SPACE_8))
             .pb(px(theme::LIST_ROW_PITCH - theme::LIST_ROW_HEIGHT))
-            .flex()
-            .items_center()
-            .gap(px(theme::SPACE_6))
-            .child(gutter)
+            .when(!is_main, |this| this.group(group.clone()))
             .child(row)
+            .when(!is_main, |this| {
+                this.child(
+                    row_check(div().id(("host-check", row_ix)), selected, theme)
+                        .when(!selecting, |this| this.opacity(0.0))
+                        .group_hover(group, |style| style.opacity(1.0)),
+                )
+            })
             .into_any_element()
     }
 
-    /// A repository's heading, aligned with the worktree cards under it:
-    /// the same checkbox gutter, then the card's own inner padding. Sized to
+    /// A repository's heading over its worktrees. Sized to
     /// `theme::LIST_ROW_PITCH` so repo headers and worktree cards share one
     /// exact height in `uniform_list` without clipping.
     fn render_host_repo_header(
@@ -1348,17 +1311,13 @@ impl WtmApp {
         div()
             .h(px(theme::LIST_ROW_PITCH))
             .px(px(theme::SPACE_8))
-            .pt(px(22.0))
-            .pb(px(theme::SPACE_8))
+            .pt(px(18.0))
             .flex()
             .items_center()
-            .gap(px(theme::SPACE_6))
-            .child(div().flex_none().w(px(ROW_CHECKBOX_SIZE)))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .px(px(theme::SPACE_8))
                     .flex()
                     .items_center()
                     .gap(px(theme::SPACE_8))

@@ -1,10 +1,10 @@
 //! The worktree list: the app's main surface.
 //!
-//! Each worktree is a two-line card — branch on top with its status pills,
-//! path and HEAD beneath in muted meta text — rather than a spreadsheet row.
-//! A worktree has one identity (its branch) and a few facts about it, and the
-//! card says so; columns would spend most of their width on padding and make
-//! the branch, the thing you actually scan for, no more prominent than a SHA.
+//! Each row answers two questions: which worktree is this, and what state is it
+//! in? The mark in front carries the state in shape and color, and the second
+//! line says it in words. Everything else is on the worktree's page
+//! ([`crate::detail_panel`]), unless the list has the window to itself: then
+//! there is room for the path and the commit too.
 //!
 //! Nothing here touches git: rows are [`WorktreeInfo`] values loaded by
 //! [`crate::data`].
@@ -13,35 +13,19 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use gpui::prelude::*;
-use gpui::{div, px, AnyElement, App, Div, FontWeight, Hsla, Stateful};
+use gpui::{div, px, AnyElement, App, Div, FontWeight, Hsla, SharedString, Stateful};
 use wtm::model::{WorktreeInfo, WorktreeStatus};
 
 use crate::assets::icons;
-use crate::detail_panel::{truncate_path_tail, truncate_tail};
-use crate::motion;
-use crate::theme::{Theme, LIST_ROW_HEIGHT, SPACE_4, SPACE_6, SPACE_8};
+use crate::detail_panel::truncate_path_tail;
+use crate::theme::{Theme, LIST_ROW_HEIGHT, SPACE_12, SPACE_2, SPACE_4, SPACE_8};
 use crate::ui;
 
-/// Character floor for the path once every never-shrink element on line 2
-/// is accounted for (see [`line2_layout`]) — room for a leading "…" plus a
-/// handful of characters of the worktree's own directory name, the part
-/// that actually disambiguates one worktree from another sharing the same
-/// parent. Honored whenever there's room to; [`PATH_ABSOLUTE_MIN_CHARS`] is
-/// the true last resort.
-const PATH_MIN_CHARS: usize = 8;
+/// The square in front of a row that holds its mark, or its checkbox.
+pub const MARK_SIZE: f32 = 16.0;
 
-/// The path's absolute last-resort floor, reached only if the status pills
-/// alone (which never shrink — see [`line2_layout`]) already consume
-/// nearly all of a pathologically narrow row. Still shows a leading "…"
-/// plus a couple of characters rather than disappearing outright.
-const PATH_ABSOLUTE_MIN_CHARS: usize = 3;
-
-/// Character floor for the branch name (line 1) — line 1 only ever
-/// competes with the `main` badge and the lock icon, both small and fixed,
-/// so in every supported window size it has far more room than this floor
-/// requires; kept only so the arithmetic in [`line1_max_chars`] can't
-/// produce a zero-or-negative budget in some future, narrower layout.
-const BRANCH_MIN_CHARS: usize = 6;
+/// From here on a row also shows its path and commit.
+const WIDE_ROW: f32 = 520.0;
 
 /// How the worktree list orders its rows, selectable via the list
 /// toolbar's sort control (`app::chrome::render_sort_control`). Persisted
@@ -152,278 +136,69 @@ fn status_key(info: &WorktreeInfo) -> u8 {
     }
 }
 
-/// One status pill/placeholder on a row's meta line: `color` is `Some` for
-/// a real status pill (dot + colored label, via `ui::pill`) and `None` for
-/// the plain muted placeholder text shown while status is still loading or
-/// genuinely unknown. The single source of truth both [`render_status_pills`]
-/// (what paints) and [`status_pills_reserve_px`] (how much room this row's
-/// #1 priority — pills never shrink, never clip — reserves for it) read
-/// from, so rendering and width-budgeting can never disagree about which
-/// pills a row shows.
-pub(crate) struct PillSpec {
-    pub(crate) label: String,
-    pub(crate) color: Option<Hsla>,
+/// A status in words, most urgent first: what is not safe yet, then how far the
+/// branch is from its remote, then whether the worktree is done.
+fn status_words(status: &WorktreeStatus) -> Vec<String> {
+    let count = |n: Option<usize>, what: &str| n.filter(|n| *n > 0).map(|n| format!("{n} {what}"));
+    let flag = |on: bool, word: &str| on.then(|| word.to_string());
+    [
+        flag(status.dirty, &format!("{} changed", status.dirty_count)),
+        count(status.ahead, "to push"),
+        count(status.behind, "to pull"),
+        flag(status.upstream_gone, "upstream gone"),
+        flag(status.merged, "merged"),
+        flag(status.new, "new"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
-/// Label for the dirty pill: the exact count, not just "dirty". `pub(crate)`
-/// so `detail_panel::status_pills` shares this exact wording.
-pub(crate) fn dirty_pill_label(n: usize) -> String {
-    match n {
-        1 => "1 dirty".to_string(),
-        n => format!("{n} dirty"),
-    }
-}
-
-/// Status pills for a row, in the order they matter when scanning: what
-/// blocks you (dirty, missing), then how far the branch has drifted.
+/// A row's state in words, for the screen and for screen readers.
 ///
-/// Missing status is shown as a placeholder rather than as "clean" — calling a
-/// dirty worktree clean is the one wrong answer here, so an unknown state
-/// always looks unknown.
-fn pill_specs(info: &WorktreeInfo, awaiting_status: bool, theme: &Theme) -> Vec<PillSpec> {
+/// A status that is not known is never called clean: that is the one wrong
+/// answer here.
+pub(crate) fn status_text(info: &WorktreeInfo, awaiting_status: bool, separator: &str) -> String {
+    let Some(status) = info.status.as_ref().filter(|_| !info.is_missing) else {
+        return match (info.is_missing, awaiting_status) {
+            (true, _) => "folder missing",
+            (false, true) => "checking…",
+            (false, false) => "status unknown",
+        }
+        .to_string();
+    };
+    let words = status_words(status);
+    if words.is_empty() {
+        return "clean".to_string();
+    }
+    words.join(separator)
+}
+
+/// The mark in front of a worktree: what most deserves attention about it.
+pub(crate) fn mark(info: &WorktreeInfo, theme: &Theme) -> (&'static str, Hsla) {
+    let status = info.status.as_ref();
+    let is = |flag: fn(&WorktreeStatus) -> bool| status.is_some_and(flag);
     if info.is_missing {
-        return vec![PillSpec {
-            label: "missing".to_string(),
-            color: Some(theme.danger),
-        }];
-    }
-
-    let Some(status) = &info.status else {
-        let text = if awaiting_status { "…" } else { "-" };
-        return vec![PillSpec {
-            label: text.to_string(),
-            color: None,
-        }];
-    };
-
-    status_pill_specs(status, theme)
-}
-
-/// Colored status pills for a known, present [`WorktreeStatus`] — dirty,
-/// ahead/behind, gone, merged — in the order they matter when scanning.
-/// `pub(crate)` so `detail_panel::status_pills` shares this exact list
-/// (and thus rendering) instead of a second, driftable copy — the list row
-/// and the detail panel must never disagree about which pills a status
-/// produces.
-pub(crate) fn status_pill_specs(status: &WorktreeStatus, theme: &Theme) -> Vec<PillSpec> {
-    let mut specs = Vec::new();
-    if status.dirty {
-        specs.push(PillSpec {
-            label: dirty_pill_label(status.dirty_count),
-            color: Some(theme.warning),
-        });
-    }
-    if let Some(ahead) = status.ahead.filter(|n| *n > 0) {
-        specs.push(PillSpec {
-            label: format!("{ahead} ahead"),
-            color: Some(theme.success),
-        });
-    }
-    if let Some(behind) = status.behind.filter(|n| *n > 0) {
-        specs.push(PillSpec {
-            label: format!("{behind} behind"),
-            color: Some(theme.info),
-        });
-    }
-    if status.upstream_gone {
-        specs.push(PillSpec {
-            label: "gone".to_string(),
-            color: Some(theme.danger),
-        });
-    }
-    if status.merged {
-        // `success_muted` keeps `merged` recognizably in the `success`
-        // family while staying quieter than the needs-attention pills
-        // (`dirty`/`gone`) that can appear earlier in this same list.
-        specs.push(PillSpec {
-            label: "merged".to_string(),
-            color: Some(theme.success_muted),
-        });
-    }
-    if status.new {
-        specs.push(PillSpec {
-            label: "new".to_string(),
-            color: Some(theme.info),
-        });
-    }
-    specs
-}
-
-/// Renders [`pill_specs`]'s output as a single flex-row group: a real
-/// `ui::pill` for each colored spec, or plain `text_ghost` text for the
-/// loading/unknown placeholder. `None` when `specs` is empty.
-///
-/// The colored-pill group (never the placeholder) is wrapped in
-/// [`motion::fade_quick`], keyed to this row, so status resolving from a
-/// placeholder into a real answer gets one fade-in rather than popping in.
-fn render_status_pills(
-    specs: &[PillSpec],
-    theme: &Theme,
-    row_ix: usize,
-    cx: &App,
-) -> Option<AnyElement> {
-    if specs.is_empty() {
-        return None;
-    }
-    let is_real = specs.iter().any(|spec| spec.color.is_some());
-    let group = div()
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap(px(SPACE_8))
-        .children(specs.iter().map(|spec| {
-            match spec.color {
-                Some(color) => ui::pill(spec.label.clone(), color).into_any_element(),
-                None => div()
-                    .flex_none()
-                    .text_color(theme.text_ghost)
-                    .child(spec.label.clone())
-                    .into_any_element(),
-            }
-        }));
-    Some(if is_real {
-        motion::fade_quick(("worktree-pills", row_ix), group, cx).into_any_element()
+        (icons::WARNING, theme.danger)
+    } else if is(|s| s.dirty) {
+        (icons::PENCIL, theme.warning)
+    } else if info.is_main {
+        (icons::HOUSE, theme.text_muted)
+    } else if is(|s| s.merged) {
+        (icons::GIT_MERGE, theme.success_muted)
+    } else if is(|s| s.upstream_gone) {
+        (icons::CIRCLE_SLASH, theme.danger)
+    } else if is(|s| s.ahead.is_some_and(|n| n > 0)) {
+        (icons::ARROW_UP, theme.info)
+    } else if is(|s| s.behind.is_some_and(|n| n > 0)) {
+        (icons::ARROW_DOWN, theme.info)
     } else {
-        group.into_any_element()
-    })
-}
-
-/// Reserved width for a `ui::main_badge`-shaped chip: `SPACE_6` padding on
-/// both sides plus its label text — mirrors `ui::main_badge`'s own layout
-/// exactly so this reservation never drifts from what it actually paints.
-fn badge_reserve_px(label: &str) -> f32 {
-    SPACE_6 * 2.0 + label.chars().count() as f32 * ui::CHAR_WIDTH_APPROX
-}
-
-/// Reserved width for one `ui::pill`: its 6px dot, the `SPACE_4` gap to the
-/// label, and the label text — mirrors `ui::pill`'s own layout exactly, the
-/// same reasoning as [`badge_reserve_px`].
-fn pill_reserve_px(label: &str) -> f32 {
-    6.0 + SPACE_4 + label.chars().count() as f32 * ui::CHAR_WIDTH_APPROX
-}
-
-/// Total width [`pill_specs`]' output reserves on the line: every pill's
-/// (or placeholder's) own width, plus the `SPACE_8` gaps between them —
-/// this row's #1 priority (pills never shrink, never clip) is enforced
-/// entirely by reserving this much room for them *before* the path gets
-/// whatever's left, never by shrinking a pill itself.
-fn status_pills_reserve_px(specs: &[PillSpec]) -> f32 {
-    if specs.is_empty() {
-        return 0.0;
-    }
-    let content: f32 = specs
-        .iter()
-        .map(|spec| match spec.color {
-            Some(_) => pill_reserve_px(&spec.label),
-            None => spec.label.chars().count() as f32 * ui::CHAR_WIDTH_APPROX,
-        })
-        .sum();
-    let gaps = (specs.len() - 1) as f32 * SPACE_8;
-    content + gaps
-}
-
-/// Budgets line 1 (branch name, `main` badge, lock icon) against
-/// `inner_width` — the row's live-computed content width (see
-/// `app::chrome::WtmApp::worktree_row_card_width`). The branch name is
-/// this row's heaviest text and only ever competes with the badge/lock,
-/// both small and fixed, so — unlike the path on line 2 — it rarely needs
-/// to lean on [`BRANCH_MIN_CHARS`] in practice: the branch name truncates
-/// only after the path has nothing left to give.
-fn line1_max_chars(inner_width: f32, is_main: bool, is_locked: bool) -> usize {
-    let children = 1 + usize::from(is_main) + usize::from(is_locked);
-    let mut reserved = 0.0;
-    if is_main {
-        reserved += badge_reserve_px("main");
-    }
-    if is_locked {
-        reserved += 11.0; // ui::icon's own fixed glyph size, no label
-    }
-    let gaps = (children - 1) as f32 * SPACE_8;
-    let budget_px = (inner_width - reserved - gaps).max(0.0);
-    ((budget_px / ui::CHAR_WIDTH_APPROX).floor() as usize).max(BRANCH_MIN_CHARS)
-}
-
-/// The outcome of budgeting line 2's never-shrink elements against
-/// `inner_width`: whether the sha/age are shown at all, and how many
-/// characters the path gets.
-struct Line2Layout {
-    path_max_chars: usize,
-    show_sha: bool,
-    show_age: bool,
-}
-
-/// Budgets line 2 (folder icon, path, status pills, HEAD sha, relative
-/// age) against `inner_width` — the row's actual, live-computed content
-/// width, not a flat character cap that can't tell a 900px window from a
-/// 1400px one.
-///
-/// Priority order (status is the reason the row exists): the status pills
-/// are reserved for in full and never shrink; the sha and then the age (the
-/// least essential of the two, since it's furthest from the pills that
-/// matter) are the first things dropped *entirely*, before the path would
-/// otherwise fall below [`PATH_MIN_CHARS`]; the path always gets *some*
-/// room, shrinking first and furthest of everything on the line.
-fn line2_layout(
-    inner_width: f32,
-    pill_specs: &[PillSpec],
-    sha: Option<&str>,
-    age: Option<&str>,
-) -> Line2Layout {
-    // The folder icon (`ui::meta`'s own 11px glyph) plus its `SPACE_4` gap
-    // to the path text — always present, mirrors `ui::meta`'s own layout.
-    let icon_reserve = 11.0 + SPACE_4;
-    let pills_reserve = status_pills_reserve_px(pill_specs);
-    let sha_reserve = sha.map(|s| s.chars().count() as f32 * ui::CHAR_WIDTH_APPROX);
-    let age_reserve = age.map(|a| a.chars().count() as f32 * ui::CHAR_WIDTH_APPROX);
-
-    let budget = |show_sha: bool, show_age: bool| -> usize {
-        let mut children = 1 + pill_specs.len(); // path + pills
-        let mut extra = 0.0;
-        if show_sha {
-            children += 1;
-            extra += sha_reserve.unwrap_or(0.0);
-        }
-        if show_age {
-            children += 1;
-            extra += age_reserve.unwrap_or(0.0);
-        }
-        let gaps = (children.saturating_sub(1)) as f32 * SPACE_8;
-        let reserved = icon_reserve + pills_reserve + extra + gaps;
-        ((inner_width - reserved) / ui::CHAR_WIDTH_APPROX)
-            .floor()
-            .max(0.0) as usize
-    };
-
-    let everything = budget(sha.is_some(), age.is_some());
-    if everything >= PATH_MIN_CHARS || (sha.is_none() && age.is_none()) {
-        return Line2Layout {
-            path_max_chars: everything.max(PATH_ABSOLUTE_MIN_CHARS),
-            show_sha: sha.is_some(),
-            show_age: age.is_some(),
-        };
-    }
-
-    // Drop age first — the least essential of the two.
-    let without_age = budget(sha.is_some(), false);
-    if without_age >= PATH_MIN_CHARS || sha.is_none() {
-        return Line2Layout {
-            path_max_chars: without_age.max(PATH_ABSOLUTE_MIN_CHARS),
-            show_sha: sha.is_some(),
-            show_age: false,
-        };
-    }
-
-    // Drop the sha too. Pills themselves are never touched by this
-    // function — they were already fully reserved for above.
-    Line2Layout {
-        path_max_chars: budget(false, false).max(PATH_ABSOLUTE_MIN_CHARS),
-        show_sha: false,
-        show_age: false,
+        (icons::GIT_BRANCH, theme.text_faint)
     }
 }
 
-/// What a screen reader says for a row: everything the card shows, with the
-/// full path, and without the colors that carry meaning on screen.
+/// What a screen reader says for a row: everything it shows and the full path,
+/// without the colors that carry meaning on screen.
 fn row_name(info: &WorktreeInfo, awaiting_status: bool, trailing: Option<&str>) -> String {
     let mut parts = vec![info.display_name().to_string()];
     if info.is_main {
@@ -432,215 +207,136 @@ fn row_name(info: &WorktreeInfo, awaiting_status: bool, trailing: Option<&str>) 
     if info.is_locked {
         parts.push("locked".to_string());
     }
-    parts.push(status_text(info, awaiting_status));
+    parts.push(status_text(info, awaiting_status, ", "));
     parts.push(ui::display_path(&info.path));
     parts.extend(trailing.map(str::to_string));
     parts.join(", ")
 }
 
-/// The status pills in words.
-pub(crate) fn status_text(info: &WorktreeInfo, awaiting_status: bool) -> String {
-    let Some(status) = info.status.as_ref().filter(|_| !info.is_missing) else {
-        return match (info.is_missing, awaiting_status) {
-            (true, _) => "folder missing",
-            (false, true) => "status loading",
-            (false, false) => "status unknown",
-        }
-        .to_string();
-    };
-    let specs = status_pill_specs(status, &Theme::dark());
-    if specs.is_empty() {
-        return "clean".to_string();
-    }
-    let words: Vec<&str> = specs
-        .iter()
-        .map(|spec| match spec.label.as_str() {
-            "gone" => "upstream gone",
-            label => label,
-        })
-        .collect();
-    words.join(", ")
+/// Everything about a row that is not the worktree itself.
+pub struct RowView {
+    pub selected: bool,
+    pub awaiting_status: bool,
+    /// On the right: the age of the last commit, or a host's disk usage.
+    /// `None` while it is not known, which shows nothing.
+    pub trailing: Option<String>,
+    /// How wide the row is, in points.
+    pub width: f32,
+    /// Leave the mark's place to the caller's checkbox: always, or while the
+    /// pointer is over the group with this name.
+    pub checkbox: bool,
+    pub group: SharedString,
 }
 
-/// One worktree card. Returns a stateful element so the caller can attach
-/// click handling without this module knowing about the app's state.
-///
-/// `trailing` is shown muted at the far right of the meta line, right of
-/// the existing path/status/HEAD info: the local list passes
-/// `data::relative_age` of the worktree's HEAD commit, a host's list its
-/// disk usage. `None` (still loading, no resolvable HEAD, or not sized)
-/// renders nothing rather than a placeholder — an empty space reads better
-/// than a guess.
-///
-/// `card_width` is this card's own live-computed width — see
-/// `app::chrome::WtmApp::worktree_row_card_width`'s doc for the full
-/// derivation. [`line1_max_chars`]/[`line2_layout`] budget from it directly
-/// (rather than a flat character cap that can't tell a narrow window from a
-/// wide one) in priority order: pills and the `main` badge/lock never
-/// shrink or clip; the branch name and then the path give way, in that
-/// order; the sha and age are dropped outright before a pill ever would be.
-///
-/// `cx` is only ever read for [`motion::reduced`] inside
-/// [`render_status_pills`]'s fade-in wrapper, never for color.
-#[allow(clippy::too_many_arguments)]
+/// One worktree. The caller adds the click handling, so this module does not
+/// need to know the app's state.
 pub fn render_row(
     info: &WorktreeInfo,
     row_ix: usize,
-    selected: bool,
-    awaiting_status: bool,
-    trailing: Option<String>,
-    card_width: f32,
+    view: RowView,
     theme: &Theme,
-    cx: &App,
 ) -> Stateful<Div> {
-    // Takes `&Theme` directly rather than resolving `Theme::of(cx)` itself:
-    // `app::chrome::render_list`'s `uniform_list` processor already computes
-    // `self.chrome_theme(cx)` once per visible range — the copy with
-    // `Theme::tab_stops` forced to `false` while a dialog covers the list
-    // (see that field's doc) — and resolving it fresh here would silently
-    // discard that, letting a row underneath an open dialog register as a
-    // real Tab stop.
-    let theme = *theme;
+    let trailing = view.trailing.as_deref();
+    let name = row_name(info, view.awaiting_status, trailing);
+    let status = status_text(info, view.awaiting_status, " · ");
+    let (icon, color) = mark(info, theme);
+    let where_at = (view.width >= WIDE_ROW).then(|| {
+        // The end of a path is the part that tells worktrees apart, so it is
+        // the start that gives way.
+        let room = view.width - 200.0 - status.chars().count() as f32 * ui::CHAR_WIDTH_APPROX;
+        let path = ui::display_path(&info.path);
+        let path = truncate_path_tail(&path, (room / ui::CHAR_WIDTH_APPROX).max(12.0) as usize);
+        (path, info.head.clone().unwrap_or_default())
+    });
 
-    // `ui::row` applies its own `SPACE_8` padding on both edges before
-    // either line's content starts.
-    let inner_width = (card_width - SPACE_8 * 2.0).max(0.0);
-
-    let name_max_chars = line1_max_chars(inner_width, info.is_main, info.is_locked);
-    let display_name = truncate_tail(info.display_name(), name_max_chars);
-    // `CHAR_WIDTH_APPROX` is a guess for this proportional face, so the text
-    // takes the width it needs, up to the room the line has.
-    let name_max_width = name_max_chars as f32 * ui::CHAR_WIDTH_APPROX;
-
-    let specs = pill_specs(info, awaiting_status, &theme);
-    let sha = info.head.as_deref();
-    let layout = line2_layout(inner_width, &specs, sha, trailing.as_deref());
-    let path_text = display_path(info, layout.path_max_chars);
-    // Same reason as `name_max_width`: `CHAR_WIDTH_APPROX` is an estimate
-    // (and fallback glyphs like `…`, CJK, or emoji can be wider), so cap the
-    // path with `max_w` instead of a fixed `.w(...)` that would clip the tail
-    // `display_path` just preserved.
-    let path_max_width = layout.path_max_chars as f32 * ui::CHAR_WIDTH_APPROX;
-
-    // A two-line card at `LIST_ROW_HEIGHT`: `ui::row` owns the radius and
-    // the hover/selection wash; this function only lays out the two lines
-    // inside it and centers them in the fixed height, since neither line
-    // alone fills it.
-    let name = row_name(info, awaiting_status, trailing.as_deref());
-    ui::row(("worktree", row_ix), name, selected, &theme)
+    ui::row(("worktree", row_ix), name, view.selected, theme)
         .h(px(LIST_ROW_HEIGHT))
         .flex()
-        .flex_col()
-        .justify_center()
-        .gap(px(SPACE_4))
+        .items_center()
+        .gap(px(SPACE_12))
         .child(
             div()
+                .size(px(MARK_SIZE))
+                .flex_none()
                 .flex()
-                .min_w_0()
                 .items_center()
-                .gap(px(SPACE_8))
-                .overflow_hidden()
-                .child(
-                    // The branch name must out-weigh everything else on the
-                    // row: `TEXT_BASE`/500 weight, the heaviest text this
-                    // card ever shows. Truncated names still get their full
-                    // text via a tooltip.
-                    //
-                    // `.id(..)` because
-                    // `.tooltip(..)` is `StatefulInteractiveElement`-only.
-                    div()
-                        .id(("worktree-name", row_ix))
-                        .flex_none()
-                        .max_w(px(name_max_width))
-                        .truncate()
-                        .text_size(px(ui::TEXT_BASE))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.text)
-                        .child(display_name)
-                        .tooltip(ui::tooltip(info.display_name().to_string())),
-                )
-                .when(info.is_main, |this| this.child(ui::main_badge(&theme)))
-                .when(info.is_locked, |this| {
-                    this.child(ui::icon(icons::LOCK, 11.0, theme.text_ghost))
-                }),
+                .justify_center()
+                .when(view.checkbox, |this| this.opacity(0.0))
+                .group_hover(view.group, |style| style.opacity(0.0))
+                .child(ui::icon(icon, 14.0, color)),
         )
         .child(
             div()
-                .flex()
+                .flex_1()
                 .min_w_0()
-                .items_center()
-                .gap(px(SPACE_8))
-                .overflow_hidden()
-                .text_size(px(ui::TEXT_SM))
+                .flex()
+                .flex_col()
+                .gap(px(SPACE_2))
                 .child(
-                    // Built by hand rather than through `ui::meta` (whose
-                    // inner text has no definite width of its own) so the
-                    // path text can carry one — see this function's own doc
-                    // and the branch-name comment above. Visually identical
-                    // to `ui::meta`'s own recipe (11px `FOLDER` icon,
-                    // `SPACE_4` gap, `FONT_MONO`/`TEXT_SM`/`text_muted`
-                    // label) — truncating from the *start*, keeping the
-                    // worktree's own directory name.
                     div()
-                        .id(("worktree-path", row_ix))
-                        .flex_none()
                         .flex()
+                        .min_w_0()
                         .items_center()
                         .gap(px(SPACE_4))
-                        .child(ui::icon(icons::FOLDER, 11.0, theme.text_ghost))
+                        .line_height(px(18.0))
                         .child(
                             div()
-                                .flex_none()
-                                .max_w(px(path_max_width))
+                                .id(("worktree-name", row_ix))
+                                .min_w_0()
                                 .truncate()
-                                .debug_selector(|| "worktree-path-text".to_string())
-                                .font_family(theme.font_mono)
-                                .text_color(theme.text_muted)
-                                .child(path_text),
+                                .text_size(px(ui::TEXT_BASE))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text)
+                                .child(info.display_name().to_string())
+                                .tooltip(ui::tooltip(format!(
+                                    "{}\n{}",
+                                    info.display_name(),
+                                    info.path.display()
+                                ))),
                         )
-                        .tooltip(ui::tooltip(info.path.display().to_string())),
+                        .when(info.is_locked, |this| {
+                            this.child(ui::icon(icons::LOCK, 11.0, theme.text_faint))
+                        }),
                 )
-                .when_some(
-                    render_status_pills(&specs, &theme, row_ix, cx),
-                    |this, pills| this.child(pills),
-                )
-                .when(layout.show_sha, |this| {
-                    // HEAD is a sha in meta position — `FONT_MONO`, same as
-                    // the path beside it, so columns of shas line up.
-                    this.child(
-                        div()
-                            .flex_none()
-                            .font_family(ui::FONT_MONO)
-                            .text_color(theme.text_ghost)
-                            .child(sha.unwrap_or_default().to_string()),
-                    )
-                })
-                .when(layout.show_age, |this| {
-                    this.child(
-                        div()
-                            .flex_none()
-                            .text_color(theme.text_ghost)
-                            .child(trailing.as_deref().unwrap_or("").to_string()),
-                    )
-                }),
+                .child(
+                    div()
+                        .flex()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(SPACE_12))
+                        .line_height(px(16.0))
+                        .text_size(px(ui::TEXT_SM))
+                        .text_color(theme.text_muted)
+                        .child(
+                            div()
+                                .min_w_0()
+                                .when(where_at.is_some(), |this| this.flex_none())
+                                .truncate()
+                                .child(status),
+                        )
+                        .when_some(where_at, |this, (path, head)| {
+                            let mono = || div().flex_none().font_family(theme.font_mono);
+                            this.child(mono().text_color(theme.text_faint).child(path))
+                                .child(mono().text_color(theme.text_ghost).child(head))
+                        }),
+                ),
         )
+        .when_some(view.trailing, |this, trailing| {
+            this.child(
+                div()
+                    .flex_none()
+                    .text_size(px(ui::TEXT_XS))
+                    .text_color(theme.text_faint)
+                    .child(trailing),
+            )
+        })
 }
 
-/// The count text at the head of the list: "N worktrees" normally, or "N of
-/// M worktrees" while a filter (`shown < total`) narrows what is visible —
-/// the exact wording the type-to-filter feature promises, so the header
-/// itself is proof the filter is doing something rather than the list
-/// simply being short.
+/// How many worktrees there are, or "N of M" while a filter hides some.
 ///
 /// `announce` is for typing in the filter. Otherwise the count would be read
 /// out again each time a dialog closes and the list comes back.
-pub fn render_header(
-    shown: usize,
-    total: usize,
-    loading: bool,
-    announce: bool,
-    cx: &App,
-) -> impl IntoElement {
+pub fn render_header(shown: usize, total: usize, announce: bool, cx: &App) -> impl IntoElement {
     let theme = Theme::of(cx);
     let count_text = if shown == total {
         match total {
@@ -651,37 +347,24 @@ pub fn render_header(
         format!("{shown} of {total} worktrees")
     };
 
-    // The count is `flex_none()` (always its full natural width, so a
-    // narrow allocation instead forces the toolbar row's own `flex_wrap()`
-    // to drop the actions group to its own line rather than clipping
-    // digits); the "· loading status…" suffix is disposable — it repeats
-    // what the titlebar's spinner already shows — so it absorbs whatever
-    // shrink pressure is left instead.
     div()
         .flex()
+        .flex_1()
         .min_w_0()
         .items_center()
         .gap(px(SPACE_8))
         .text_size(px(ui::TEXT_SM))
-        .text_color(theme.text_faint)
+        .text_color(theme.text_muted)
         .child(
             if announce {
                 ui::announces(div(), "worktree-count", count_text.clone(), false)
             } else {
                 ui::reads_as(div(), "worktree-count", count_text.clone())
             }
-            .flex_none()
+            .min_w_0()
+            .truncate()
             .child(count_text),
         )
-        .when(loading, |this| {
-            this.child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(theme.text_ghost)
-                    .child(ui::text("· loading status…")),
-            )
-        })
 }
 
 /// Shown in place of the list when a repository has no worktrees — the
@@ -720,130 +403,84 @@ pub fn render_no_repo(action: AnyElement, cx: &App) -> impl IntoElement {
     )
 }
 
-/// Home-relative path (via [`ui::display_path`]), so the common case reads
-/// as `~/code/project` rather than an absolute path that pushes the
-/// interesting part off screen — then capped to `max_chars` (the line 2
-/// budget [`line2_layout`] computed) with a leading ellipsis so the
-/// worktree's own directory name (the tail) survives, the same
-/// `truncate_path_tail` mechanism `detail_panel`'s Path row uses and for
-/// the same reason (see that function's doc).
-fn display_path(info: &WorktreeInfo, max_chars: usize) -> String {
-    truncate_path_tail(&ui::display_path(&info.path), max_chars)
-}
-
 #[cfg(test)]
-mod layout_tests {
+mod row_tests {
     use super::*;
 
-    fn dirty_pill() -> PillSpec {
-        PillSpec {
-            label: "dirty".to_string(),
-            color: Some(Hsla {
-                h: 0.1,
-                s: 0.5,
-                l: 0.5,
-                a: 1.0,
-            }),
-        }
-    }
-
-    fn gone_pill() -> PillSpec {
-        PillSpec {
-            label: "gone".to_string(),
-            color: Some(Hsla {
-                h: 0.0,
-                s: 0.5,
-                l: 0.5,
-                a: 1.0,
-            }),
-        }
-    }
-
-    fn merged_pill() -> PillSpec {
-        PillSpec {
-            label: "merged".to_string(),
-            color: Some(Hsla {
-                h: 0.4,
-                s: 0.5,
-                l: 0.5,
-                a: 1.0,
-            }),
+    fn worktree(status: Option<WorktreeStatus>) -> WorktreeInfo {
+        WorktreeInfo {
+            name: "x".into(),
+            path: PathBuf::from("/tmp/x"),
+            branch: Some("x".into()),
+            head: None,
+            is_main: false,
+            is_missing: false,
+            is_locked: false,
+            lock_reason: None,
+            head_time: None,
+            is_prunable: false,
+            status,
         }
     }
 
     #[test]
-    fn dirty_pill_label_covers_singular_plural_and_zero() {
-        assert_eq!(dirty_pill_label(1), "1 dirty");
-        assert_eq!(dirty_pill_label(2), "2 dirty");
-        assert_eq!(dirty_pill_label(42), "42 dirty");
-        // No real call site renders this, but it must stay total.
-        assert_eq!(dirty_pill_label(0), "0 dirty");
-    }
-
-    #[test]
-    fn status_pills_reserve_is_zero_for_an_empty_row() {
-        assert_eq!(status_pills_reserve_px(&[]), 0.0);
-    }
-
-    #[test]
-    fn line2_layout_shows_everything_when_there_is_plenty_of_room() {
-        let specs = [dirty_pill()];
-        let layout = line2_layout(500.0, &specs, Some("abc1234"), Some("5mo"));
-        assert!(layout.show_sha);
-        assert!(layout.show_age);
-        assert!(
-            layout.path_max_chars >= PATH_MIN_CHARS,
-            "plenty of room should give the path more than its floor, got {}",
-            layout.path_max_chars
+    fn every_status_has_words_and_the_urgent_one_comes_first() {
+        let all = WorktreeStatus {
+            dirty: true,
+            dirty_count: 3,
+            ahead: Some(1),
+            behind: Some(2),
+            upstream_gone: true,
+            merged: true,
+            new: true,
+            unique_commits: None,
+        };
+        assert_eq!(
+            status_text(&worktree(Some(all)), false, " · "),
+            "3 changed · 1 to push · 2 to pull · upstream gone · merged · new"
         );
+        let even = WorktreeStatus {
+            ahead: Some(0),
+            behind: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(status_text(&worktree(Some(even)), false, ", "), "clean");
     }
 
     #[test]
-    fn line2_layout_drops_age_before_sha_under_pressure() {
-        // Age (least essential) goes first.
-        let specs = [dirty_pill()];
-        let layout = line2_layout(200.0, &specs, Some("abc1234"), Some("5mo"));
-        assert!(layout.show_sha, "sha should still be shown here");
-        assert!(!layout.show_age, "age should be the first thing dropped");
-        assert!(layout.path_max_chars >= PATH_MIN_CHARS);
+    fn a_status_that_is_not_known_is_never_called_clean() {
+        let mut info = worktree(None);
+        assert_eq!(status_text(&info, true, ", "), "checking…");
+        assert_eq!(status_text(&info, false, ", "), "status unknown");
+        info.status = Some(WorktreeStatus::default());
+        info.is_missing = true;
+        assert_eq!(status_text(&info, false, ", "), "folder missing");
     }
 
     #[test]
-    fn line2_layout_drops_sha_too_once_dropping_age_alone_is_not_enough() {
-        let specs = [dirty_pill()];
-        let layout = line2_layout(150.0, &specs, Some("abc1234"), Some("5mo"));
-        assert!(!layout.show_sha);
-        assert!(!layout.show_age);
-        assert!(layout.path_max_chars >= PATH_ABSOLUTE_MIN_CHARS);
-    }
-
-    #[test]
-    fn line2_layout_never_lets_the_path_disappear_even_under_extreme_pill_pressure() {
-        // Three pills eating nearly the whole row and no sha/age left to
-        // drop — the path still gets *something*, never zero, without this
-        // function panicking on an underflow. Pills themselves are never
-        // asked to shrink, down to a pathologically zero-width row.
-        let specs = [dirty_pill(), gone_pill(), merged_pill()];
-        let layout = line2_layout(175.0, &specs, None, None);
-        assert!(!layout.show_sha);
-        assert!(!layout.show_age);
-        assert_eq!(layout.path_max_chars, PATH_ABSOLUTE_MIN_CHARS);
-
-        let layout = line2_layout(0.0, &specs, Some("abc1234"), Some("5mo"));
-        assert_eq!(layout.path_max_chars, PATH_ABSOLUTE_MIN_CHARS);
-    }
-
-    #[test]
-    fn line1_max_chars_gives_the_branch_name_less_room_when_badge_and_lock_are_present() {
-        let bare = line1_max_chars(300.0, false, false);
-        let with_badge_and_lock = line1_max_chars(300.0, true, true);
-        assert!(with_badge_and_lock < bare);
-        assert!(with_badge_and_lock >= BRANCH_MIN_CHARS);
-    }
-
-    #[test]
-    fn line1_max_chars_floors_at_branch_min_chars_when_the_row_is_pathologically_narrow() {
-        assert_eq!(line1_max_chars(10.0, true, true), BRANCH_MIN_CHARS);
+    fn the_mark_shows_what_can_be_lost_before_anything_else() {
+        let theme = Theme::dark();
+        let done = WorktreeStatus {
+            merged: true,
+            upstream_gone: true,
+            ..Default::default()
+        };
+        let mut info = worktree(Some(done.clone()));
+        assert_eq!(mark(&info, &theme).0, icons::GIT_MERGE);
+        info.status = Some(WorktreeStatus {
+            dirty: true,
+            dirty_count: 1,
+            ..done
+        });
+        assert_eq!(mark(&info, &theme).0, icons::PENCIL);
+        info.is_main = true;
+        assert_eq!(
+            mark(&info, &theme).0,
+            icons::PENCIL,
+            "main can be dirty too"
+        );
+        info.is_missing = true;
+        assert_eq!(mark(&info, &theme).0, icons::WARNING);
     }
 }
 
@@ -993,54 +630,5 @@ mod sort_tests {
                 "main must sort first under {mode:?}"
             );
         }
-    }
-
-    // Needs text layout, which Coffee's tests have only in a real window.
-    #[cfg(not(coffee))]
-    #[gpui::test]
-    fn path_box_is_not_clipped_below_its_shaped_width(cx: &mut gpui::TestAppContext) {
-        struct RowHarness {
-            info: WorktreeInfo,
-        }
-
-        impl Render for RowHarness {
-            fn render(
-                &mut self,
-                _window: &mut gpui::Window,
-                cx: &mut Context<Self>,
-            ) -> impl IntoElement {
-                let theme = Theme::of(cx);
-                div().w(px(600.0)).child(render_row(
-                    &self.info, 0, false, false, None, 600.0, &theme, cx,
-                ))
-            }
-        }
-
-        // Emoji glyphs measure wider than `CHAR_WIDTH_APPROX` (13.2px vs 7.2px
-        // in gpui's test text system). With `.w(chars * CHAR_WIDTH_APPROX)`,
-        // the path box is forced narrower than its shaped text and clipped;
-        // with `.max_w(path_max_chars * CHAR_WIDTH_APPROX)`, it takes the width
-        // the text actually needs.
-        let path = PathBuf::from("/tmp/🚀/🚀/🚀/🚀/🚀");
-        let char_estimate =
-            path.display().to_string().chars().count() as f32 * ui::CHAR_WIDTH_APPROX;
-        let mut info = wt("feat", false, Some(clean()));
-        info.path = path;
-
-        let (_, cx) = cx.add_window_view(|_, cx| {
-            crate::theme::init(cx);
-            RowHarness { info }
-        });
-        cx.run_until_parked();
-
-        let bounds = cx
-            .debug_bounds("worktree-path-text")
-            .expect("path text bounds recorded");
-        assert!(
-            f32::from(bounds.size.width) > char_estimate + 10.0,
-            "path box width {} should grow past the char estimate {}",
-            f32::from(bounds.size.width),
-            char_estimate
-        );
     }
 }

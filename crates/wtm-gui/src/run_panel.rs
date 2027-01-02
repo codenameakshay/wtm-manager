@@ -238,7 +238,7 @@ pub fn render(
             // easy to skim past.
             div().px(px(SPACE_16)).pb(px(SPACE_2)).child(ui::meta(
                 icons::FOLDER,
-                state.target.path.display().to_string(),
+                ui::display_path(&state.target.path),
                 theme,
             )),
         )

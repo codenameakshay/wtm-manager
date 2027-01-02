@@ -18,7 +18,7 @@
 //!
 //! # Paint
 //!
-//! The field is an inset well (`theme.surface_inset`); focus adds a
+//! The field is a box (`theme.control`); focus adds a
 //! stronger edge (see [`TextInput::render`]'s use of
 //! [`crate::ui::focus_ring`]), the placeholder reads at `text_faint`, and
 //! the caret/selection band paint from `Theme`'s dedicated
@@ -1027,9 +1027,9 @@ impl Render for TextInput {
                 .px(px(SPACE_8))
                 .py(px(SPACE_6))
                 .rounded(px(RADIUS_CONTROL))
-                .bg(theme.surface_inset)
+                .bg(theme.control)
                 .border_1()
-                .border_color(theme.border)
+                .border_color(theme.border_strong)
                 .when(focused, ui::focus_ring(&theme))
         };
 
