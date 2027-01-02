@@ -4088,7 +4088,13 @@ fn overview_scroll_resets_on_selection_change_and_stays_on_in_place_reload(
     cx: &mut TestAppContext,
 ) {
     let fx = Fixture::new();
+    for ix in 0..8 {
+        let name = format!("changed-{ix}.txt");
+        fx.write_untracked(&fx.worktree_path("feature-x"), &name, "changed\n");
+    }
     let (view, cx) = open_app(cx, Some(fx.open()));
+    // Small enough that the page has something to scroll.
+    cx.simulate_resize(gpui::size(px(820.0), px(520.0)));
     cx.run_until_parked();
 
     let (main_ix, feature_ix) = view.read_with(cx, |app, _| {
@@ -4100,25 +4106,118 @@ fn overview_scroll_resets_on_selection_change_and_stays_on_in_place_reload(
                 .unwrap(),
         )
     });
-    view.update_in(cx, |app, _window, cx| {
-        app.select(main_ix, cx);
+    view.update_in(cx, |app, _window, cx| app.select(feature_ix, cx));
+    cx.run_until_parked();
+    // The bottom of the page, where any loss of height moves it. Coffee has no
+    // layout in tests and reports no overflow, so there it is just 120.
+    let scrolled = view.update_in(cx, |app, _window, cx| {
+        let overflow = f32::from(app.overview_scroll.max_offset().y);
+        let scrolled = px(-overflow.max(120.0));
         app.overview_scroll
-            .set_offset(gpui::point(px(0.0), px(-120.0)));
+            .set_offset(gpui::point(px(0.0), scrolled));
+        cx.notify();
+        scrolled
     });
     cx.run_until_parked();
+    view.read_with(cx, |app, _| {
+        assert_eq!(app.overview_scroll.offset().y, scrolled);
+    });
 
     // In-place reload of the same worktree keeps the scroll position.
     view.update_in(cx, |app, _window, cx| app.reload(cx));
     cx.run_until_parked();
     view.read_with(cx, |app, _| {
-        assert_eq!(app.overview_scroll.offset().y, px(-120.0));
+        assert_eq!(app.overview_scroll.offset().y, scrolled);
     });
 
     // Selecting a different worktree resets Overview scroll back to the top.
-    view.update_in(cx, |app, _window, cx| app.select(feature_ix, cx));
+    view.update_in(cx, |app, _window, cx| app.select(main_ix, cx));
     cx.run_until_parked();
     view.read_with(cx, |app, _| {
         assert_eq!(app.overview_scroll.offset().y, px(0.0));
+    });
+}
+
+/// The Overview keeps its old contents while a refresh loads the new ones, but
+/// the tab's count must agree with the row and the notes, which are new already.
+#[gpui::test]
+fn changes_tab_counts_the_new_status_while_a_refresh_loads(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let clean = fx.add_worktree("clean-target");
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+    view.update_in(cx, |app, _window, cx| {
+        let ix = app.rows.iter().position(|r| r.path == clean).unwrap();
+        app.select(ix, cx);
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |app, _| {
+        assert_eq!(app.changes_tab_label(), "Changes (0)");
+    });
+
+    fx.write_untracked(&clean, "edited.txt", "dirty\n");
+    view.update_in(cx, |app, _window, cx| {
+        app.on_watcher_event(WatchEvent::WorktreeDirty(clean.clone()), cx);
+    });
+    run_until(cx, &view, |app: &WtmApp| {
+        let status = app.selected_row().and_then(|row| row.status.as_ref());
+        status.is_some_and(|s| s.dirty_count == 1)
+    });
+    view.read_with(cx, |app, _| {
+        assert!(!app.details_loaded && app.details.is_some());
+        assert_eq!(app.changes_tab_label(), "Changes (1)");
+    });
+
+    cx.run_until_parked();
+    view.read_with(cx, |app, _| {
+        assert!(app.details_loaded);
+        assert_eq!(app.changes_tab_label(), "Changes (1)");
+    });
+}
+
+/// A folder can get another branch, or another worktree, between two reloads.
+/// The commits and the upstream of the old one must not show under the new name.
+#[gpui::test]
+fn reload_drops_details_of_the_branch_that_was_in_the_same_folder(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let path = fx.add_worktree("old-branch");
+    git(&path, &["commit", "--allow-empty", "-m", "old work"]);
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+    view.update_in(cx, |app, _window, cx| {
+        let ix = app.rows.iter().position(|r| r.path == path).unwrap();
+        app.select(ix, cx);
+    });
+    cx.run_until_parked();
+    let newest_commit = |app: &WtmApp| {
+        let details = app.details.as_ref()?;
+        Some(details.commits.first()?.summary.clone())
+    };
+    view.read_with(cx, |app, _| {
+        assert_eq!(newest_commit(app).as_deref(), Some("old work"));
+    });
+
+    let folder = path.to_str().unwrap();
+    git(fx.root(), &["worktree", "remove", folder]);
+    git(
+        fx.root(),
+        &["worktree", "add", folder, "-b", "new-branch", "main"],
+    );
+    view.update_in(cx, |app, _window, cx| app.reload(cx));
+    run_until(cx, &view, |app: &WtmApp| {
+        let row = app.selected_row();
+        row.is_some_and(|row| row.display_name() == "new-branch")
+    });
+    view.read_with(cx, |app, _| {
+        assert!(!app.details_loaded);
+        assert_eq!(newest_commit(app), None);
+    });
+
+    cx.run_until_parked();
+    view.read_with(cx, |app, _| {
+        assert!(app.details_loaded);
+        let newest = newest_commit(app);
+        assert!(newest.is_some_and(|summary| summary != "old work"));
     });
 }
 
@@ -4130,6 +4229,8 @@ fn settings_scroll_resets_when_reopening_settings(cx: &mut TestAppContext) {
 
     view.update_in(cx, |app, window, cx| {
         app.on_open_settings(&OpenSettings, window, cx);
+        // The one page that is longer than the sheet.
+        app.show_settings_page(settings::SettingsPage::Shortcuts, cx);
         app.settings_scroll
             .set_offset(gpui::point(px(0.0), px(-180.0)));
     });
@@ -4141,6 +4242,8 @@ fn settings_scroll_resets_when_reopening_settings(cx: &mut TestAppContext) {
     view.update_in(cx, |app, window, cx| {
         app.settings_open = false;
         app.on_open_settings(&OpenSettings, window, cx);
+        // Before the next frame: GPUI would also move a short page to the top.
+        assert_eq!(app.settings_scroll.offset().y, px(0.0));
     });
     view.read_with(cx, |app, _| {
         assert!(app.settings_open);

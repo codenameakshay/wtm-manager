@@ -794,9 +794,21 @@ impl WtmApp {
         self.details_generation += 1;
         let generation = self.details_generation;
         self.cancel_detail_tasks();
-        self.details = None;
+        // A refresh of the page being read keeps its contents until the new
+        // ones arrive. Without them the page is shorter for a moment, and GPUI
+        // then moves the scroll position up to fit. Another branch in the same
+        // folder has other commits, so its page starts empty.
+        let branch = self.selected_row().and_then(|row| row.branch.clone());
+        let refreshes_shown_page = !path_changed
+            && self.details_branch == branch
+            && self.detail_panel_visible
+            && self.detail_tab == DetailTab::Details;
+        if !refreshes_shown_page {
+            self.details = None;
+        }
         self.details_loaded = false;
         self.details_path = path.clone();
+        self.details_branch = branch;
         if path_changed {
             self.overview_scroll
                 .set_offset(gpui::point(px(0.0), px(0.0)));

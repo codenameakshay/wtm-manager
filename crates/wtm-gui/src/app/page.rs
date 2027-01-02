@@ -236,10 +236,13 @@ impl WtmApp {
             .children(below)
     }
 
-    fn render_tab_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The label of the Changes tab, with how many files changed.
+    pub(super) fn changes_tab_label(&self) -> SharedString {
         // Prefer the loaded details count; fall back to the row's status count
-        // while details are loading or skipped on Files/Changes tabs.
-        let changes: SharedString = match self.details.as_ref().map(|d| d.dirty_total) {
+        // while details are loading or skipped on Files/Changes tabs. Details
+        // kept during a refresh are older than the row.
+        let loaded = self.details.as_ref().filter(|_| self.details_loaded);
+        match loaded.map(|d| d.dirty_total) {
             Some(Some(n)) => format!("Changes ({n})").into(),
             Some(None) => "Changes (unavailable)".into(),
             None => match self
@@ -249,7 +252,11 @@ impl WtmApp {
                 Some(n) => format!("Changes ({n})").into(),
                 None => "Changes".into(),
             },
-        };
+        }
+    }
+
+    fn render_tab_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let changes = self.changes_tab_label();
         div()
             .id("detail-tabs")
             .role(Role::TabList)

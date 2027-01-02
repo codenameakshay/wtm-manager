@@ -311,8 +311,9 @@ pub struct WtmApp {
     _focus_lost_sub: Subscription,
     detail_panel_visible: bool,
     /// Detail data for the selected worktree, loaded in the background by
-    /// [`WtmApp::load_details_for_selection`]. `None` while loading or when
-    /// nothing is selected.
+    /// [`WtmApp::load_details_for_selection`]. `None` when nothing is selected
+    /// and while loading, except that a refresh of the Overview on screen keeps
+    /// the old data until the new arrives, if the branch is still the same.
     details: Option<WorktreeDetails>,
     /// The path `details` belongs to (or is currently loading for), so a
     /// stale load for a row that has since fallen out of selection can be
@@ -321,6 +322,8 @@ pub struct WtmApp {
     /// independent events that must not invalidate each other's in-flight
     /// work.
     details_path: Option<PathBuf>,
+    /// The branch `details_path` had when `details` last began to load.
+    details_branch: Option<String>,
     details_loaded: bool,
     details_generation: u64,
     /// Cancellable task handles for in-flight detail-panel loads; replacing or
@@ -644,6 +647,7 @@ impl WtmApp {
             detail_panel_visible: prefs.detail_panel_visible,
             details: None,
             details_path: None,
+            details_branch: None,
             details_loaded: false,
             details_generation: 0,
             details_task: None,
