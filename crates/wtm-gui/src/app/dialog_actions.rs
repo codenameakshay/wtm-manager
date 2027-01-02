@@ -136,6 +136,20 @@ impl WtmApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_prune_dialog(false, window, cx);
+    }
+
+    /// Open the Prune dialog. When `include_finished` is true (clicked from
+    /// the list's `Prune…` button with its finished count), tick only the
+    /// `merged` / `gone` categories that actually have finished worktrees
+    /// (`kept_because().is_none()`), so unrelated dirty or unpushed worktrees
+    /// are not pulled into the dialog.
+    pub(super) fn open_prune_dialog(
+        &mut self,
+        include_finished: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.overlay_open() {
             return;
         }
@@ -149,6 +163,15 @@ impl WtmApp {
             return;
         }
         let mut state = PruneState::new();
+        if include_finished && self.cached_finished_count > 0 {
+            let candidates = data::prune_candidates(&repo, &self.rows, true, true, false);
+            state.merged = candidates
+                .iter()
+                .any(|c| c.kept_because().is_none() && c.reasons.contains(&"merged"));
+            state.gone = candidates
+                .iter()
+                .any(|c| c.kept_because().is_none() && c.reasons.contains(&"gone"));
+        }
         state.recompute(&repo, &self.rows);
         self.dialog = Some(Dialog::Prune(state));
         self.focus_overlay(&self.dialog_safe_focus.clone(), window, cx);
@@ -913,22 +936,6 @@ impl WtmApp {
                     state.error = Some(e.to_string());
                 }
             }
-        }
-        cx.notify();
-    }
-
-    /// Turn on what the count beside the Prune button counted, if any.
-    pub(super) fn include_finished_in_prune(&mut self, cx: &mut Context<Self>) {
-        if self.cached_finished_count == 0 {
-            return;
-        }
-        let Some(repo) = self.active.clone() else {
-            return;
-        };
-        if let Some(Dialog::Prune(state)) = &mut self.dialog {
-            state.merged = true;
-            state.gone = true;
-            state.recompute(&repo, &self.rows);
         }
         cx.notify();
     }

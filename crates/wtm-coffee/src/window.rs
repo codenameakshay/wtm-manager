@@ -524,6 +524,13 @@ impl Window {
         self.last_input_was_key
     }
 
+    pub(crate) fn set_last_input_was_key(&mut self, was_key: bool) {
+        if self.last_input_was_key != was_key {
+            self.last_input_was_key = was_key;
+            self.refresh();
+        }
+    }
+
     /// Whether a screen reader is running.
     pub fn is_a11y_active(&self) -> bool {
         crate::a11y::is_screen_reader_running()
@@ -594,8 +601,9 @@ impl Window {
 
     /// Handle a key. False when nothing wanted it.
     pub(crate) fn key_down(&mut self, event: &KeyDownEvent, cx: &mut App) -> bool {
-        self.last_input_was_key = true;
-        if self.is_dirty() {
+        let was_dirty = self.is_dirty();
+        self.set_last_input_was_key(true);
+        if was_dirty {
             self.draw(cx);
         }
         let path = self.frame.path_to_focus(self.focus_id());

@@ -298,51 +298,114 @@ pub fn refresh_worktree_status(repo: &OpenRepo, row: &WorktreeInfo) -> Option<Wo
     })
 }
 
-/// Detail-pane data (recent commits, upstream, dirty count) for one worktree.
-/// When `known_dirty_count` is `Some(n)` (already computed by the worktree
-/// status pass), skips the expensive `repo.statuses()` walk completely.
-pub fn worktree_details_with_known_dirty(
+/// Detail-pane data (recent commits, upstream, dirty files/count) for one
+/// worktree. When `known_dirty_count` is `Some(n)` (already computed by the
+/// worktree status pass), skips the `repo.statuses()` walk completely.
+/// Aborts early and returns `None` when `cancel`'s atomic counter no longer
+/// matches the expected generation.
+pub fn worktree_details_with_known_dirty_cancellable(
     path: &Path,
     known_dirty_count: Option<usize>,
+    cancel: Option<(&AtomicU64, u64)>,
 ) -> Option<WorktreeDetails> {
-    if wtm::platform::ensure_local(path).is_err() {
+    const DETAIL_DIRTY_CAP: usize = 15;
+    const DETAIL_COMMIT_CAP: usize = 10;
+
+    if is_cancelled(cancel) || wtm::platform::ensure_local(path).is_err() {
         return None;
     }
-    let Some(dirty_count) = known_dirty_count else {
-        return worktree::details(path);
-    };
     let repo = git2::Repository::open(path).ok()?;
+    if is_cancelled(cancel) {
+        return None;
+    }
 
-    let upstream = repo
-        .head()
-        .ok()
-        .filter(|h| h.is_branch())
-        .and_then(|h| h.shorthand().ok().map(str::to_owned))
-        .and_then(|name| repo.find_branch(&name, git2::BranchType::Local).ok())
-        .and_then(|b| b.upstream().ok())
-        .and_then(|u| u.name().ok().flatten().map(str::to_owned));
+    let (upstream, head_oid) = match repo.head() {
+        Ok(head) => {
+            let head_oid = head.peel_to_commit().ok().map(|c| c.id());
+            let upstream = if head.is_branch() {
+                git2::Branch::wrap(head)
+                    .upstream()
+                    .ok()
+                    .and_then(|u| u.name().ok().flatten().map(str::to_owned))
+            } else {
+                None
+            };
+            (upstream, head_oid)
+        }
+        Err(_) => (None, None),
+    };
+
+    if is_cancelled(cancel) {
+        return None;
+    }
+
+    let (dirty_files, dirty_total) = match known_dirty_count {
+        Some(dirty_count) => (Vec::new(), Some(dirty_count)),
+        None => {
+            let mut status_opts = worktree::dirty_status_options();
+            match repo.statuses(Some(&mut status_opts)) {
+                Ok(statuses) => {
+                    if is_cancelled(cancel) {
+                        return None;
+                    }
+                    let total = statuses.len();
+                    let mut files = Vec::with_capacity(total.min(DETAIL_DIRTY_CAP));
+                    for entry in statuses.iter().take(DETAIL_DIRTY_CAP) {
+                        if is_cancelled(cancel) {
+                            return None;
+                        }
+                        if let Ok(path) = entry.path() {
+                            files.push(path.to_owned());
+                        }
+                    }
+                    (files, Some(total))
+                }
+                Err(_) => (Vec::new(), None),
+            }
+        }
+    };
+
+    if is_cancelled(cancel) {
+        return None;
+    }
 
     let mut commits = Vec::new();
-    if let Ok(mut walk) = repo.revwalk() {
-        if walk.push_head().is_ok() {
-            commits = walk
-                .take(10)
-                .filter_map(|oid| oid.ok())
-                .filter_map(|oid| repo.find_commit(oid).ok())
-                .map(|c| CommitLine {
-                    id: fast_short_id(c.id()),
-                    summary: c.summary().ok().flatten().unwrap_or("").to_string(),
-                })
-                .collect();
+    if let Some(head_oid) = head_oid {
+        if let Ok(mut walk) = repo.revwalk() {
+            if walk.push(head_oid).is_ok() {
+                commits.reserve(DETAIL_COMMIT_CAP);
+                for oid in walk.take(DETAIL_COMMIT_CAP).flatten() {
+                    if is_cancelled(cancel) {
+                        return None;
+                    }
+                    if let Ok(c) = repo.find_commit(oid) {
+                        commits.push(CommitLine {
+                            id: fast_short_id(c.id()),
+                            summary: c.summary().ok().flatten().unwrap_or("").to_string(),
+                        });
+                    }
+                }
+            }
         }
     }
 
     Some(WorktreeDetails {
         upstream,
-        dirty_files: Vec::new(),
-        dirty_total: Some(dirty_count),
+        dirty_files,
+        dirty_total,
         commits,
     })
+}
+
+/// Detail-pane data (recent commits, upstream, dirty count) for one worktree.
+/// When `known_dirty_count` is `Some(n)` (already computed by the worktree
+/// status pass), skips the expensive `repo.statuses()` walk completely.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn worktree_details_with_known_dirty(
+    path: &Path,
+    known_dirty_count: Option<usize>,
+) -> Option<WorktreeDetails> {
+    worktree_details_with_known_dirty_cancellable(path, known_dirty_count, None)
 }
 
 /// Detail-pane data (recent commits, upstream, remote) for one worktree.
@@ -413,7 +476,9 @@ pub fn remove_worktree(
 }
 
 /// Which worktrees `prune` would sweep, given the repo's protected branches.
-/// None while those can't be read.
+/// None while those can't be read. Locked worktrees are excluded because
+/// `remove` refuses them even with `--force`, so both the `finished_count`
+/// badge and the Prune dialog only report worktrees Prune can actually remove.
 pub fn prune_candidates(
     repo: &OpenRepo,
     rows: &[WorktreeInfo],
@@ -432,6 +497,9 @@ pub fn prune_candidates(
         detached,
         false,
     )
+    .into_iter()
+    .filter(|c| !c.info.is_locked)
+    .collect()
 }
 
 /// Prune candidates the user has explicitly selected in the table. None while
@@ -2898,6 +2966,56 @@ mod tests {
         assert_eq!(details.dirty_total, Some(42));
         assert!(details.dirty_files.is_empty());
         assert!(!details.commits.is_empty());
+    }
+
+    #[test]
+    fn worktree_details_with_known_dirty_cancellable_aborts_when_token_bumped() {
+        let (_tmp, main) = fixture();
+        std::fs::write(main.join("dirty.txt"), "changed\n").unwrap();
+        let token = AtomicU64::new(1);
+        let uncancelled =
+            worktree_details_with_known_dirty_cancellable(&main, None, Some((&token, 1))).unwrap();
+        assert_eq!(uncancelled.dirty_total, Some(1));
+        assert_eq!(uncancelled.dirty_files, vec!["dirty.txt".to_string()]);
+
+        token.store(2, Ordering::Relaxed);
+        assert!(
+            worktree_details_with_known_dirty_cancellable(&main, None, Some((&token, 1))).is_none(),
+            "a bumped cancellation token must abort worktree_details before running git2"
+        );
+    }
+
+    #[test]
+    fn prune_candidates_excludes_locked_worktrees() {
+        let (_tmp, main) = fixture();
+        let repo = test_repo(&main);
+        let locked = |name: &str, missing: bool, merged: bool, gone: bool| WorktreeInfo {
+            name: name.to_string(),
+            path: main.join(name),
+            branch: Some(name.to_string()),
+            head: None,
+            is_main: false,
+            is_missing: missing,
+            is_locked: true,
+            lock_reason: Some("keep".to_string()),
+            head_time: None,
+            is_prunable: false,
+            status: Some(wtm::model::WorktreeStatus {
+                merged,
+                upstream_gone: gone,
+                unique_commits: Some(0),
+                ..Default::default()
+            }),
+        };
+        let rows = vec![
+            locked("locked-missing", true, false, false),
+            locked("locked-merged", false, true, false),
+            locked("locked-gone", false, false, true),
+        ];
+        assert!(
+            prune_candidates(&repo, &rows, true, true, true).is_empty(),
+            "locked worktrees cannot be removed even with --force"
+        );
     }
 
     #[test]

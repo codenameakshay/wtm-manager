@@ -1122,3 +1122,156 @@ fn shift_f10_does_not_open_context_menu_over_a_dialog(cx: &mut TestAppContext) {
         assert!(!app.context_menu.is_open());
     });
 }
+
+#[gpui::test]
+fn page_note_remove_opens_single_remove_even_with_multi_selection(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+
+    // Mark feature-x clean & merged, and multi-select both rows with feature-x as anchor.
+    view.update_in(cx, |app, _, cx| {
+        let feat_ix = app
+            .rows
+            .iter()
+            .position(|r| r.display_name() == "feature-x")
+            .unwrap();
+        let main_ix = app.rows.iter().position(|r| r.is_main).unwrap();
+        if let Some(status) = app.rows[feat_ix].status.as_mut() {
+            status.dirty = false;
+            status.dirty_count = 0;
+            status.merged = true;
+            status.new = false;
+            status.unique_commits = Some(0);
+        }
+        app.selected = Some(feat_ix);
+        app.multi_selected = [main_ix, feat_ix].into_iter().collect();
+        cx.notify();
+    });
+
+    tab_to(cx, "Button \"Remove…\"");
+    press(cx, "space");
+    cx.run_until_parked();
+
+    view.read_with(cx, |app, _| {
+        assert!(
+            app.bulk_remove.is_none(),
+            "the page's Remove… button must act on the page's worktree, not bulk-remove"
+        );
+        match &app.dialog {
+            Some(Dialog::Remove(state)) => {
+                assert_eq!(state.target.display_name(), "feature-x");
+            }
+            _ => panic!("expected single-worktree Remove dialog for feature-x"),
+        }
+    });
+}
+
+#[gpui::test]
+fn focus_filter_shortcut_is_ignored_without_visible_list(cx: &mut TestAppContext) {
+    // 1. No repository open.
+    let (view, cx) = open_app(cx, None);
+    cx.run_until_parked();
+    cx.simulate_keystrokes(&ui::keystroke("cmd-f"));
+    view.update_in(cx, |app, window, cx| {
+        assert!(
+            !app.filter_input.focus_handle(cx).is_focused(window),
+            "Cmd+F must not focus hidden filter_input with no repository open"
+        );
+    });
+
+    // 2. Repository open with empty rows.
+    let fx = Fixture::new();
+    view.update_in(cx, |app, _, cx| {
+        app.active = Some(fx.open());
+        app.rows.clear();
+        app.on_rows_changed(cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes(&ui::keystroke("cmd-f"));
+    view.update_in(cx, |app, window, cx| {
+        assert!(
+            !app.filter_input.focus_handle(cx).is_focused(window),
+            "Cmd+F must not focus hidden filter_input when repo has no rows"
+        );
+    });
+
+    // 3. Host view active.
+    fx.fake_ssh(LOCAL_SSH);
+    view.update_in(cx, |app, _, cx| {
+        app.hosts = vec![fx.host()];
+        app.select_host(fx.host(), cx);
+    });
+    run_until(cx, &view, |app| {
+        app.host.as_ref().is_some_and(|h| h.sized && !h.scanning)
+    });
+    cx.simulate_keystrokes(&ui::keystroke("cmd-f"));
+    view.update_in(cx, |app, window, cx| {
+        assert!(
+            !app.filter_input.focus_handle(cx).is_focused(window),
+            "Cmd+F must not focus hidden filter_input while viewing a host"
+        );
+    });
+}
+
+#[gpui::test]
+fn duplicate_changed_files_and_multiple_notes_have_distinct_a11y_ids(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+    select(&view, cx, "feature-x");
+
+    view.update_in(cx, |app, _, cx| {
+        let feat_ix = app.selected.unwrap();
+        app.rows[feat_ix].is_locked = true;
+        if let Some(status) = app.rows[feat_ix].status.as_mut() {
+            status.dirty = true;
+            status.dirty_count = 2;
+            status.ahead = Some(3);
+            status.behind = Some(1);
+        }
+        app.details = Some(wtm::worktree::WorktreeDetails {
+            upstream: Some("origin/feature-x".into()),
+            dirty_files: vec!["dup.rs".into(), "dup.rs".into()],
+            dirty_total: Some(2),
+            commits: Vec::new(),
+        });
+        app.details_loaded = true;
+        cx.notify();
+    });
+
+    let tree = Tree::read(cx);
+    let dup_files = tree
+        .all()
+        .into_iter()
+        .filter(|n| n == "Button \"dup.rs\"")
+        .count();
+    assert_eq!(
+        dup_files, 2,
+        "two identically named changed files must not collide"
+    );
+    tree.assert_has("Label \"Locked, so Git keeps it.\"");
+    tree.assert_has("Label \"2 files have changes that are not committed.\"");
+    tree.assert_has("Label \"3 commits to push.\"");
+    tree.assert_has("Label \"1 commit to pull.\"");
+}
+
+#[gpui::test]
+fn focus_stays_inside_overlay_when_focused_control_disappears(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes(&ui::keystroke("cmd-,"));
+    tab_to(cx, "Button \"Auto\"");
+    assert_eq!(Tree::read(cx).focused(), "Button \"Auto\"");
+
+    // Switching pages unmounts "Auto" while it holds focus; focus must stay on
+    // the Settings dialog instead of being stranded on an unmounted handle.
+    view.update_in(cx, |app, _, cx| {
+        app.show_settings_page(settings::SettingsPage::Shortcuts, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(Tree::read(cx).focused(), "Dialog \"Settings\"");
+}

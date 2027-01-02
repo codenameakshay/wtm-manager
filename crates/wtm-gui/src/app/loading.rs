@@ -389,7 +389,7 @@ impl WtmApp {
                         None => Some(0),
                     });
 
-                self.clamp_selection_to_filter(cx);
+                self.clamp_selection_to_filter_only(cx);
 
                 if with_status {
                     if let Some(Dialog::Prune(state)) = &mut self.dialog {
@@ -406,13 +406,12 @@ impl WtmApp {
                     for tree in self.file_trees.values_mut() {
                         tree.invalidate();
                     }
-                    self.details_path = None;
                     self.details_loaded = false;
                     self.changes_path = None;
                     self.changes_truncated = false;
                 }
                 self.sync_watcher(cx);
-                self.load_details_for_selection(cx);
+                self.load_details_for_selection_impl(false, with_status, cx);
 
                 if let Some(MenuTarget::Worktree(path)) = &self.context_menu_target {
                     if !self.rows.iter().any(|row| &row.path == path) {
@@ -684,11 +683,10 @@ impl WtmApp {
 
         // Refresh detail/files/changes ONLY if the dirty worktree is currently selected.
         if self.selected_worktree_path().as_deref() == Some(path.as_path()) {
-            self.details_path = None;
             self.details_loaded = false;
             self.changes_path = None;
             self.changes_truncated = false;
-            self.load_details_for_selection(cx);
+            self.load_details_for_selection_impl(false, true, cx);
         }
 
         cx.notify();
@@ -732,13 +730,13 @@ impl WtmApp {
     /// Load detail panel data immediately for the current selection (used on
     /// click, initial load, reload, and programmatic selection).
     pub(super) fn load_details_for_selection(&mut self, cx: &mut Context<Self>) {
-        self.load_details_for_selection_impl(false, cx);
+        self.load_details_for_selection_impl(false, false, cx);
     }
 
     /// Debounced variant (~60ms) used by rapid keyboard ↑/↓ navigation so
     /// holding an arrow key cancels intermediate git2 loads before they start.
     pub(super) fn load_details_for_selection_debounced(&mut self, cx: &mut Context<Self>) {
-        self.load_details_for_selection_impl(true, cx);
+        self.load_details_for_selection_impl(true, false, cx);
     }
 
     /// Trigger loading immediately for whichever tab is visible after
@@ -751,12 +749,15 @@ impl WtmApp {
             return;
         };
         if self.details_path.as_ref() != Some(&path) {
-            self.load_details_for_selection_impl(false, cx);
+            self.load_details_for_selection_impl(false, false, cx);
             return;
         }
 
         let generation = self.details_generation;
-        if !self.details_loaded && self.details_task.is_none() {
+        if self.detail_tab == DetailTab::Details
+            && !self.details_loaded
+            && self.details_task.is_none()
+        {
             let cache_hit = self.selected_cache_key().and_then(|key| {
                 self.detail_cache
                     .get_mut(&key)
@@ -778,9 +779,15 @@ impl WtmApp {
         cx.notify();
     }
 
-    fn load_details_for_selection_impl(&mut self, debounce: bool, cx: &mut Context<Self>) {
+    fn load_details_for_selection_impl(
+        &mut self,
+        debounce: bool,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
         let path = self.selected_worktree_path();
-        if self.details_path == path {
+        let path_changed = self.details_path != path;
+        if !force && !path_changed {
             return;
         }
 
@@ -790,6 +797,10 @@ impl WtmApp {
         self.details = None;
         self.details_loaded = false;
         self.details_path = path.clone();
+        if path_changed {
+            self.overview_scroll
+                .set_offset(gpui::point(px(0.0), px(0.0)));
+        }
         self.selected_file_diff = SelectedFileDiff::Unselected;
         self.selected_file_diff_key = None;
         self.changes = ChangesState::Loading;
@@ -828,14 +839,15 @@ impl WtmApp {
             }
         }
 
-        if !self.details_loaded {
-            self.spawn_details_load(path.clone(), generation, debounce, cx);
-        }
-
-        // Tab gate: only load Files when Files tab is active, and only load
-        // Changes when Changes tab is active.
+        // Tab gate: only load Overview details (which re-reads status for dirty
+        // worktrees) when the Overview tab is visible, only load Files on Files,
+        // and only load Changes on Changes.
         match self.detail_tab {
-            DetailTab::Details => {}
+            DetailTab::Details => {
+                if !self.details_loaded {
+                    self.spawn_details_load(path, generation, debounce, cx);
+                }
+            }
             DetailTab::Files => self.ensure_files_tab_loaded(path, generation, debounce, cx),
             DetailTab::Changes => self.ensure_changes_tab_loaded(path, generation, debounce, cx),
         }
@@ -851,6 +863,8 @@ impl WtmApp {
         let known_dirty_count = self
             .selected_row()
             .and_then(|row| row.status.as_ref().map(|s| s.dirty_count));
+        let cancel_token = self.details_cancel_gen.clone();
+        let cancel_expected = cancel_token.load(Ordering::Acquire);
         let cache_key = self.selected_cache_key();
 
         let task = cx.spawn(async move |this, cx| {
@@ -862,7 +876,11 @@ impl WtmApp {
                     // The page lists the changed files, so only a clean
                     // worktree can skip reading its status again.
                     let known_clean = known_dirty_count.filter(|n| *n == 0);
-                    data::worktree_details_with_known_dirty(&path, known_clean)
+                    data::worktree_details_with_known_dirty_cancellable(
+                        &path,
+                        known_clean,
+                        Some((&cancel_token, cancel_expected)),
+                    )
                 })
                 .await;
             this.update(cx, |this, cx| {

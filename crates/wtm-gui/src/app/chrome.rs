@@ -219,6 +219,7 @@ impl WtmApp {
                     .id("title")
                     .flex_1()
                     .min_w_0()
+                    .overflow_hidden()
                     .h_full()
                     .flex()
                     .items_center()
@@ -226,7 +227,7 @@ impl WtmApp {
                     .px(px(theme::SPACE_4))
                     .child(
                         div()
-                            .flex_none()
+                            .min_w_0()
                             .max_w(px(280.0))
                             .truncate()
                             .text_size(px(ui::TEXT_LG))
@@ -890,8 +891,7 @@ impl WtmApp {
                             .child(note),
                     )
                     .on_press(cx.listener(|this, _, window, cx| {
-                        this.on_prune_repo(&PruneRepo, window, cx);
-                        this.include_finished_in_prune(cx);
+                        this.open_prune_dialog(true, window, cx);
                     })),
             )
     }
@@ -1221,5 +1221,23 @@ mod tests {
         let repo = fake_repo(vec!["release".to_string()]);
         let rows = vec![worktree("release", false, true, true)];
         assert_eq!(finished_count(&repo, &rows), 0);
+    }
+
+    #[test]
+    fn finished_count_skips_locked_worktrees() {
+        let repo = fake_repo(vec![]);
+        let mut locked_missing = worktree("locked-missing", false, true, false);
+        locked_missing.is_locked = true;
+        let mut locked_merged = worktree("locked-merged", false, false, false);
+        locked_merged.is_locked = true;
+        locked_merged.status.as_mut().unwrap().merged = true;
+        let mut locked_gone = worktree("locked-gone", false, false, false);
+        locked_gone.is_locked = true;
+        locked_gone.status.as_mut().unwrap().upstream_gone = true;
+        locked_gone.status.as_mut().unwrap().unique_commits = Some(0);
+        assert_eq!(
+            finished_count(&repo, &[locked_missing, locked_merged, locked_gone]),
+            0
+        );
     }
 }

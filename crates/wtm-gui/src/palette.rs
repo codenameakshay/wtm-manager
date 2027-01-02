@@ -688,16 +688,15 @@ pub fn compute_results(query: &str, rows: &[WorktreeInfo]) -> Vec<PaletteEntry> 
 /// Position of the flat result index `highlighted` (as `compute_results`
 /// numbers it: worktrees then commands, see that function's own doc) within
 /// the `results_list` div `render` actually paints. `render` opens each
-/// group with no eyebrow label; the only extra DOM child is a single
-/// `ui::divider` between the two groups, and only when both are non-empty.
-/// So the DOM child index matches the flat result index exactly until
-/// `highlighted` reaches the commands section, where it is offset by one
-/// for that divider (but only if there were worktrees ahead of it to
-/// divide from). Pure, and given plain counts rather than the
-/// `PaletteEntry` list itself, so `palette_move_highlight` can call it
-/// without `render`'s own borrow of `self.palette`. Returns `None` for an
-/// out-of-range `highlighted` (an empty results list, or a stale highlight
-/// left over from a shorter query).
+/// non-empty group with a `group_title` heading child (`"Worktrees"` ahead
+/// of worktree rows, `"Commands"` ahead of command rows). So worktree row
+/// `i` sits at child `1 + i`, and command row `j` sits after the
+/// `"Commands"` heading (and the worktrees section + its heading, when
+/// non-empty). Pure, and given plain counts rather than the `PaletteEntry`
+/// list itself, so `palette_move_highlight` can call it without `render`'s
+/// own borrow of `self.palette`. Returns `None` for an out-of-range
+/// `highlighted` (an empty results list, or a stale highlight left over
+/// from a shorter query).
 fn results_scroll_child_index(
     worktree_count: usize,
     command_count: usize,
@@ -707,10 +706,10 @@ fn results_scroll_child_index(
         return None;
     }
     if highlighted < worktree_count {
-        Some(highlighted)
+        Some(1 + highlighted)
     } else {
-        let divider_offset = if worktree_count > 0 { 1 } else { 0 };
-        Some(worktree_count + divider_offset + (highlighted - worktree_count))
+        let heading_offset = if worktree_count > 0 { 2 } else { 1 };
+        Some(highlighted + heading_offset)
     }
 }
 
@@ -884,10 +883,6 @@ pub fn render(
                     .map(|(ix, e)| render_entry(ix, e, rows, ix == highlighted, theme, cx)),
             )
         })
-        // No "Worktrees" / "Commands" eyebrow labels: a hairline divider
-        // between the groups (only when both are present) carries the
-        // grouping instead, alongside the per-row icon that already differs
-        // (branch glyph vs. command glyph, see `render_entry`).
         .when(!command_entries.is_empty(), |this| {
             this.child(group_title("Commands", theme)).children(
                 command_entries.iter().enumerate().map(|(offset, e)| {
@@ -1286,22 +1281,22 @@ mod tests {
     // -------------------------------------------------------------
 
     #[test]
-    fn results_scroll_child_index_matches_the_flat_index_within_worktrees() {
-        // 2 worktrees, 1 command: DOM is [wt0, wt1, divider, cmd0].
-        assert_eq!(results_scroll_child_index(2, 1, 0), Some(0));
-        assert_eq!(results_scroll_child_index(2, 1, 1), Some(1));
+    fn results_scroll_child_index_skips_the_worktrees_heading() {
+        // 2 worktrees, 1 command: DOM is ["Worktrees", wt0, wt1, "Commands", cmd0].
+        assert_eq!(results_scroll_child_index(2, 1, 0), Some(1));
+        assert_eq!(results_scroll_child_index(2, 1, 1), Some(2));
     }
 
     #[test]
-    fn results_scroll_child_index_skips_the_divider_for_a_command() {
-        assert_eq!(results_scroll_child_index(2, 1, 2), Some(3));
+    fn results_scroll_child_index_skips_both_headings_for_a_command() {
+        assert_eq!(results_scroll_child_index(2, 1, 2), Some(4));
     }
 
     #[test]
-    fn results_scroll_child_index_has_no_divider_when_worktrees_is_empty() {
-        // DOM is [cmd0, cmd1] — no worktrees section, so no divider either.
-        assert_eq!(results_scroll_child_index(0, 2, 0), Some(0));
-        assert_eq!(results_scroll_child_index(0, 2, 1), Some(1));
+    fn results_scroll_child_index_skips_the_commands_heading_when_worktrees_is_empty() {
+        // DOM is ["Commands", cmd0, cmd1].
+        assert_eq!(results_scroll_child_index(0, 2, 0), Some(1));
+        assert_eq!(results_scroll_child_index(0, 2, 1), Some(2));
     }
 
     #[test]

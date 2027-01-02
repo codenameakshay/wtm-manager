@@ -142,6 +142,8 @@ impl WtmApp {
         }
         self.settings_config_paths = settings::ConfigPathsStatus::probe(self.active.as_ref());
         self.settings_page = settings::SettingsPage::default();
+        self.settings_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
         self.settings_open = true;
         self.focus_overlay(&self.dialog_focus.clone(), window, cx);
         self.refresh_editors(window, cx);

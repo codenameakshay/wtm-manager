@@ -126,7 +126,10 @@ impl WtmApp {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let path = ui::display_path(&info.path);
+        let full_path = info.path.display().to_string();
+        let path_room = (width - 2.0 * PAGE_PADDING - 22.0 - theme::SPACE_4).max(120.0);
+        let path_budget = (path_room / ui::CHAR_WIDTH_APPROX).max(16.0) as usize;
+        let path = detail_panel::truncate_path_tail(&ui::display_path(&info.path), path_budget);
         let actions = div()
             .flex()
             .flex_none()
@@ -182,6 +185,8 @@ impl WtmApp {
             (None, Some(actions.pt(px(theme::SPACE_8))))
         };
         div()
+            .w_full()
+            .min_w_0()
             .flex_none()
             .flex()
             .flex_col()
@@ -190,6 +195,7 @@ impl WtmApp {
             .pt(px(theme::SPACE_16))
             .child(
                 div()
+                    .w_full()
                     .flex()
                     .min_w_0()
                     .items_center()
@@ -199,18 +205,20 @@ impl WtmApp {
             )
             .child(
                 div()
+                    .w_full()
                     .flex()
                     .min_w_0()
                     .items_center()
                     .gap(px(theme::SPACE_4))
                     .child(
-                        ui::reads_as(div(), "page-path", format!("Path: {}", info.path.display()))
+                        ui::reads_as(div(), "page-path", format!("Path: {full_path}"))
                             .min_w_0()
                             .truncate()
                             .font_family(theme.font_mono)
                             .text_size(px(ui::TEXT_SM))
                             .text_color(theme.text_muted)
-                            .child(path),
+                            .child(path)
+                            .tooltip(ui::tooltip(full_path)),
                     )
                     .child(
                         ui::glyph_button(
@@ -229,11 +237,18 @@ impl WtmApp {
     }
 
     fn render_tab_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        // The count is known once the details are.
+        // Prefer the loaded details count; fall back to the row's status count
+        // while details are loading or skipped on Files/Changes tabs.
         let changes: SharedString = match self.details.as_ref().map(|d| d.dirty_total) {
             Some(Some(n)) => format!("Changes ({n})").into(),
             Some(None) => "Changes (unavailable)".into(),
-            None => "Changes".into(),
+            None => match self
+                .selected_row()
+                .and_then(|row| row.status.as_ref().map(|s| s.dirty_count))
+            {
+                Some(n) => format!("Changes ({n})").into(),
+                None => "Changes".into(),
+            },
         };
         div()
             .id("detail-tabs")
@@ -308,22 +323,26 @@ impl WtmApp {
     ) -> AnyElement {
         let two_columns = width >= TWO_COLUMNS;
         let notes = detail_panel::notes(info, self.awaiting_status, theme);
-        let notes =
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(theme::SPACE_8))
-                .children(notes.iter().enumerate().map(|(ix, note)| {
-                    div()
-                        .min_h(px(theme::ICON_BUTTON_SIZE))
-                        .flex()
-                        .items_center()
-                        .gap(px(theme::SPACE_12))
-                        .child(detail_panel::render_note(ix, note, theme))
-                        .children(note.next.map(|next| self.render_next_step(next, theme, cx)))
-                }));
+        let notes = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(theme::SPACE_8))
+            .children(notes.iter().enumerate().map(|(ix, note)| {
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .min_h(px(theme::ICON_BUTTON_SIZE))
+                    .flex()
+                    .items_center()
+                    .gap(px(theme::SPACE_12))
+                    .child(detail_panel::render_note(ix, note, theme))
+                    .children(note.next.map(|next| self.render_next_step(next, theme, cx)))
+            }));
 
         let facts = div()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(theme::SPACE_12))
@@ -342,6 +361,7 @@ impl WtmApp {
             .children(self.render_changed_files(theme, cx))
             .child(
                 div()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap(px(theme::SPACE_8))
@@ -350,12 +370,16 @@ impl WtmApp {
             );
         let body = if two_columns {
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .gap(px(theme::SPACE_32))
                 .child(activity.flex_1())
                 .child(facts.flex_none().w(px(248.0)))
         } else {
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap(px(theme::SPACE_24))
@@ -367,6 +391,7 @@ impl WtmApp {
             .relative()
             .flex_1()
             .min_h_0()
+            .min_w_0()
             .flex()
             .flex_col()
             .child(
@@ -374,6 +399,7 @@ impl WtmApp {
                     .id("overview-scroll")
                     .flex_1()
                     .min_h_0()
+                    .min_w_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.overview_scroll)
                     .flex()
@@ -403,7 +429,9 @@ impl WtmApp {
             ),
             NextStep::Remove => {
                 button("note-remove", "Remove…").on_press(cx.listener(|this, _, window, cx| {
-                    this.on_remove_selected(&RemoveSelected, window, cx)
+                    if let Some(info) = this.selected_row().cloned() {
+                        this.open_remove_dialog_for(info, window, cx);
+                    }
                 }))
             }
             NextStep::Prune => button("note-prune", "Prune…").on_press(
@@ -453,11 +481,21 @@ impl WtmApp {
                 .on_press(cx.listener(show))
         });
         let list = div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(theme::SPACE_8))
             .child(ui::section_title("Changed files", theme))
-            .child(div().flex().flex_col().children(rows).children(more));
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .children(rows)
+                    .children(more),
+            );
         Some(list.into_any_element())
     }
 

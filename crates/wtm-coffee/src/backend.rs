@@ -907,7 +907,7 @@ impl Draw<'_> {
             .w_full()
             .on_press(move |_: &mut Root, _: &Event, cx: &mut Cx| {
                 dispatch(window, cx, |w, _| {
-                    w.last_input_was_key = false;
+                    w.set_last_input_was_key(false);
                     claim_press(window, w, true);
                 });
             })
@@ -998,7 +998,7 @@ impl Draw<'_> {
             node = node.on_press(move |_: &mut Root, e: &Event, cx: &mut Cx| {
                 let event = mouse_down(e, MouseButton::Left);
                 dispatch(window, cx, |w, app| {
-                    w.last_input_was_key = false;
+                    w.set_last_input_was_key(false);
                     for listener in &left {
                         listener(&event, w, app);
                     }
@@ -1016,7 +1016,7 @@ impl Draw<'_> {
             node = node.on_right_click(move |_: &mut Root, e: &Event, cx: &mut Cx| {
                 let event = mouse_down(e, MouseButton::Right);
                 dispatch(window, cx, |window, app| {
-                    window.last_input_was_key = false;
+                    window.set_last_input_was_key(false);
                     for listener in &right {
                         listener(&event, window, app);
                     }

@@ -66,7 +66,10 @@ impl WtmApp {
     /// every filter keystroke and at the end of `apply_rows`, which is
     /// what keeps ↑/↓ (see `on_select_next`/`on_select_prev`) from ever
     /// having to special-case a stale selection themselves.
-    pub(super) fn clamp_selection_to_filter(&mut self, cx: &mut Context<Self>) {
+    /// Clamp `selected` and `multi_selected` to the currently visible rows
+    /// without kicking off detail loads or notifications (used by `apply_rows`
+    /// so it invalidates caches first and triggers only a single detail load).
+    pub(super) fn clamp_selection_to_filter_only(&mut self, cx: &App) {
         self.refresh_visible_rows(cx);
         let visible_set: BTreeSet<usize> = self.visible_rows.iter().copied().collect();
 
@@ -93,6 +96,10 @@ impl WtmApp {
         {
             self.scroll_selected_into_view(display_ix);
         }
+    }
+
+    pub(super) fn clamp_selection_to_filter(&mut self, cx: &mut Context<Self>) {
+        self.clamp_selection_to_filter_only(cx);
         self.load_details_for_selection(cx);
         cx.notify();
     }
@@ -103,7 +110,11 @@ impl WtmApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.overlay_open() {
+        if self.overlay_open()
+            || self.host.is_some()
+            || self.active.is_none()
+            || self.rows.is_empty()
+        {
             return;
         }
         let focus = self.filter_input.focus_handle(cx);

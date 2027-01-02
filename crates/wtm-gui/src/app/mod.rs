@@ -633,6 +633,12 @@ impl WtmApp {
                 if !app.overlay_open() {
                     window.focus(&app.focus_handle, cx);
                     cx.notify();
+                } else if app.dialog_focus.is_rendered(window) {
+                    window.focus(&app.dialog_focus, cx);
+                    cx.notify();
+                } else if app.dialog_safe_focus.is_rendered(window) {
+                    window.focus(&app.dialog_safe_focus, cx);
+                    cx.notify();
                 }
             }),
             detail_panel_visible: prefs.detail_panel_visible,

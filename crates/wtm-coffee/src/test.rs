@@ -202,7 +202,7 @@ impl VisualTestContext {
         _held: Option<MouseButton>,
         _modifiers: Modifiers,
     ) {
-        self.update(|window, _| window.last_input_was_key = false);
+        self.update(|window, _| window.set_last_input_was_key(false));
     }
 
     pub fn simulate_resize(&mut self, size: Size<Pixels>) {

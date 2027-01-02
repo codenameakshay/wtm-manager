@@ -62,11 +62,12 @@ pub fn notes(info: &WorktreeInfo, awaiting_status: bool, theme: &Theme) -> Vec<N
         notes.push(note(icons::LOCK, theme.text_muted, text, None));
     }
     if info.is_missing {
+        let next = (!info.is_main && !info.is_locked).then_some(NextStep::Prune);
         notes.push(note(
             icons::WARNING,
             theme.danger,
             "Its folder is gone, but Git still lists it.".to_string(),
-            Some(NextStep::Prune),
+            next,
         ));
         return notes;
     }
@@ -105,22 +106,70 @@ pub fn notes(info: &WorktreeInfo, awaiting_status: bool, theme: &Theme) -> Vec<N
         let text = format!("{} to pull.", commits(n));
         notes.push(note(icons::ARROW_DOWN, theme.info, text, None));
     }
-    // What removing it would lose decides whether to offer that.
-    let only_here = status.unique_commits.unwrap_or(0);
-    let removable = !info.is_main && !status.dirty && only_here == 0;
-    let remove = removable.then_some(NextStep::Remove);
-    if status.upstream_gone {
-        let text = match only_here {
-            0 => "Its branch was deleted on the remote.".to_string(),
-            1 => "Its branch was deleted on the remote, and 1 commit is only here.".to_string(),
-            n => format!("Its branch was deleted on the remote, and {n} commits are only here."),
+    // What removing it would lose decides whether to offer that. Locked
+    // worktrees cannot be removed even with `--force`, and `unique_commits:
+    // None` on an unmerged, non-new branch means commits could not be checked.
+    let can_remove_base = !info.is_main && !info.is_locked && !status.dirty && !status.new;
+    let can_remove_merged = can_remove_base && status.unique_commits.unwrap_or(0) == 0;
+    let can_remove_gone = can_remove_base && status.unique_commits == Some(0);
+    if info.branch.is_none() {
+        let (icon, color, text) = if info.is_main {
+            (
+                icons::GIT_BRANCH,
+                theme.text_muted,
+                "Detached HEAD.".to_string(),
+            )
+        } else {
+            match status.unique_commits {
+                Some(1) => (
+                    icons::WARNING,
+                    theme.warning,
+                    "Detached HEAD, and 1 commit is only here.".to_string(),
+                ),
+                Some(n) if n > 1 => (
+                    icons::WARNING,
+                    theme.warning,
+                    format!("Detached HEAD, and {n} commits are only here."),
+                ),
+                None if !status.merged && !status.new => (
+                    icons::CIRCLE_ALERT,
+                    theme.text_muted,
+                    "Detached HEAD, and its commits could not be checked.".to_string(),
+                ),
+                _ => (
+                    icons::GIT_BRANCH,
+                    theme.text_muted,
+                    "Detached HEAD.".to_string(),
+                ),
+            }
         };
-        let next = remove.filter(|_| !status.merged);
+        notes.push(note(icon, color, text, None));
+    }
+    if status.upstream_gone {
+        let text = match status.unique_commits {
+            Some(1) => {
+                "Its branch was deleted on the remote, and 1 commit is only here.".to_string()
+            }
+            Some(n) if n > 1 => {
+                format!("Its branch was deleted on the remote, and {n} commits are only here.")
+            }
+            None if !status.merged && !status.new => {
+                "Its branch was deleted on the remote, and its commits could not be checked."
+                    .to_string()
+            }
+            _ => "Its branch was deleted on the remote.".to_string(),
+        };
+        let next = (!status.merged && can_remove_gone).then_some(NextStep::Remove);
         notes.push(note(icons::CIRCLE_SLASH, theme.danger, text, next));
     }
     if status.merged {
         let text = "Merged. Its work is in the base branch.".to_string();
-        notes.push(note(icons::GIT_MERGE, theme.success_muted, text, remove));
+        notes.push(note(
+            icons::GIT_MERGE,
+            theme.success_muted,
+            text,
+            can_remove_merged.then_some(NextStep::Remove),
+        ));
     }
     if status.new {
         let text = "New. It has no commits of its own yet.".to_string();
@@ -250,6 +299,8 @@ pub fn render_track(info: &WorktreeInfo, theme: &Theme) -> Option<AnyElement> {
     let lane = |start: Vec<AnyElement>, count: usize, color, label: String| {
         let dots = (0..count.min(TRACK_DOTS)).flat_map(|_| [dot(color), line(10.0)]);
         div()
+            .w_full()
+            .min_w_0()
             .h(px(LANE))
             .flex()
             .items_center()
@@ -257,6 +308,7 @@ pub fn render_track(info: &WorktreeInfo, theme: &Theme) -> Option<AnyElement> {
             .children(dots.collect::<Vec<_>>())
             .child(
                 div()
+                    .flex_1()
                     .pl(px(SPACE_8))
                     .min_w_0()
                     .truncate()
@@ -285,6 +337,8 @@ pub fn render_track(info: &WorktreeInfo, theme: &Theme) -> Option<AnyElement> {
     };
     let track = div()
         .relative()
+        .w_full()
+        .min_w_0()
         .flex()
         .flex_col()
         .child(turn)
@@ -458,6 +512,7 @@ pub fn render_note(ix: usize, note: &Note, theme: &Theme) -> impl IntoElement {
         .child(ui::icon(note.icon, 14.0, note.color))
         .child(
             div()
+                .flex_1()
                 .min_w_0()
                 .text_size(px(ui::TEXT_BASE))
                 .text_color(theme.text)
@@ -595,9 +650,87 @@ mod tests {
         let only_here = WorktreeStatus {
             merged: false,
             unique_commits: Some(1),
-            ..done
+            ..done.clone()
         };
         assert_eq!(steps(&worktree(only_here)), []);
+
+        // `unique_commits: None` on an unmerged upstream-gone branch means
+        // commits could not be checked — never offer Remove or hide that fact.
+        let unchecked_gone = WorktreeStatus {
+            merged: false,
+            upstream_gone: true,
+            unique_commits: None,
+            ..Default::default()
+        };
+        let unchecked_notes = notes(&worktree(unchecked_gone), false, &Theme::dark());
+        assert_eq!(
+            unchecked_notes[0].text,
+            "Its branch was deleted on the remote, and its commits could not be checked."
+        );
+        assert_eq!(unchecked_notes[0].next, None);
+
+        // Known-zero unique commits on upstream-gone IS removable.
+        let safe_gone = WorktreeStatus {
+            upstream_gone: true,
+            unique_commits: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(steps(&worktree(safe_gone)), [NextStep::Remove]);
+
+        // A new branch with upstream_gone is kept by prune and must not offer Remove.
+        let new_gone = WorktreeStatus {
+            upstream_gone: true,
+            new: true,
+            unique_commits: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(steps(&worktree(new_gone)), []);
+
+        // Locked worktrees cannot be removed even with --force.
+        let mut locked_merged = worktree(done);
+        locked_merged.is_locked = true;
+        assert_eq!(steps(&locked_merged), []);
+    }
+
+    #[test]
+    fn detached_head_never_claims_everything_is_committed() {
+        let mut detached = worktree(WorktreeStatus {
+            unique_commits: Some(2),
+            ..Default::default()
+        });
+        detached.branch = None;
+        let result = notes(&detached, false, &Theme::dark());
+        assert_eq!(
+            result[0].text,
+            "Detached HEAD, and 2 commits are only here."
+        );
+        assert_eq!(result[0].next, None);
+
+        detached.status = Some(WorktreeStatus {
+            unique_commits: None,
+            ..Default::default()
+        });
+        let result = notes(&detached, false, &Theme::dark());
+        assert_eq!(
+            result[0].text,
+            "Detached HEAD, and its commits could not be checked."
+        );
+
+        detached.status = Some(WorktreeStatus {
+            unique_commits: Some(0),
+            ..Default::default()
+        });
+        let result = notes(&detached, false, &Theme::dark());
+        assert_eq!(result[0].text, "Detached HEAD.");
+
+        // Main worktree on detached HEAD (landing check does not run on main).
+        detached.is_main = true;
+        detached.status = Some(WorktreeStatus {
+            unique_commits: None,
+            ..Default::default()
+        });
+        let result = notes(&detached, false, &Theme::dark());
+        assert_eq!(result[0].text, "Detached HEAD.");
     }
 
     #[test]
@@ -605,6 +738,15 @@ mod tests {
         let mut info = worktree(WorktreeStatus::default());
         info.is_missing = true;
         assert_eq!(steps(&info), [NextStep::Prune]);
+
+        // Locked or main missing worktrees must not offer Prune.
+        info.is_locked = true;
+        assert_eq!(steps(&info), []);
+        info.is_locked = false;
+        info.is_main = true;
+        assert_eq!(steps(&info), []);
+        info.is_main = false;
+
         info.is_missing = false;
         info.status = None;
         let text = |awaiting| notes(&info, awaiting, &Theme::dark())[0].text.clone();

@@ -302,22 +302,29 @@ pub fn render_row(
                     div()
                         .flex()
                         .min_w_0()
+                        .overflow_hidden()
                         .items_center()
                         .gap(px(SPACE_12))
                         .line_height(px(16.0))
                         .text_size(px(ui::TEXT_SM))
                         .text_color(theme.text_muted)
-                        .child(
-                            div()
-                                .min_w_0()
-                                .when(where_at.is_some(), |this| this.flex_none())
-                                .truncate()
-                                .child(status),
-                        )
+                        .child(div().min_w_0().truncate().child(status))
                         .when_some(where_at, |this, (path, head)| {
-                            let mono = || div().flex_none().font_family(theme.font_mono);
-                            this.child(mono().text_color(theme.text_faint).child(path))
-                                .child(mono().text_color(theme.text_ghost).child(head))
+                            this.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(theme.font_mono)
+                                    .text_color(theme.text_faint)
+                                    .child(path),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .font_family(theme.font_mono)
+                                    .text_color(theme.text_ghost)
+                                    .child(head),
+                            )
                         }),
                 ),
         )

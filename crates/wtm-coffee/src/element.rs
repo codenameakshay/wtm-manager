@@ -969,17 +969,16 @@ impl Interactivity {
         if let (Some(over), true) = (&self.files_over, window.files_over) {
             style.refine(over);
         }
-        if let (Some(over), true) = (&self.focus_style, focus_id == window.focus_id()) {
-            if focus_id.is_some() {
-                style.refine(over);
-            }
-            if let (Some(over), true, true) = (
-                &self.focus_visible_style,
-                focus_id == window.focus_id(),
-                window.last_input_was_keyboard(),
-            ) {
-                style.refine(over);
-            }
+        let focused = focus_id.is_some() && focus_id == window.focus_id();
+        if let (Some(over), true) = (&self.focus_style, focused) {
+            style.refine(over);
+        }
+        if let (Some(over), true, true) = (
+            &self.focus_visible_style,
+            focused,
+            window.last_input_was_keyboard(),
+        ) {
+            style.refine(over);
         }
         let text = b.text.inherit(&style);
 
@@ -1860,5 +1859,127 @@ mod tests {
             .collect();
         let unique: HashSet<&str> = ids.iter().copied().collect();
         assert_eq!(unique.len(), ids.len(), "sibling ids collided: {ids:?}");
+    }
+
+    #[test]
+    fn focus_visible_applies_without_focus_style_and_only_for_keyboard_focus() {
+        use crate::app::AppContext as _;
+        use crate::geometry::hsla;
+        use crate::input::{KeyDownEvent, Keystroke};
+
+        let ring = hsla(0.6, 0.8, 0.5, 1.0);
+        let plain_focus = hsla(0.1, 0.8, 0.5, 1.0);
+
+        struct View {
+            only_visible: FocusHandle,
+            both: FocusHandle,
+            ring: crate::geometry::Hsla,
+            plain_focus: crate::geometry::Hsla,
+        }
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let ring = self.ring;
+                let plain = self.plain_focus;
+                div()
+                    // Child 0: only `focus_visible`, no `.focus(...)`.
+                    .child(
+                        div()
+                            .id("only-visible")
+                            .track_focus(&self.only_visible)
+                            .focus_visible(move |s| s.border_color(ring).border_2()),
+                    )
+                    // Child 1: both `.focus(...)` and `.focus_visible(...)`.
+                    .child(
+                        div()
+                            .id("both")
+                            .track_focus(&self.both)
+                            .focus(move |s| s.border_color(plain).border_1())
+                            .focus_visible(move |s| s.border_color(ring).border_2()),
+                    )
+                    // Child 2: not focusable at all (must never match even when window focus is None).
+                    .child(
+                        div()
+                            .id("unfocusable")
+                            .focus_visible(move |s| s.border_color(ring).border_2()),
+                    )
+            }
+        }
+
+        let app = App::new(Rc::new(()), true);
+        let mut only_visible_handle = None;
+        let mut both_handle = None;
+        let handle = app
+            .borrow_mut()
+            .open_window_now(crate::WindowOptions::default(), |_, cx| {
+                let f1 = cx.focus_handle();
+                let f2 = cx.focus_handle();
+                only_visible_handle = Some(f1.clone());
+                both_handle = Some(f2.clone());
+                cx.new(|_| View {
+                    only_visible: f1,
+                    both: f2,
+                    ring,
+                    plain_focus,
+                })
+            });
+        let only_visible = only_visible_handle.unwrap();
+        let both = both_handle.unwrap();
+
+        let border_color = |child_ix: usize| {
+            let app_ref = app.borrow();
+            let window = app_ref.windows.get(&handle.id).unwrap().as_ref().unwrap();
+            window.frame.root.as_ref().unwrap().children[child_ix]
+                .style
+                .border_color
+        };
+
+        // Initially unfocused (window.focus_id() == None): nothing gets focus_visible,
+        // even after a keyboard event flips `last_input_was_key` to true.
+        app.borrow_mut().update_window(handle.id, |window, cx| {
+            let event = KeyDownEvent {
+                keystroke: Keystroke::parse("tab").unwrap(),
+                is_held: false,
+            };
+            window.key_down(&event, cx);
+            assert!(window.is_dirty(), "keyboard modality switch should refresh");
+            window.draw(cx);
+        });
+        assert_eq!(border_color(0), None);
+        assert_eq!(border_color(2), None);
+
+        // Focus `only-visible` via keyboard -> focus_visible applies WITHOUT `.focus(...)`.
+        app.borrow_mut().update_window(handle.id, |window, cx| {
+            window.focus(&only_visible, cx);
+            window.draw(cx);
+        });
+        assert_eq!(border_color(0), Some(ring));
+        assert_eq!(border_color(1), None);
+
+        // Mouse input clears `last_input_was_key` and marks the window dirty.
+        app.borrow_mut().update_window(handle.id, |window, cx| {
+            window.set_last_input_was_key(false);
+            assert!(window.is_dirty(), "mouse modality switch should refresh");
+            window.draw(cx);
+        });
+        assert_eq!(border_color(0), None);
+
+        // Focus `both` with mouse modality -> `.focus(...)` applies, `.focus_visible(...)` does not.
+        app.borrow_mut().update_window(handle.id, |window, cx| {
+            window.focus(&both, cx);
+            window.draw(cx);
+        });
+        assert_eq!(border_color(1), Some(plain_focus));
+
+        // Keyboard input on `both` -> `.focus_visible(...)` overrides `.focus(...)`.
+        app.borrow_mut().update_window(handle.id, |window, cx| {
+            let event = KeyDownEvent {
+                keystroke: Keystroke::parse("down").unwrap(),
+                is_held: false,
+            };
+            window.key_down(&event, cx);
+            assert!(window.is_dirty());
+            window.draw(cx);
+        });
+        assert_eq!(border_color(1), Some(ring));
     }
 }
