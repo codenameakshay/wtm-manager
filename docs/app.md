@@ -455,7 +455,7 @@ Destination**, or **Forget Host**. Right-clicking does not select the
 host. Forget only removes the saved entry and never touches the host.
 
 <p align="center">
-  <img src="../assets/app-hosts-cleanup.png" alt="The Clean Up confirmation over a host's repository list: three merged or detached worktrees to remove, a warning that one has uncommitted changes with a Force toggle, and a line saying it frees about 395 MB" width="840">
+  <img src="../assets/app-hosts-cleanup.png" alt="The Clean Up confirmation over a host's repository list: three merged worktrees to remove, and a line saying it frees about 394 MB" width="840">
 </p>
 
 ## Command palette

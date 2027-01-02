@@ -11,7 +11,7 @@ const announce = (message) => {
   announceTimer = setTimeout(() => { el.textContent = message; }, 30);
 };
 
-import("./scene.js?v=4").catch((error) => {
+import("./scene.js?v=5").catch((error) => {
   console.warn("wtm: showing the page without 3D.", error);
   document.documentElement.classList.remove("ready");
   document.documentElement.classList.add("no-webgl");
