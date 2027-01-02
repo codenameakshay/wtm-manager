@@ -32,7 +32,7 @@ pub struct WorktreeInfo {
     pub status: Option<WorktreeStatus>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Default, Debug, Clone, Serialize)]
 pub struct WorktreeStatus {
     /// Uncommitted changes, including untracked files (ignored files excluded).
     pub dirty: bool,

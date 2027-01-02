@@ -632,12 +632,32 @@ anywhere in this crate; `theme::tests::layout_constants_are_appearance_independe
 pins the concrete values down so a regression is a failing assertion, not a
 silent drift.
 
+### The desk and the sheet
+
+The window is a desk (`surface`, translucent on macOS). The sidebar, the
+toolbar, the list and the footer lie on it with no lines between them. The open
+worktree is a sheet of paper (`bg`, `ui::sheet`) on the desk, and the selected
+row is a piece of that sheet (`ui::on_sheet`). That is how you see which
+worktree the page is about. When there is no page, the sheet holds the list, a
+host, or what to do first. Don't add a second sheet or a panel inside one.
+
+What applies to the whole repository is in the toolbar. What applies to one
+worktree is on its page. An action is in one visible place, plus the menus, the
+palette and its shortcut.
+
+A worktree's state has one vocabulary: `worktree_list::mark` (a shape and a
+color), `worktree_list::status_text` (words) and `detail_panel::notes`
+(sentences with the next step). Color never stands alone. Everything that shows a
+state takes it from there.
+
+The main button is ink (`ButtonVariant::Primary`), and there is one per view.
+
 ### Light is designed, not inverted
 
-1. **Surface order flips.** Dark: the content plane (`bg`) is deepest,
-   chrome (`surface`) sits one step up. Light: content is pure white,
-   chrome is grey — chrome recedes in *both* appearances, the direction a
-   naive invert gets backwards.
+1. **The sheet is the lighter plane in both appearances.** Dark puts the desk
+   at 0.125 because the blurred desktop behind it makes it lighter. Look at the
+   real window when you change either: a capture of the app's own drawing does
+   not show the desktop.
 2. **The elevation ladder cannot climb past white.** Dark separates
    `surface_card`/`surface_dialog`/`surface_overlay` by small lightness
    steps; light has nothing lighter than white to climb to, so all three
@@ -649,13 +669,14 @@ silent drift.
 
 ### Accent, status, and the hue-separation floor
 
-The accent (`Theme::accent`/`accent_strong`) is wtm's brand orange — the app
+The accent (`Theme::accent`) is wtm's brand orange — the app
 icon's `#F97316 -> #EF4444` gradient — reserved for **identity and focus
-only**: the focus ring, the primary button, the selected-repo indicator. It
+only**: the focus ring, the open tab, ticked boxes, and your own newest commits.
+It
 is never a status color and never structural.
 
-Four status hues carry the app's actual meaning (`warning` dirty, `info`
-ahead/behind, `danger` gone, `success` merged/clean) and each means nothing
+Four status hues carry the app's actual meaning (`warning` changed, `info`
+to push or pull, `danger` gone or missing, `success` merged or done) and each means nothing
 else anywhere in the UI. `warning`/`danger` sit close enough to accent's
 orange to collapse into "two oranges" on a dense row if untuned —
 `theme::tests::status_hues_are_separable` enforces a floor of accent/warning
@@ -684,49 +705,16 @@ collapsing the animation's duration to zero; call sites never branch on it
 themselves. `reduce_motion` is a real, persisted `Prefs` field, applied at
 startup and on toggle exactly like `appearance`.
 
-### Text is shortened by hand
+### Shortening text
 
-gpui 0.2.2 had two text bugs, described below, so this crate shortens text
-itself. 0.3.0 measures text again when the width changes and draws a real
-"…". The hand-made shortening stays: it keeps the end of a path, and it
-decides what to drop from a row first. Don't replace it with a plain
-`.truncate()` without looking at the real window at several widths.
+`.truncate()` cuts the end of a text and adds "…". It needs a box that may
+shrink: `flex_1().min_w_0()`, and `min_w_0()` on every parent in the chain.
+Never put it on a box with an *estimated* width, because text a pixel wider than
+the estimate gets cut.
 
-Because `.truncate()` now adds "…" too, never put it on a box with an
-*estimated* width: text a pixel wider than the estimate gets shortened.
-`worktree_list.rs` gives the branch name and path a maximum instead. The
-old bugs, for reference (`detail_panel.rs`'s `LABEL_WIDTH` doc has the full
-trace):
-
-1. **Measurement caching.** The text element caches its measured size keyed
-   on `wrap_width`, but `wrap_width` is *unconditionally* `None` for
-   `nowrap` text (which `.truncate()` sets via `whitespace_nowrap()`), so
-   the cache guard is trivially true on every call. Taffy measures a flex
-   child's intrinsic size at least twice — once with indefinite available
-   space (full content width, no truncation — cached), then again with the
-   real resolved width, which just replays the cached, untruncated size.
-   `.truncate()` silently never ellipsizes inside a flex chain measured
-   more than once — nearly every real chain a couple of panels deep. The
-   fix: give the text element a width gpui can resolve on its *first*
-   measurement (an explicit `.w(px(..))`), so the ambiguous multi-pass
-   measurement — and the bug it triggers — never happens.
-2. **The ellipsis glyph itself is unreliable**, even once a definite width
-   sidesteps bug 1 — `.truncate()`'s `text_ellipsis()` does not reliably
-   paint a "…" glyph.
-
-The mitigation used everywhere in this crate: where a value's container is
-a genuinely fixed pixel width (`detail_panel.rs`'s fact/commit columns),
-give the text element that exact width so bug 1 never triggers, and keep
-`.truncate()` only as a clip backstop. Where the width is fluid (a worktree
-row's path, a sidebar repo path, the footer hint line), truncation is
-computed **by hand in Rust** — count characters against a budget, slice,
-append `…` explicitly (`truncate_path_tail`/`truncate_tail`, shared by
-`detail_panel.rs`/`worktree_list.rs`/`app::chrome`) — sidestepping both
-bugs at once, since the result never asks gpui's own ellipsis mechanism to
-do anything. This stacks on top of, and is unrelated to, the ordinary
-flexbox rule that every ancestor in a shrinking chain needs `min_w_0()` or
-its child refuses to shrink at all — that part is normal flexbox, not a
-gpui defect, and still applies everywhere underneath the two bugs above.
+A path is read from its end, so it is cut at the start, by hand, with
+`detail_panel::truncate_path_tail` and a budget of characters
+(`ui::CHAR_WIDTH_APPROX`). GPUI has no way to measure text outside a layout pass.
 
 ### The palette tests (`theme.rs::tests`)
 
@@ -748,8 +736,8 @@ What each protects against a redesign-by-accident:
   both appearances.
 - `status_hues_are_separable` — the accent/warning/danger hue-separation
   floor above.
-- `elevation_ladder_is_ordered` — dark's plane order is strictly increasing
-  in lightness; light's top three planes are all exactly white.
+- `elevation_ladder_is_ordered` — dark's planes get lighter from the desk to the
+  sheet, dialogs and overlays; light's top three planes are all exactly white.
 - `layout_constants_are_appearance_independent` — pins the `RADIUS_*`/
   density constants so a regression is a failing assertion.
 - `selection_keeps_text_readable_on_every_surface`,

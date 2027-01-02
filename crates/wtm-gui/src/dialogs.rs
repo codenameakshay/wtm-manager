@@ -745,7 +745,7 @@ pub fn render_toggle(
         .cursor_default()
         .rounded(px(RADIUS_CHIP))
         .tab_index(0)
-        .focus(ui::focus_ring(theme))
+        .focus_visible(ui::focus_ring(theme))
         .child(
             div()
                 .w(px(14.0))
@@ -766,7 +766,7 @@ pub fn render_toggle(
                 .bg(if checked && !disabled {
                     theme.accent
                 } else {
-                    gpui::transparent_black()
+                    theme.control
                 })
                 .when(checked, |this| {
                     this.child(ui::icon(

@@ -42,8 +42,8 @@ use gpui::{
 use crate::motion;
 use crate::theme::{
     hairline, scrim, Theme, ICON_BUTTON_SIZE, RADIUS_CHIP, RADIUS_CONTROL, RADIUS_DIALOG,
-    RADIUS_PANEL, RADIUS_ROW, SCRIM_ALPHA_DARK, SPACE_12, SPACE_16, SPACE_2, SPACE_32, SPACE_4,
-    SPACE_6, SPACE_8,
+    RADIUS_PANEL, RADIUS_ROW, RADIUS_SHEET, SCRIM_ALPHA_DARK, SPACE_12, SPACE_16, SPACE_2,
+    SPACE_32, SPACE_4, SPACE_6, SPACE_8,
 };
 
 // ---------------------------------------------------------------------------
@@ -66,7 +66,6 @@ pub const TRAFFIC_LIGHT_CLEARANCE: f32 = crate::theme::TRAFFIC_LIGHT_CLEARANCE;
 pub const TEXT_XS: f32 = crate::theme::TEXT_XS;
 pub const TEXT_SM: f32 = crate::theme::TEXT_SM;
 pub const TEXT_BASE: f32 = crate::theme::TEXT_BASE;
-pub const TEXT_MD: f32 = crate::theme::TEXT_MD;
 pub const TEXT_LG: f32 = crate::theme::TEXT_LG;
 pub const TEXT_XL: f32 = crate::theme::TEXT_XL;
 
@@ -304,7 +303,7 @@ fn name_and_shortcut(text: &str) -> (SharedString, Option<SharedString>) {
 /// `.when(selected, focus_ring(theme))` for a statically-known selection
 /// flag (`Div`/
 /// `Stateful<Div>` both implement `Styled`) and with gpui's own live
-/// `.focus(focus_ring(theme))` / `.in_focus(..)` pseudo-classes, which
+/// `.focus_visible(focus_ring(theme))` / `.in_focus(..)` pseudo-classes, which
 /// operate on `StyleRefinement` — verified against gpui-0.2.2's
 /// `elements/div.rs`: a literal `Fn(Div) -> Div` cannot be passed to either
 /// of gpui's own state builders, only to `.when`.
@@ -407,13 +406,13 @@ pub fn row(
         .py(px(SPACE_6))
         .rounded(px(RADIUS_ROW))
         .cursor_default()
-        .when(selected, |this| this.bg(theme.element_active))
+        .when(selected, |this| this.bg(theme.element_selected))
         .when(!selected, |this| this.hover(|s| s.bg(theme.element_hover)))
         // Not a stop while a dialog covers the shell (`Theme::tab_stops`), but
         // still focusable, so the focus can return here when it closes.
         .tab_index(0)
         .tab_stop(theme.tab_stops)
-        .focus(focus_ring(theme));
+        .focus_visible(focus_ring(theme));
 
     press_feedback(styled, theme)
 }
@@ -449,7 +448,7 @@ pub fn action_row(
         .hover(|this| this.bg(theme.element_hover))
         .tab_index(0)
         .tab_stop(theme.tab_stops)
-        .focus(focus_ring(theme))
+        .focus_visible(focus_ring(theme))
         .child(icon(path, 15.0, theme.text_muted))
         .child(
             div()
@@ -522,21 +521,97 @@ pub fn pill(label: impl Into<SharedString>, color: Hsla) -> impl IntoElement {
         )
 }
 
-/// The `main` branch badge. Unlike [`pill`], it paints its own
-/// `surface_raised` plate: it is meant to stand alone rather than sit inside
-/// an already-neutral row.
-pub fn main_badge(theme: &Theme) -> impl IntoElement {
+/// A small label beside a name.
+pub fn badge(label: impl Into<SharedString>, theme: &Theme) -> impl IntoElement {
     div()
         .flex()
         .flex_none()
         .items_center()
-        .h(px(16.0))
+        .h(px(18.0))
         .px(px(SPACE_6))
         .rounded(px(RADIUS_CHIP))
         .bg(theme.surface_raised)
         .text_size(px(TEXT_XS))
         .text_color(theme.text_muted)
-        .child("main")
+        .child(label.into())
+}
+
+/// The sheet the open worktree lies on. Everything around it is the desk.
+pub fn sheet(theme: &Theme) -> Div {
+    div()
+        .bg(theme.bg)
+        .rounded(px(RADIUS_SHEET))
+        .border_1()
+        .border_color(theme.border)
+        .overflow_hidden()
+}
+
+/// Make a row on the desk a piece of the sheet: what it stands for is open.
+pub fn on_sheet(row: Stateful<Div>, theme: &Theme) -> Stateful<Div> {
+    row.bg(theme.bg).shadow(theme.shadow_row())
+}
+
+/// A heading inside a page or a dialog.
+pub fn section_title(title: &'static str, theme: &Theme) -> impl IntoElement {
+    div()
+        .id(title)
+        .role(Role::Heading)
+        .aria_label(title)
+        .text_size(px(TEXT_SM))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme.text_muted)
+        .child(title)
+}
+
+/// A button as wide as its column that shows itself only under the pointer.
+/// The caller adds what is on it.
+pub fn quiet_button(
+    id: impl Into<gpui::ElementId>,
+    name: impl Into<SharedString>,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let styled = div()
+        .id(id.into())
+        .role(Role::Button)
+        .aria_label(name)
+        .h(px(28.0))
+        .w_full()
+        .min_w_0()
+        .px(px(SPACE_8))
+        .flex()
+        .items_center()
+        .gap(px(SPACE_8))
+        .rounded(px(RADIUS_ROW))
+        .cursor_default()
+        .hover(|this| this.bg(theme.element_hover))
+        .tab_index(0)
+        .tab_stop(theme.tab_stops)
+        .focus_visible(focus_ring(theme));
+    press_feedback(styled, theme)
+}
+
+/// The box around a borderless search field. `focused` is the field's.
+pub fn search_well(focused: bool, theme: &Theme) -> Div {
+    div()
+        .h(px(30.0))
+        .flex()
+        .items_center()
+        .gap(px(SPACE_8))
+        .pl(px(SPACE_8))
+        .pr(px(SPACE_4))
+        .rounded(px(RADIUS_ROW))
+        .bg(theme.element_hover)
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .when(focused, focus_ring(theme))
+        .child(
+            div()
+                .w(px(16.0))
+                .flex_none()
+                .flex()
+                .justify_center()
+                .child(icon(crate::assets::icons::SEARCH, 14.0, theme.text_muted)),
+        )
 }
 
 /// The gpui keystroke for a binding written in macOS terms (`cmd-shift-p`):
@@ -645,25 +720,27 @@ fn shade(color: Hsla, delta: f32) -> Hsla {
     }
 }
 
-/// Rest/hover background and label color for each [`ButtonVariant`], shared
-/// by [`button`] and [`toolbar_button`] so the two stay visually identical
-/// apart from the leading icon. `Primary`/`Danger` carry `on_accent` — never
-/// `theme.text`, which goes near-white in dark mode and washes out on a
-/// colored plate.
-fn button_colors(variant: ButtonVariant, theme: &Theme) -> (Hsla, Hsla, Hsla) {
+/// Rest background, hover background, text and border.
+///
+/// The main button is ink on the sheet, not the accent: the accent marks where
+/// you are, and a filled accent button would outshout it.
+fn button_colors(variant: ButtonVariant, theme: &Theme) -> (Hsla, Hsla, Hsla, Hsla) {
+    let none = gpui::transparent_black();
     match variant {
-        ButtonVariant::Primary => (
-            theme.accent_strong,
-            shade(theme.accent_strong, -0.06),
-            theme.on_accent,
+        ButtonVariant::Primary => (theme.text, theme.text.opacity(0.86), theme.bg, none),
+        ButtonVariant::Secondary => (
+            theme.control,
+            theme.surface_raised_hover,
+            theme.text,
+            theme.border_strong,
         ),
-        ButtonVariant::Secondary => (theme.surface_raised, theme.surface_raised_hover, theme.text),
         ButtonVariant::Danger => (
             theme.danger_strong,
             shade(theme.danger_strong, -0.06),
-            theme.on_accent,
+            theme.on_danger,
+            none,
         ),
-        ButtonVariant::Ghost => (gpui::transparent_black(), theme.element_hover, theme.text),
+        ButtonVariant::Ghost => (none, theme.element_hover, theme.text, none),
     }
 }
 
@@ -683,7 +760,10 @@ fn button_press(
     match variant {
         ButtonVariant::Ghost => press_feedback(el, theme),
         _ => {
-            let active_bg = shade(rest_bg, -0.10);
+            let active_bg = match variant {
+                ButtonVariant::Primary => rest_bg.opacity(0.72),
+                _ => shade(rest_bg, -0.10),
+            };
             el.active(move |style| style.bg(active_bg).relative().top(px(1.0)))
         }
     }
@@ -701,7 +781,7 @@ pub fn button(
     variant: ButtonVariant,
     theme: &Theme,
 ) -> Stateful<Div> {
-    let (bg, bg_hover, text_color) = button_colors(variant, theme);
+    let (bg, bg_hover, text_color, border) = button_colors(variant, theme);
     let label = label.into();
     let styled = div()
         .id(id.into())
@@ -716,12 +796,14 @@ pub fn button(
         .rounded(px(RADIUS_CONTROL))
         .cursor_default()
         .bg(bg)
+        .border_1()
+        .border_color(border)
         .text_size(px(TEXT_BASE))
         .text_color(text_color)
         .hover(move |this| this.bg(bg_hover))
         .tab_index(0)
         .tab_stop(theme.tab_stops)
-        .focus(focus_ring(theme))
+        .focus_visible(focus_ring(theme))
         .child(label);
 
     button_press(styled, variant, bg, theme)
@@ -752,7 +834,7 @@ pub fn glyph_button(
         .hover(|this| this.bg(theme.element_hover))
         .tab_index(0)
         .tab_stop(theme.tab_stops)
-        .focus(focus_ring(theme))
+        .focus_visible(focus_ring(theme))
         .child(glyph);
 
     press_feedback(styled, theme).tooltip(tooltip(tooltip_text))
@@ -842,7 +924,7 @@ pub fn toolbar_button(
     variant: ButtonVariant,
     theme: &Theme,
 ) -> Stateful<Div> {
-    let (bg, bg_hover, text_color) = button_colors(variant, theme);
+    let (bg, bg_hover, text_color, border) = button_colors(variant, theme);
     let label = label.into();
     let styled = div()
         .id(id.into())
@@ -857,12 +939,14 @@ pub fn toolbar_button(
         .rounded(px(RADIUS_CONTROL))
         .cursor_default()
         .bg(bg)
+        .border_1()
+        .border_color(border)
         .text_size(px(TEXT_BASE))
         .text_color(text_color)
         .hover(move |this| this.bg(bg_hover))
         .tab_index(0)
         .tab_stop(theme.tab_stops)
-        .focus(focus_ring(theme))
+        .focus_visible(focus_ring(theme))
         .child(icon(icon_path, 14.0, text_color))
         .child(label);
 
@@ -912,7 +996,7 @@ pub fn segmented<T: Clone + PartialEq + 'static>(
         .p(px(SPACE_2))
         .gap(px(SPACE_2))
         .rounded(px(RADIUS_CONTROL))
-        .bg(theme.surface_inset)
+        .bg(theme.element_hover)
         .children(options.iter().enumerate().map(|(index, (value, label))| {
             let is_selected = value == selected;
             let value = value.clone();
@@ -926,13 +1010,15 @@ pub fn segmented<T: Clone + PartialEq + 'static>(
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .h(px(ROW_HEIGHT - SPACE_2 * 2.0))
+                .h(px(22.0))
                 .px(px(SPACE_8))
                 .rounded(px(RADIUS_CHIP))
                 .cursor_default()
                 .text_size(px(TEXT_SM))
                 .when(is_selected, |this| {
-                    this.bg(theme.surface_raised).text_color(theme.text)
+                    this.bg(theme.control)
+                        .shadow(theme.shadow_row())
+                        .text_color(theme.text)
                 })
                 .when(!is_selected, |this| {
                     this.text_color(theme.text_muted)
@@ -940,7 +1026,7 @@ pub fn segmented<T: Clone + PartialEq + 'static>(
                 })
                 .tab_index(0)
                 .tab_stop(theme.tab_stops)
-                .focus(focus_ring(theme))
+                .focus_visible(focus_ring(theme))
                 .child(label.to_string())
                 .on_press(move |_event, window, cx| on_select(&value, window, cx))
         }))
@@ -1069,17 +1155,14 @@ pub fn modal_header(
 /// the body by a hairline so it reads as the dialog's fixed action bar even
 /// when the content above it scrolls — structural, unlike most in-pane
 /// separators, which are spacing instead.
-pub fn modal_footer(theme: &Theme) -> Div {
+pub fn modal_footer(_theme: &Theme) -> Div {
     div()
         .flex()
         .flex_none()
         .items_center()
         .justify_end()
         .gap(px(SPACE_8))
-        .px(px(SPACE_16))
-        .py(px(SPACE_12))
-        .border_t_1()
-        .border_color(theme.border)
+        .pt(px(SPACE_8))
 }
 
 // ---------------------------------------------------------------------------
@@ -1313,8 +1396,8 @@ pub fn scrollbar(id: impl Into<ElementId>, handle: &ScrollHandle) -> AnyElement 
     };
 
     let track_id = id.clone();
-    let thumb_color = hairline(0.5);
-    let thumb_hover_color = hairline(0.9);
+    let thumb_color = hairline(0.18);
+    let thumb_hover_color = hairline(0.35);
 
     let thumb = div()
         .id(id)

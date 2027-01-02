@@ -1,55 +1,22 @@
-//! The detail panel: everything known about the selected worktree, rendered
-//! down the right edge of the window as a tabbed inspector — Details (what
-//! this module always showed), Files (`crate::file_browser`), and Changes
-//! (`crate::diff_view`).
+//! The page of the selected worktree: what it is, what state it is in and what
+//! to do next. The tabs under it hold the facts (this module), its files
+//! ([`crate::file_browser`]) and its changes ([`crate::diff_view`]).
 //!
-//! Pure rendering only, in the spirit of [`crate::worktree_list`]: this
-//! module takes already-loaded [`WorktreeInfo`] and [`WorktreeDetails`]
-//! values and turns them into elements. It must never call git or spawn a
-//! task — that stays in [`crate::data`] and the view that owns the panel's
-//! state, which is what lets `details` legitimately be `None` (still
-//! loading) without this module knowing anything about *why*.
-//!
-//! This module only renders the Details tab's content plus the header
-//! shared by every tab; the outer frame (width, background, tab bar) is
-//! assembled by `crate::app::chrome`, which is also what wires the tab
-//! bar's clicks and the Files tab's tree clicks — both need
-//! `Context<WtmApp>`, which this module deliberately never touches. See
-//! `chrome::render_detail_panel`.
-//!
-//! `WorktreeDetails::commits` (see `wtm::worktree::CommitLine`) only carries
-//! an abbreviated commit id and its first summary line — no author or
-//! timestamp — so the commit rows below show sha + subject only.
+//! Only pure rendering and wording is here, from values that are already
+//! loaded. `details` is `None` while they still load. Whatever needs a click
+//! handler is put together in `crate::app::page`.
 
 use gpui::prelude::*;
-use gpui::{div, px, AnyElement, FontWeight, Role, SharedString};
+use gpui::{div, px, AnyElement, FontWeight, Hsla, Role, SharedString};
 use unicode_segmentation::UnicodeSegmentation;
 use wtm::model::WorktreeInfo;
 use wtm::worktree::{CommitLine, WorktreeDetails};
 
 use crate::assets::icons;
-use crate::theme::{Theme, SPACE_12, SPACE_16, SPACE_6, SPACE_8};
+use crate::theme::{Theme, SPACE_12, SPACE_6, SPACE_8};
 use crate::ui;
 
-/// Panel width when the Details tab is active — the original, unchanged
-/// fixed inspector width.
-pub const WIDTH: f32 = 320.0;
-
-/// Panel width when the Files or Changes tab is active. A diff needs real
-/// room: at `WIDTH` a unified diff's gutter alone would eat a third of the
-/// available space. Roughly double `WIDTH` fits a file tree column plus a
-/// diff wide enough for ~70-80 monospace characters before horizontal
-/// scrolling kicks in (see `crate::diff_view`'s "Long lines" doc), while
-/// still leaving the worktree list a usable width at the window's default
-/// 1180px size — that leftover column (1180 - `SIDEBAR_WIDTH` - `WIDE_WIDTH`
-/// = 292px) is what `app::layout::MIN_CONTENT_COLUMN` names and reuses as
-/// the whole app's "usable content column" floor.
-///
-/// In a narrower window the sidebar makes way, and then this width shrinks. See
-/// `app::layout::panes`.
-pub const WIDE_WIDTH: f32 = 640.0;
-
-/// Which section of the detail panel is currently shown.
+/// Which section of the page is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DetailTab {
     #[default]
@@ -58,240 +25,180 @@ pub enum DetailTab {
     Changes,
 }
 
-/// # Why fact/commit values below use a *definite* pixel width, not `flex_1`
-///
-/// gpui 0.2.2 had a text-measurement caching bug that made `.truncate()`
-/// silently never ellipsize inside a flex chain that gets measured more
-/// than once during layout (nearly every real chain, once panels/rows nest
-/// a couple of levels deep). 0.3.0 fixes it; the widths stay because they are
-/// exact here (see DESIGN.md, "Text is shortened by hand").
-///
-/// The mechanism (`gpui-0.2.2/src/elements/text.rs`,
-/// `TextLayout::layout`'s measured-layout closure): the text element caches
-/// its computed size keyed on `wrap_width`, but `wrap_width` is
-/// unconditionally `None` for `nowrap` text — which `.truncate()` sets via
-/// `whitespace_nowrap()` — so the cache guard
-/// (`wrap_width.is_none() || wrap_width == text_layout.wrap_width`) is
-/// trivially true on *every* call. Taffy's flexbox algorithm measures a
-/// flex child's intrinsic size at least twice: once with indefinite
-/// available space (to size an ancestor that has no explicit width of its
-/// own), which computes `truncate_width = None` — no truncation, full
-/// content width — and caches that; then again with the real, resolved
-/// available space. The second call hits the already-`Some` cache and
-/// returns the *first* (untruncated) size verbatim, so the element never
-/// reports narrower than its full content and `text_ellipsis()` never
-/// renders its "…" — the parent's `overflow_hidden()` (part of the same
-/// `.truncate()`) just hard-clips whatever doesn't fit, mid-glyph, with no
-/// ellipsis at all.
-///
-/// The fix that actually works: give the text element a width gpui can
-/// resolve on its *first* measurement, before anything gets cached wrong.
-/// `known_dimensions.width` (checked ahead of `wrap_width` in the same
-/// closure) is `Some(..)` immediately for an element with an explicit
-/// `.w(px(..))` — no ambiguous multi-pass measurement, so the caching bug
-/// never gets a chance to trigger. Every value below this fact list uses is
-/// laid out at exactly one of two fixed panel widths (`WIDTH`/`WIDE_WIDTH`),
-/// so the pixel budget is knowable arithmetic, not a flex unknown — see
-/// `FACT_VALUE_WIDTH`/`COMMIT_SHA_WIDTH`/`COMMIT_SUBJECT_WIDTH` below.
-/// `.truncate()` stays on each value as a backstop (it still *clips*
-/// correctly even when it can't ellipsize) rather than as the primary
-/// truncation mechanism.
-///
-/// Where the panel width is genuinely fluid instead of fixed (a worktree
-/// row's path, a sidebar repo's path, the footer's hint line — none of
-/// which live at a constant pixel width), a definite width isn't available
-/// to compute, so those sites shorten the string in Rust and append `…`
-/// themselves instead of leaning on `.truncate()` at all; see
-/// `truncate_path_tail` below, reused by `worktree_list`/`app::chrome` for
-/// exactly that.
-///
-/// Fixed width of a fact row's label column (`fact_row`, `skeleton_fact_row`).
-/// Wide enough to fit "Ahead/Behind" — the longest label in use — on one
-/// line at its `TEXT_SM` text size; see `fact_row`'s doc for why this also
-/// needs `.truncate()` as a backstop rather than relying on width alone.
-const LABEL_WIDTH: f32 = 88.0;
-
-/// Definite width of a fact row's *value* column (`fact_row`), so
-/// `.truncate()` actually ellipsizes instead of hitting the caching bug
-/// documented on [`LABEL_WIDTH`]'s own doc above. The Details tab
-/// only ever lays out at `WIDTH` (320), so this is exact arithmetic, not a
-/// guess: `WIDTH` minus `render_details`'s own `SPACE_16` padding on both
-/// edges, minus `LABEL_WIDTH` and its `SPACE_8` gap to the value.
-const FACT_VALUE_WIDTH: f32 = WIDTH - SPACE_16 * 2.0 - LABEL_WIDTH - SPACE_8;
-
-/// How many characters fit inside [`FACT_VALUE_WIDTH`] — `ui::CHAR_WIDTH_APPROX`
-/// px/character (gpui has no API to measure real shaped text outside of an
-/// actual layout pass) over 192px is ≈26.7 characters, rounded down one
-/// further for margin. Used two ways: `truncate_path_tail` applies it to
-/// Path specifically, which wants a *leading* ellipsis so the readable tail
-/// of the path survives; `fact_row` applies it (via `truncate_tail`,
-/// trailing ellipsis) to every other value, since — per `LABEL_WIDTH`'s
-/// doc — gpui's own `.truncate()`/`text_ellipsis()` does not reliably
-/// render an ellipsis glyph even once given a definite width to measure
-/// against, only `LABEL_WIDTH`-style upfront clipping. Both stay a *little*
-/// conservative on purpose (rounded down, not to the nearest fit) because
-/// this is an approximation, not a measurement — better to end one
-/// character short of the edge than one character over it.
-const FACT_VALUE_MAX_CHARS: usize = 25;
-
-/// Fixed width of a commit row's sha column (`render_commit_row`) — see
-/// `LABEL_WIDTH`'s doc for why this needs to be definite at all.
-/// Generous for a typical abbreviated sha (`short_id` usually lands on 7
-/// hex characters; this covers up to ~11 at `FONT_MONO`/`TEXT_XS` before
-/// its own `.truncate()` backstop would need to act) rather than exactly
-/// fitted, since — unlike the label column — a slightly-too-narrow sha
-/// column has no `LABEL_WIDTH`-style precedent value to size against.
-const COMMIT_SHA_WIDTH: f32 = 72.0;
-
-/// Definite width of a commit row's subject column, computed the same way
-/// as [`FACT_VALUE_WIDTH`]: `WIDTH` minus `render_details`'s `SPACE_16`
-/// padding on both edges, minus [`COMMIT_SHA_WIDTH`] and its `SPACE_8` gap
-/// to the subject.
-const COMMIT_SUBJECT_WIDTH: f32 = WIDTH - SPACE_16 * 2.0 - COMMIT_SHA_WIDTH - SPACE_8;
-
-/// How many characters fit inside [`COMMIT_SUBJECT_WIDTH`] — same
-/// derivation and same margin-of-one conservatism as
-/// [`FACT_VALUE_MAX_CHARS`], just against 208px instead of 192px (≈28.9,
-/// rounded down to 27, minus 1 more for margin).
-const COMMIT_SUBJECT_MAX_CHARS: usize = 26;
-
-/// The Details tab's content: the fact list, status pills, and recent
-/// commits. `chrome::render_detail_panel` supplies the outer frame and tab
-/// bar around it.
-pub fn render_details(
-    info: &WorktreeInfo,
-    details: Option<&WorktreeDetails>,
-    theme: &Theme,
-) -> impl IntoElement {
-    // The three sections below (facts, status, commits) are separate
-    // groups, so their gap is `SPACE_16` — double each section's own
-    // internal `SPACE_8` gap between its own rows, per `better-layout` §1
-    // ("the gap between groups must be at least 2x the gap within a
-    // group"), rather than per-row borders.
-    div()
-        .flex_1()
-        .min_w_0()
-        .min_h_0()
-        .overflow_hidden()
-        .flex()
-        .flex_col()
-        .gap(px(SPACE_16))
-        .px(px(SPACE_16))
-        .py(px(SPACE_12))
-        .child(render_facts(info, details, theme))
-        .child(render_status(info, theme))
-        .child(render_commits(details, theme))
+/// What a note about a worktree offers to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NextStep {
+    ShowChanges,
+    Remove,
+    Prune,
 }
 
-/// Branch name, the `main` badge, and a lock indicator — the same badges
-/// `worktree_list` shows on a row, so recognizing the selected worktree in
-/// the panel takes no relearning. Shown above the tab bar regardless of
-/// which tab is active, so the user always knows whose files/changes
-/// they're looking at.
-pub fn render_header(info: &WorktreeInfo, theme: &Theme) -> impl IntoElement {
-    let mut name = info.display_name().to_string();
-    if info.is_main {
-        name.push_str(", main worktree");
-    }
+/// One thing to know about a worktree, and what to do about it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Note {
+    pub icon: &'static str,
+    pub color: Hsla,
+    pub text: String,
+    pub next: Option<NextStep>,
+}
+
+/// The worktree's state in sentences, most urgent first. Never empty: a
+/// worktree with nothing to do says so.
+pub fn notes(info: &WorktreeInfo, awaiting_status: bool, theme: &Theme) -> Vec<Note> {
+    let note = |icon, color, text: String, next| Note {
+        icon,
+        color,
+        text,
+        next,
+    };
+    let mut notes = Vec::new();
     if info.is_locked {
-        name.push_str(", locked");
+        let reason = info.lock_reason.as_deref().unwrap_or("").trim();
+        let text = if reason.is_empty() {
+            "Locked, so Git keeps it.".to_string()
+        } else {
+            format!("Locked: {reason}")
+        };
+        notes.push(note(icons::LOCK, theme.text_muted, text, None));
     }
-    div()
-        .w_full()
-        .min_w_0()
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap(px(SPACE_8))
-        .px(px(SPACE_16))
-        .py(px(SPACE_12))
-        .border_b_1()
-        .border_color(theme.border)
-        .child(
-            // Branch at `TEXT_MD`/600 — one step heavier than the list
-            // row's `TEXT_BASE`/500, since this is the one place the panel
-            // states its subject. `.id(..)` because `.tooltip(..)` is
-            // `StatefulInteractiveElement`-only (gpui 0.2.2).
-            div()
-                .id("detail-header-name")
-                .role(Role::Heading)
-                .aria_label(name)
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_size(px(ui::TEXT_MD))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.text)
-                .child(info.display_name().to_string())
-                .tooltip(ui::tooltip(info.display_name().to_string())),
-        )
-        .when(info.is_main, |this| this.child(ui::main_badge(theme)))
-        .when(info.is_locked, |this| {
-            this.child(ui::icon(icons::LOCK, 11.0, theme.text_ghost))
-        })
+    if info.is_missing {
+        let next = (!info.is_main && !info.is_locked).then_some(NextStep::Prune);
+        notes.push(note(
+            icons::WARNING,
+            theme.danger,
+            "Its folder is gone, but Git still lists it.".to_string(),
+            next,
+        ));
+        return notes;
+    }
+    let Some(status) = &info.status else {
+        let text = if awaiting_status {
+            "Checking its status…"
+        } else {
+            "Its status could not be read."
+        };
+        notes.push(note(
+            icons::CIRCLE_ALERT,
+            theme.text_faint,
+            text.to_string(),
+            None,
+        ));
+        return notes;
+    };
+    let commits = |n: usize| format!("{n} commit{}", if n == 1 { "" } else { "s" });
+    if status.dirty {
+        let files = match status.dirty_count {
+            1 => "1 file has".to_string(),
+            n => format!("{n} files have"),
+        };
+        notes.push(note(
+            icons::PENCIL,
+            theme.warning,
+            format!("{files} changes that are not committed."),
+            Some(NextStep::ShowChanges),
+        ));
+    }
+    if let Some(n) = status.ahead.filter(|n| *n > 0) {
+        let text = format!("{} to push.", commits(n));
+        notes.push(note(icons::ARROW_UP, theme.info, text, None));
+    }
+    if let Some(n) = status.behind.filter(|n| *n > 0) {
+        let text = format!("{} to pull.", commits(n));
+        notes.push(note(icons::ARROW_DOWN, theme.info, text, None));
+    }
+    // What removing it would lose decides whether to offer that. Locked
+    // worktrees cannot be removed even with `--force`, and `unique_commits:
+    // None` on an unmerged, non-new branch means commits could not be checked.
+    let can_remove_base = !info.is_main && !info.is_locked && !status.dirty && !status.new;
+    let can_remove_merged = can_remove_base && status.unique_commits.unwrap_or(0) == 0;
+    let can_remove_gone = can_remove_base && status.unique_commits == Some(0);
+    if info.branch.is_none() {
+        let (icon, color, text) = if info.is_main {
+            (
+                icons::GIT_BRANCH,
+                theme.text_muted,
+                "Detached HEAD.".to_string(),
+            )
+        } else {
+            match status.unique_commits {
+                Some(1) => (
+                    icons::WARNING,
+                    theme.warning,
+                    "Detached HEAD, and 1 commit is only here.".to_string(),
+                ),
+                Some(n) if n > 1 => (
+                    icons::WARNING,
+                    theme.warning,
+                    format!("Detached HEAD, and {n} commits are only here."),
+                ),
+                None if !status.merged && !status.new => (
+                    icons::CIRCLE_ALERT,
+                    theme.text_muted,
+                    "Detached HEAD, and its commits could not be checked.".to_string(),
+                ),
+                _ => (
+                    icons::GIT_BRANCH,
+                    theme.text_muted,
+                    "Detached HEAD.".to_string(),
+                ),
+            }
+        };
+        notes.push(note(icon, color, text, None));
+    }
+    if status.upstream_gone {
+        let text = match status.unique_commits {
+            Some(1) => {
+                "Its branch was deleted on the remote, and 1 commit is only here.".to_string()
+            }
+            Some(n) if n > 1 => {
+                format!("Its branch was deleted on the remote, and {n} commits are only here.")
+            }
+            None if !status.merged && !status.new => {
+                "Its branch was deleted on the remote, and its commits could not be checked."
+                    .to_string()
+            }
+            _ => "Its branch was deleted on the remote.".to_string(),
+        };
+        let next = (!status.merged && can_remove_gone).then_some(NextStep::Remove);
+        notes.push(note(icons::CIRCLE_SLASH, theme.danger, text, next));
+    }
+    if status.merged {
+        let text = "Merged. Its work is in the base branch.".to_string();
+        notes.push(note(
+            icons::GIT_MERGE,
+            theme.success_muted,
+            text,
+            can_remove_merged.then_some(NextStep::Remove),
+        ));
+    }
+    if status.new {
+        let text = "New. It has no commits of its own yet.".to_string();
+        notes.push(note(icons::GIT_BRANCH, theme.text_muted, text, None));
+    }
+    if notes.is_empty() {
+        let text = if status.ahead.is_some() {
+            "Everything is committed and pushed."
+        } else {
+            "Everything is committed."
+        };
+        notes.push(note(icons::CHECK, theme.success, text.to_string(), None));
+    }
+    notes
 }
 
-/// The definition list of facts about the worktree. Path/HEAD/ahead-behind
-/// come straight from `info`, which the caller always has; upstream and
-/// remote come from `details` and show a skeleton line until it arrives.
-fn render_facts(
+/// The Details tab's facts: what the page does not say elsewhere.
+pub fn render_facts(
     info: &WorktreeInfo,
     details: Option<&WorktreeDetails>,
     theme: &Theme,
 ) -> impl IntoElement {
-    let full_path = info.path.display().to_string();
-    div()
-        .w_full()
-        .min_w_0()
-        .flex_none()
-        .flex()
-        .flex_col()
-        .gap(px(SPACE_8))
-        .child(fact_row(
-            "Path",
-            // Truncates from the *start*, keeping the readable tail. The
-            // panel-width-limited string above is what paints; `full_path`
-            // (moved into the tooltip below, since nothing else needs it
-            // after this) is what the tooltip shows.
-            truncate_path_tail(&full_path, FACT_VALUE_MAX_CHARS),
-            true,
-            Some(full_path.into()),
-            theme,
-        ))
-        .child(fact_row(
-            "HEAD",
-            info.head.clone().unwrap_or_else(|| "-".to_string()),
-            true,
-            None,
-            theme,
-        ))
-        .child(render_detail_row("Upstream", details, theme, |d| {
-            d.upstream.clone().unwrap_or_else(|| "-".to_string())
-        }))
-        .child(render_detail_row("Remote", details, theme, |d| {
-            remote_name(d.upstream.as_deref())
-                .unwrap_or("-")
-                .to_string()
-        }))
-        .child(render_ahead_behind_row(info, theme))
-}
-
-/// One `Upstream`/`Remote`-shaped fact row: a skeleton while `details` is
-/// still loading, otherwise `extract`'s value through [`fact_row`].
-fn render_detail_row(
-    label: &'static str,
-    details: Option<&WorktreeDetails>,
-    theme: &Theme,
-    extract: impl Fn(&WorktreeDetails) -> String,
-) -> AnyElement {
-    match details {
-        None => skeleton_fact_row(label, theme).into_any_element(),
-        Some(details) => fact_row(label, extract(details), true, None, theme).into_any_element(),
-    }
-}
-
-fn render_ahead_behind_row(info: &WorktreeInfo, theme: &Theme) -> impl IntoElement {
-    let value = match &info.status {
+    let upstream = details.map(|d| d.upstream.clone().unwrap_or_else(|| "none".to_string()));
+    let remote = details.map(|d| {
+        remote_name(d.upstream.as_deref())
+            .unwrap_or("none")
+            .to_string()
+    });
+    let sync = match &info.status {
         Some(status) if status.ahead.is_none() && status.behind.is_none() => {
             "no upstream".to_string()
         }
@@ -302,263 +209,315 @@ fn render_ahead_behind_row(info: &WorktreeInfo, theme: &Theme) -> impl IntoEleme
         ),
         None => "-".to_string(),
     };
-    // Not a path/sha/ref — a natural-language phrase — so no mono, no
-    // tooltip.
-    fact_row("Ahead/Behind", value, false, None, theme)
+    let head = info.head.clone().unwrap_or_else(|| "-".to_string());
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_8))
+        .child(fact_row("HEAD", Some(head), true, theme))
+        .child(fact_row("Upstream", upstream, true, theme))
+        .child(fact_row("Remote", remote, true, theme))
+        .child(fact_row("Ahead/Behind", Some(sync), false, theme))
 }
 
-/// One label/value line: a `TEXT_SM` `text_muted` label, a `TEXT_SM`
-/// `text`-colored value. A definition list's actual information is the
-/// value; it should read at full weight while its label recedes.
-///
-/// `mono` renders the value in [`ui::FONT_MONO`] — every value here that is
-/// a path, sha, or ref name sets it. `tooltip`, when given, carries the
-/// value's untruncated text.
+/// One label and its value, or a bar while the value loads.
 fn fact_row(
     label: &'static str,
-    value: impl Into<SharedString>,
+    value: Option<String>,
     mono: bool,
-    tooltip: Option<SharedString>,
     theme: &Theme,
 ) -> impl IntoElement {
-    let value: SharedString = value.into();
-    // `truncate_tail` (trailing ellipsis, computed in Rust) is the real
-    // truncation authority here, not gpui's own `.truncate()` — see
-    // `LABEL_WIDTH`'s doc for why. A no-op for a value `truncate_path_tail`
-    // (Path's own caller-side, leading-ellipsis shortening) already brought
-    // under budget, so this is safe to apply unconditionally to every
-    // value, not just the ones that need it.
-    let shown = truncate_tail(&value, FACT_VALUE_MAX_CHARS);
-    // Every value gets a way to read its full text: the caller's own
-    // tooltip when it passed one (Path already does), otherwise whatever
-    // `truncate_tail` actually shortened.
-    let tooltip = tooltip.or_else(|| (shown != value).then(|| value.clone()));
-    let full = tooltip.as_ref().unwrap_or(&value);
+    let spoken = value.as_deref().unwrap_or("loading");
     ui::reads_as(
         div(),
         SharedString::from(format!("fact-{label}")),
-        format!("{label}: {full}"),
-    )
-    .w_full()
-    .min_w_0()
-    .flex()
-    .items_baseline()
-    .gap(px(SPACE_8))
-    .child(
-        // Fixed width plus `truncate()` (which implies no-wrap): wide
-        // enough for every label used today, but a label landing right
-        // at the edge (e.g. "Ahead/Behind") must never wrap onto a
-        // second line rather than simply clipping — see
-        // `render_ahead_behind_row`.
-        div()
-            .flex_none()
-            .w(px(LABEL_WIDTH))
-            .truncate()
-            .text_size(px(ui::TEXT_SM))
-            .text_color(theme.text_muted)
-            .child(label),
-    )
-    .child(
-        // `.id(label)` (each call site's `label` is a distinct static
-        // string) so `.tooltip(..)` — `StatefulInteractiveElement`-only
-        // in gpui 0.2.2 — is available regardless of whether this
-        // particular row has one. `FACT_VALUE_WIDTH` (a *definite*
-        // width, not `flex_1`/`min_w_0`) plus `.truncate()` here is
-        // only a defensive backstop — `shown` is already short enough
-        // to fit, since gpui's own ellipsis glyph does not reliably
-        // render even given a definite width to measure against (see
-        // `LABEL_WIDTH`'s doc).
-        div()
-            .id(label)
-            .flex_none()
-            .w(px(FACT_VALUE_WIDTH))
-            .truncate()
-            .when(mono, |d| d.font_family(ui::FONT_MONO))
-            .text_size(px(ui::TEXT_SM))
-            .text_color(theme.text)
-            .child(shown)
-            .when_some(tooltip, |d, text| d.tooltip(ui::tooltip(text))),
-    )
-}
-
-/// A muted placeholder bar in place of a fact whose value is still loading,
-/// so the panel never shows a blank gap where an upstream or remote will be.
-fn skeleton_fact_row(label: &'static str, theme: &Theme) -> impl IntoElement {
-    ui::reads_as(
-        div(),
-        SharedString::from(format!("fact-{label}")),
-        format!("{label}: loading"),
+        format!("{label}: {spoken}"),
     )
     .w_full()
     .min_w_0()
     .flex()
     .items_center()
-    .gap(px(SPACE_8))
+    .gap(px(SPACE_12))
+    .text_size(px(ui::TEXT_SM))
     .child(
         div()
             .flex_none()
-            .w(px(LABEL_WIDTH))
-            .truncate()
-            .text_size(px(ui::TEXT_SM))
+            .w(px(92.0))
             .text_color(theme.text_muted)
             .child(label),
     )
-    // Same 88x10 placeholder size this bar always had — just routed
-    // through `ui::skeleton` now instead of a hand-rolled `item_wash`
-    // div.
-    .child(ui::skeleton(88.0, 10.0, theme))
+    .child(match value {
+        Some(value) => div()
+            .id(label)
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .when(mono, |this| this.font_family(theme.font_mono))
+            .text_color(theme.text)
+            .child(value.clone())
+            .tooltip(ui::tooltip(value))
+            .into_any_element(),
+        None => ui::skeleton(88.0, 10.0, theme).into_any_element(),
+    })
 }
 
-/// Status pills, in the same order and with the same vocabulary as
-/// `worktree_list`'s row pills, so the list and the panel never disagree
-/// about what a badge means. Gets its own room around it via the
-/// `SPACE_16` gap `render_details` puts between this and its neighbor
-/// sections — double this row's own `SPACE_8` pill-to-pill gap.
-fn render_status(info: &WorktreeInfo, theme: &Theme) -> impl IntoElement {
-    let status = crate::worktree_list::status_text(info, false);
-    ui::reads_as(div(), "status", format!("Status: {status}"))
-        .flex_none()
-        .flex()
-        .flex_wrap()
-        .gap(px(SPACE_8))
-        .children(status_pills(info, theme))
-}
+/// The commits drawn for one side at most. The words beside them have the count.
+const TRACK_DOTS: usize = 6;
 
-fn status_pills(info: &WorktreeInfo, theme: &Theme) -> Vec<AnyElement> {
-    if info.is_missing {
-        return vec![ui::pill("missing", theme.danger).into_any_element()];
+/// How the branch and its remote went apart: the remote's line with the
+/// commits to pull, and the worktree's line that leaves it with the commits to
+/// push. `None` while they are the same. Only a drawing: the notes say it in
+/// words.
+pub fn render_track(info: &WorktreeInfo, theme: &Theme) -> Option<AnyElement> {
+    const LANE: f32 = 20.0;
+    const DOT: f32 = 7.0;
+    const LINE: f32 = 2.0;
+    const TURN: f32 = 24.0;
+    let status = info.status.as_ref().filter(|_| !info.is_missing)?;
+    let (ahead, behind) = (status.ahead.unwrap_or(0), status.behind.unwrap_or(0));
+    if ahead == 0 && behind == 0 {
+        return None;
     }
-
-    let Some(status) = &info.status else {
-        return vec![div()
-            .text_size(px(ui::TEXT_SM))
-            .text_color(theme.text_ghost)
-            .child("status unknown")
-            .into_any_element()];
+    let ink = theme.border_strong;
+    let dot = |color| {
+        div()
+            .size(px(DOT))
+            .flex_none()
+            .rounded_full()
+            .bg(color)
+            .into_any_element()
     };
-
-    crate::worktree_list::status_pill_specs(status, theme)
-        .into_iter()
-        .map(|spec| match spec.color {
-            Some(color) => ui::pill(spec.label, color).into_any_element(),
-            None => div()
-                .text_size(px(ui::TEXT_SM))
-                .text_color(theme.text_ghost)
-                .child(spec.label)
-                .into_any_element(),
-        })
-        .collect()
-}
-
-/// A skeleton while `details` loads, an honest empty state when the
-/// worktree genuinely has no commits, otherwise compact sha/subject rows —
-/// no "Recent commits" eyebrow above it. A list of shas and subjects
-/// already announces what it is; the `SPACE_16` gap `render_details` puts
-/// ahead of this section (double this section's own internal `SPACE_8`/
-/// `SPACE_6` row gap) is what tells it apart from the facts/status groups
-/// above, per `better-layout` §1 — a muted label restating "these are
-/// commits" on top of that spacing was grammar nobody chose.
-fn render_commits(details: Option<&WorktreeDetails>, theme: &Theme) -> impl IntoElement {
-    div()
-        .w_full()
-        .min_w_0()
-        .flex_1()
-        .min_h_0()
-        .flex()
-        .flex_col()
-        .gap(px(SPACE_8))
-        .child(match details {
-            None => render_commit_skeleton(theme).into_any_element(),
-            Some(details) if details.commits.is_empty() => {
-                render_no_commits(theme).into_any_element()
-            }
-            Some(details) => render_commit_list(&details.commits, theme).into_any_element(),
-        })
-}
-
-fn render_commit_skeleton(theme: &Theme) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(SPACE_8))
-        .children((0..4).map(|_| {
-            // Width is irrelevant here — `.w_full()` overrides `ui::skeleton`'s
-            // fixed-width default immediately after.
-            ui::skeleton(1.0, 11.0, theme).w_full()
-        }))
-}
-
-fn render_no_commits(theme: &Theme) -> impl IntoElement {
-    div()
-        .text_size(px(ui::TEXT_SM))
-        .text_color(theme.text_ghost)
-        .child(ui::text("No commits yet"))
-}
-
-fn render_commit_list(commits: &[CommitLine], theme: &Theme) -> impl IntoElement {
-    div()
+    let line = |width: f32| {
+        div()
+            .w(px(width))
+            .h(px(LINE))
+            .flex_none()
+            .bg(ink)
+            .into_any_element()
+    };
+    let lane = |start: Vec<AnyElement>, count: usize, color, label: String| {
+        let dots = (0..count.min(TRACK_DOTS)).flat_map(|_| [dot(color), line(10.0)]);
+        div()
+            .w_full()
+            .min_w_0()
+            .h(px(LANE))
+            .flex()
+            .items_center()
+            .children(start)
+            .children(dots.collect::<Vec<_>>())
+            .child(
+                div()
+                    .flex_1()
+                    .pl(px(SPACE_8))
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(ui::TEXT_SM))
+                    .text_color(theme.text_muted)
+                    .child(label),
+            )
+    };
+    let turn = div()
+        .absolute()
+        .left(px((DOT - LINE) / 2.0))
+        .top(px(LANE / 2.0))
+        .w(px(TURN))
+        .h(px(LANE + LINE / 2.0))
+        .border_color(ink)
+        .border_l(px(LINE))
+        .border_b(px(LINE))
+        .rounded_bl(px(8.0));
+    let pull = match behind {
+        0 => "remote".to_string(),
+        n => format!("{n} to pull"),
+    };
+    let push = match ahead {
+        0 => "this worktree".to_string(),
+        n => format!("{n} to push"),
+    };
+    let track = div()
+        .relative()
         .w_full()
         .min_w_0()
         .flex()
         .flex_col()
-        .gap(px(SPACE_6))
-        .children(
+        .child(turn)
+        .child(lane(
+            vec![dot(theme.text_ghost), line(TURN - DOT)],
+            behind,
+            theme.info,
+            pull,
+        ))
+        .child(lane(
+            vec![div()
+                .w(px(TURN + (DOT - LINE) / 2.0))
+                .flex_none()
+                .into_any_element()],
+            ahead,
+            theme.accent,
+            push,
+        ));
+    Some(track.into_any_element())
+}
+
+/// Recent commits, newest first, on the line that joins them.
+pub fn render_commits(details: Option<&WorktreeDetails>, theme: &Theme) -> impl IntoElement {
+    let rows: Vec<AnyElement> = match details {
+        None => (0..4)
+            .map(|_| {
+                div()
+                    .h(px(COMMIT_HEIGHT))
+                    .flex()
+                    .items_center()
+                    .child(ui::skeleton(240.0, 10.0, theme))
+                    .into_any_element()
+            })
+            .collect(),
+        Some(details) if details.commits.is_empty() => vec![div()
+            .text_size(px(ui::TEXT_SM))
+            .text_color(theme.text_muted)
+            .child(ui::text("No commits yet"))
+            .into_any_element()],
+        Some(details) => {
+            let last = details.commits.len() - 1;
+            let commits = details.commits.iter().enumerate();
             commits
-                .iter()
-                .enumerate()
-                .map(|(ix, commit)| render_commit_row(ix, commit, theme)),
-        )
+                .map(|(ix, commit)| {
+                    render_commit_row(ix, commit, ix == 0, ix == last, theme).into_any_element()
+                })
+                .collect()
+        }
+    };
+    div().w_full().min_w_0().flex().flex_col().children(rows)
 }
 
-/// One compact commit row: sha in `FONT_MONO`/`text_ghost`, subject in full
-/// `text` weight, truncated to a single line with the untruncated subject in
-/// a tooltip. `CommitLine` carries no author or timestamp (see the module
-/// doc comment), so those columns are intentionally absent rather than
-/// faked.
-fn render_commit_row(ix: usize, commit: &CommitLine, theme: &Theme) -> impl IntoElement {
+const COMMIT_HEIGHT: f32 = 28.0;
+
+/// The column of the line and its dots.
+const GRAPH_WIDTH: f32 = 9.0;
+
+/// `CommitLine` has no author or date, so there is none to show.
+fn render_commit_row(
+    ix: usize,
+    commit: &CommitLine,
+    is_first: bool,
+    is_last: bool,
+    theme: &Theme,
+) -> impl IntoElement {
     let subject = if commit.summary.is_empty() {
         "(no message)".to_string()
     } else {
         commit.summary.clone()
+    };
+    let line = |shown: bool| {
+        div()
+            .w(px(1.0))
+            .flex_1()
+            .when(shown, |this| this.bg(theme.border_strong))
+    };
+    let dot = if is_first {
+        theme.accent
+    } else {
+        theme.text_ghost
     };
     ui::reads_as(
         div(),
         ("commit", ix),
         format!("Commit {}: {subject}", commit.id),
     )
+    .h(px(COMMIT_HEIGHT))
     .w_full()
     .min_w_0()
     .flex()
     .items_center()
-    .gap(px(SPACE_8))
+    .gap(px(SPACE_12))
+    .text_size(px(ui::TEXT_SM))
     .child(
-        // `COMMIT_SHA_WIDTH` is a definite width, same reason as
-        // `COMMIT_SUBJECT_WIDTH` below — see `LABEL_WIDTH`'s doc.
         div()
             .flex_none()
-            .w(px(COMMIT_SHA_WIDTH))
-            .truncate()
-            .font_family(ui::FONT_MONO)
-            .text_size(px(ui::TEXT_XS))
-            .text_color(theme.text_ghost)
-            .child(commit.id.clone()),
+            .w(px(GRAPH_WIDTH))
+            .h_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(line(!is_first))
+            .child(div().size(px(7.0)).flex_none().rounded_full().bg(dot))
+            .child(line(!is_last)),
     )
     .child(
-        // `.id(..)` keyed by row index (short shas can collide) so
-        // `.tooltip(..)` — `StatefulInteractiveElement`-only — is available
-        // on this div. `truncate_tail` is the real truncation authority (see
-        // `LABEL_WIDTH`'s doc); the tooltip always carries the untruncated
-        // `subject` regardless.
         div()
             .id(("commit-subject", ix))
-            .flex_none()
-            .w(px(COMMIT_SUBJECT_WIDTH))
+            .flex_1()
+            .min_w_0()
             .truncate()
-            .text_size(px(ui::TEXT_SM))
             .text_color(theme.text)
-            .child(truncate_tail(&subject, COMMIT_SUBJECT_MAX_CHARS))
+            .child(subject.clone())
             .tooltip(ui::tooltip(subject)),
     )
+    .child(
+        div()
+            .flex_none()
+            .font_family(theme.font_mono)
+            .text_size(px(ui::TEXT_XS))
+            .text_color(theme.text_faint)
+            .child(commit.id.clone()),
+    )
+}
+
+/// The worktree's name, as the title of its page.
+pub fn render_title(info: &WorktreeInfo, theme: &Theme) -> impl IntoElement {
+    let mut name = info.display_name().to_string();
+    if info.is_main {
+        name.push_str(", main worktree");
+    }
+    if info.is_locked {
+        name.push_str(", locked");
+    }
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(SPACE_8))
+        .child(
+            div()
+                .id("detail-header-name")
+                .role(Role::Heading)
+                .aria_label(name)
+                .min_w_0()
+                .truncate()
+                .text_size(px(crate::theme::TEXT_TITLE))
+                .line_height(px(28.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text)
+                .child(info.display_name().to_string())
+                .tooltip(ui::tooltip(info.display_name().to_string())),
+        )
+        .when(info.is_main, |this| {
+            this.child(ui::badge("main worktree", theme))
+        })
+        .when(info.is_locked, |this| {
+            this.child(ui::icon(icons::LOCK, 13.0, theme.text_faint))
+        })
+}
+
+/// A note's icon and sentence. The caller adds the button for its next step.
+pub fn render_note(ix: usize, note: &Note, theme: &Theme) -> impl IntoElement {
+    ui::reads_as(div(), ("note", ix), note.text.clone())
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(SPACE_6 + 2.0))
+        .child(ui::icon(note.icon, 14.0, note.color))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(ui::TEXT_BASE))
+                .text_color(theme.text)
+                .child(note.text.clone()),
+        )
 }
 
 /// The remote name is the segment before the first `/` in the upstream
@@ -573,8 +532,7 @@ fn remote_name(upstream: Option<&str>) -> Option<&str> {
 /// by every worktree of the repo. `pub(crate)` so `worktree_list`/
 /// `app::chrome` can reuse it for the other genuinely-fluid-width paths in
 /// the app (a worktree row's path, a sidebar repo's path) instead of each
-/// hand-rolling the same leading-ellipsis logic — see `LABEL_WIDTH`'s doc
-/// for why gpui's own `.truncate()` isn't what does this job.
+/// hand-rolling the same leading-ellipsis logic.
 ///
 /// Counts and slices by **extended grapheme cluster**
 /// ([`UnicodeSegmentation::graphemes`]), not `char`: git permits combining
@@ -645,6 +603,156 @@ pub(crate) fn truncate_tail(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wtm::model::WorktreeStatus;
+
+    fn worktree(status: WorktreeStatus) -> WorktreeInfo {
+        WorktreeInfo {
+            name: "x".into(),
+            path: "/tmp/x".into(),
+            branch: Some("x".into()),
+            head: None,
+            is_main: false,
+            is_missing: false,
+            is_locked: false,
+            lock_reason: None,
+            head_time: None,
+            is_prunable: false,
+            status: Some(status),
+        }
+    }
+
+    fn steps(info: &WorktreeInfo) -> Vec<NextStep> {
+        let notes = notes(info, false, &Theme::dark());
+        assert!(!notes.is_empty());
+        notes.into_iter().filter_map(|note| note.next).collect()
+    }
+
+    #[test]
+    fn removing_is_offered_once_and_only_when_nothing_would_be_lost() {
+        let done = WorktreeStatus {
+            merged: true,
+            upstream_gone: true,
+            ..Default::default()
+        };
+        assert_eq!(steps(&worktree(done.clone())), [NextStep::Remove]);
+
+        let mut main = worktree(done.clone());
+        main.is_main = true;
+        assert_eq!(steps(&main), []);
+
+        let dirty = WorktreeStatus {
+            dirty: true,
+            dirty_count: 2,
+            ..done.clone()
+        };
+        assert_eq!(steps(&worktree(dirty)), [NextStep::ShowChanges]);
+
+        let only_here = WorktreeStatus {
+            merged: false,
+            unique_commits: Some(1),
+            ..done.clone()
+        };
+        assert_eq!(steps(&worktree(only_here)), []);
+
+        // `unique_commits: None` on an unmerged upstream-gone branch means
+        // commits could not be checked — never offer Remove or hide that fact.
+        let unchecked_gone = WorktreeStatus {
+            merged: false,
+            upstream_gone: true,
+            unique_commits: None,
+            ..Default::default()
+        };
+        let unchecked_notes = notes(&worktree(unchecked_gone), false, &Theme::dark());
+        assert_eq!(
+            unchecked_notes[0].text,
+            "Its branch was deleted on the remote, and its commits could not be checked."
+        );
+        assert_eq!(unchecked_notes[0].next, None);
+
+        // Known-zero unique commits on upstream-gone IS removable.
+        let safe_gone = WorktreeStatus {
+            upstream_gone: true,
+            unique_commits: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(steps(&worktree(safe_gone)), [NextStep::Remove]);
+
+        // A new branch with upstream_gone is kept by prune and must not offer Remove.
+        let new_gone = WorktreeStatus {
+            upstream_gone: true,
+            new: true,
+            unique_commits: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(steps(&worktree(new_gone)), []);
+
+        // Locked worktrees cannot be removed even with --force.
+        let mut locked_merged = worktree(done);
+        locked_merged.is_locked = true;
+        assert_eq!(steps(&locked_merged), []);
+    }
+
+    #[test]
+    fn detached_head_never_claims_everything_is_committed() {
+        let mut detached = worktree(WorktreeStatus {
+            unique_commits: Some(2),
+            ..Default::default()
+        });
+        detached.branch = None;
+        let result = notes(&detached, false, &Theme::dark());
+        assert_eq!(
+            result[0].text,
+            "Detached HEAD, and 2 commits are only here."
+        );
+        assert_eq!(result[0].next, None);
+
+        detached.status = Some(WorktreeStatus {
+            unique_commits: None,
+            ..Default::default()
+        });
+        let result = notes(&detached, false, &Theme::dark());
+        assert_eq!(
+            result[0].text,
+            "Detached HEAD, and its commits could not be checked."
+        );
+
+        detached.status = Some(WorktreeStatus {
+            unique_commits: Some(0),
+            ..Default::default()
+        });
+        let result = notes(&detached, false, &Theme::dark());
+        assert_eq!(result[0].text, "Detached HEAD.");
+
+        // Main worktree on detached HEAD (landing check does not run on main).
+        detached.is_main = true;
+        detached.status = Some(WorktreeStatus {
+            unique_commits: None,
+            ..Default::default()
+        });
+        let result = notes(&detached, false, &Theme::dark());
+        assert_eq!(result[0].text, "Detached HEAD.");
+    }
+
+    #[test]
+    fn a_missing_or_unread_worktree_is_not_called_committed() {
+        let mut info = worktree(WorktreeStatus::default());
+        info.is_missing = true;
+        assert_eq!(steps(&info), [NextStep::Prune]);
+
+        // Locked or main missing worktrees must not offer Prune.
+        info.is_locked = true;
+        assert_eq!(steps(&info), []);
+        info.is_locked = false;
+        info.is_main = true;
+        assert_eq!(steps(&info), []);
+        info.is_main = false;
+
+        info.is_missing = false;
+        info.status = None;
+        let text = |awaiting| notes(&info, awaiting, &Theme::dark())[0].text.clone();
+        assert_eq!(text(true), "Checking its status…");
+        assert_eq!(text(false), "Its status could not be read.");
+    }
 
     #[test]
     fn short_path_is_unchanged() {

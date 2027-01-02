@@ -371,7 +371,7 @@ pub fn render_file_header(
             ui::expandable(d, &name, !collapsed)
                 .tab_index(0)
                 .tab_stop(theme.tab_stops)
-                .focus(ui::focus_ring(theme))
+                .focus_visible(ui::focus_ring(theme))
         })
         .h(px(DIFF_ROW_HEIGHT))
         .w_full()

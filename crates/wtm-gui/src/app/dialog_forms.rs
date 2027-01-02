@@ -77,7 +77,7 @@ impl WtmApp {
             }
         };
 
-        let card = ui::modal_card("create-dialog-card", "New Worktree", 440.0, theme)
+        let card = ui::modal_card("create-dialog-card", "New Worktree", 480.0, theme)
             .when(progress, |this| this.track_focus(dialog_focus))
             // Catches Up/Down for the Base field's ref picker — see
             // `WtmApp::on_create_dialog_key_down`'s doc comment for
@@ -177,6 +177,7 @@ impl WtmApp {
             .py(px(SPACE_12))
             .child(labeled_field("Branch", state.branch_input.clone(), theme).children(name_note))
             .child(base_field)
+            .child(ui::section_title("Or use an existing branch", theme))
             .child(
                 div()
                     .id("create-branch-list")
@@ -432,7 +433,7 @@ impl WtmApp {
                             .child(progress.title.clone()),
                     )
                     .when_some(progress.destination.as_ref(), |this, dest| {
-                        this.child(ui::meta(icons::FOLDER, dest.display().to_string(), theme))
+                        this.child(ui::meta(icons::FOLDER, ui::display_path(dest), theme))
                     }),
             )
             .child({
@@ -545,7 +546,7 @@ impl WtmApp {
             .py(px(SPACE_12))
             .child(ui::meta(
                 icons::FOLDER,
-                state.target.path.display().to_string(),
+                ui::display_path(&state.target.path),
                 theme,
             ));
 

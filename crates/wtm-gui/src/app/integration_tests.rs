@@ -2662,6 +2662,7 @@ fn settings_terminal_field_escape_closes_and_typing_updates_prefs(cx: &mut TestA
 
     view.update_in(cx, |app, window, cx| {
         app.on_open_settings(&OpenSettings, window, cx);
+        app.show_settings_page(settings::SettingsPage::Apps, cx);
         let handle = app.terminal_input.focus_handle(cx);
         window.focus(&handle, cx);
     });
@@ -4005,5 +4006,314 @@ fn watcher_stays_paused_until_every_overlapping_removal_ends(cx: &mut TestAppCon
         assert_eq!(app.watch_pauses, 0);
         app.resume_watch_after_removal(cx);
         assert_eq!(app.watch_pauses, 0, "an unpaired resume must not underflow");
+    });
+}
+
+#[gpui::test]
+fn open_prune_dialog_include_finished_ticks_only_categories_with_finished_worktrees(
+    cx: &mut TestAppContext,
+) {
+    let fx = Fixture::new();
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+
+    let make_row =
+        |name: &str, missing: bool, merged: bool, gone: bool, dirty: bool| WorktreeInfo {
+            name: name.into(),
+            path: fx.root().join(name),
+            branch: Some(name.into()),
+            head: Some("1234567".into()),
+            is_main: false,
+            is_missing: missing,
+            is_locked: false,
+            lock_reason: None,
+            head_time: None,
+            is_prunable: false,
+            status: Some(wtm::model::WorktreeStatus {
+                dirty,
+                dirty_count: usize::from(dirty),
+                merged,
+                upstream_gone: gone,
+                unique_commits: Some(0),
+                ..Default::default()
+            }),
+        };
+
+    // Case 1: 1 missing worktree + 1 dirty gone worktree (not finished).
+    // `include_finished` must leave both `merged` and `gone` unchecked.
+    view.update_in(cx, |app, window, cx| {
+        app.rows = vec![
+            make_row("missing-wt", true, false, false, false),
+            make_row("dirty-gone", false, false, true, true),
+        ];
+        app.on_rows_changed(cx);
+        assert_eq!(app.cached_finished_count, 1);
+        app.open_prune_dialog(true, window, cx);
+    });
+    view.read_with(cx, |app, _| {
+        let Some(Dialog::Prune(state)) = &app.dialog else {
+            panic!("expected Prune dialog");
+        };
+        assert!(!state.merged, "no finished merged worktree exists");
+        assert!(!state.gone, "dirty gone worktree is not finished");
+        assert_eq!(state.candidates.len(), 1);
+        assert_eq!(state.candidates[0].info.name, "missing-wt");
+    });
+
+    // Case 2: 1 finished merged worktree + 1 dirty gone worktree (not finished).
+    // `include_finished` must tick `merged` only, not `gone`.
+    view.update_in(cx, |app, window, cx| {
+        app.dialog = None;
+        app.rows = vec![
+            make_row("done-merged", false, true, false, false),
+            make_row("dirty-gone", false, false, true, true),
+        ];
+        app.on_rows_changed(cx);
+        assert_eq!(app.cached_finished_count, 1);
+        app.open_prune_dialog(true, window, cx);
+    });
+    view.read_with(cx, |app, _| {
+        let Some(Dialog::Prune(state)) = &app.dialog else {
+            panic!("expected Prune dialog");
+        };
+        assert!(state.merged, "finished merged worktree should tick merged");
+        assert!(!state.gone, "dirty gone worktree must not tick gone");
+        assert_eq!(state.candidates.len(), 1);
+        assert_eq!(state.candidates[0].info.name, "done-merged");
+    });
+}
+
+#[gpui::test]
+fn overview_scroll_resets_on_selection_change_and_stays_on_in_place_reload(
+    cx: &mut TestAppContext,
+) {
+    let fx = Fixture::new();
+    for ix in 0..8 {
+        let name = format!("changed-{ix}.txt");
+        fx.write_untracked(&fx.worktree_path("feature-x"), &name, "changed\n");
+    }
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    // Small enough that the page has something to scroll.
+    cx.simulate_resize(gpui::size(px(820.0), px(520.0)));
+    cx.run_until_parked();
+
+    let (main_ix, feature_ix) = view.read_with(cx, |app, _| {
+        (
+            app.rows.iter().position(|r| r.is_main).unwrap(),
+            app.rows
+                .iter()
+                .position(|r| r.display_name() == "feature-x")
+                .unwrap(),
+        )
+    });
+    view.update_in(cx, |app, _window, cx| app.select(feature_ix, cx));
+    cx.run_until_parked();
+    // The bottom of the page, where any loss of height moves it. Coffee has no
+    // layout in tests and reports no overflow, so there it is just 120.
+    let scrolled = view.update_in(cx, |app, _window, cx| {
+        let overflow = f32::from(app.overview_scroll.max_offset().y);
+        let scrolled = px(-overflow.max(120.0));
+        app.overview_scroll
+            .set_offset(gpui::point(px(0.0), scrolled));
+        cx.notify();
+        scrolled
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |app, _| {
+        assert_eq!(app.overview_scroll.offset().y, scrolled);
+    });
+
+    // In-place reload of the same worktree keeps the scroll position.
+    view.update_in(cx, |app, _window, cx| app.reload(cx));
+    cx.run_until_parked();
+    view.read_with(cx, |app, _| {
+        assert_eq!(app.overview_scroll.offset().y, scrolled);
+    });
+
+    // Selecting a different worktree resets Overview scroll back to the top.
+    view.update_in(cx, |app, _window, cx| app.select(main_ix, cx));
+    cx.run_until_parked();
+    view.read_with(cx, |app, _| {
+        assert_eq!(app.overview_scroll.offset().y, px(0.0));
+    });
+}
+
+/// The Overview keeps its old contents while a refresh loads the new ones, but
+/// the tab's count must agree with the row and the notes, which are new already.
+#[gpui::test]
+fn changes_tab_counts_the_new_status_while_a_refresh_loads(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let clean = fx.add_worktree("clean-target");
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+    view.update_in(cx, |app, _window, cx| {
+        let ix = app.rows.iter().position(|r| r.path == clean).unwrap();
+        app.select(ix, cx);
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |app, _| {
+        assert_eq!(app.changes_tab_label(), "Changes (0)");
+    });
+
+    fx.write_untracked(&clean, "edited.txt", "dirty\n");
+    view.update_in(cx, |app, _window, cx| {
+        app.on_watcher_event(WatchEvent::WorktreeDirty(clean.clone()), cx);
+    });
+    run_until(cx, &view, |app: &WtmApp| {
+        let status = app.selected_row().and_then(|row| row.status.as_ref());
+        status.is_some_and(|s| s.dirty_count == 1)
+    });
+    view.read_with(cx, |app, _| {
+        assert!(!app.details_loaded && app.details.is_some());
+        assert_eq!(app.changes_tab_label(), "Changes (1)");
+    });
+
+    cx.run_until_parked();
+    view.read_with(cx, |app, _| {
+        assert!(app.details_loaded);
+        assert_eq!(app.changes_tab_label(), "Changes (1)");
+    });
+}
+
+/// A folder can get another branch, or another worktree, between two reloads.
+/// The commits and the upstream of the old one must not show under the new name.
+#[gpui::test]
+fn reload_drops_details_of_the_branch_that_was_in_the_same_folder(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let path = fx.add_worktree("old-branch");
+    git(&path, &["commit", "--allow-empty", "-m", "old work"]);
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+    view.update_in(cx, |app, _window, cx| {
+        let ix = app.rows.iter().position(|r| r.path == path).unwrap();
+        app.select(ix, cx);
+    });
+    cx.run_until_parked();
+    let newest_commit = |app: &WtmApp| {
+        let details = app.details.as_ref()?;
+        Some(details.commits.first()?.summary.clone())
+    };
+    view.read_with(cx, |app, _| {
+        assert_eq!(newest_commit(app).as_deref(), Some("old work"));
+    });
+
+    let folder = path.to_str().unwrap();
+    git(fx.root(), &["worktree", "remove", folder]);
+    git(
+        fx.root(),
+        &["worktree", "add", folder, "-b", "new-branch", "main"],
+    );
+    view.update_in(cx, |app, _window, cx| app.reload(cx));
+    run_until(cx, &view, |app: &WtmApp| {
+        let row = app.selected_row();
+        row.is_some_and(|row| row.display_name() == "new-branch")
+    });
+    view.read_with(cx, |app, _| {
+        assert!(!app.details_loaded);
+        assert_eq!(newest_commit(app), None);
+    });
+
+    cx.run_until_parked();
+    view.read_with(cx, |app, _| {
+        assert!(app.details_loaded);
+        let newest = newest_commit(app);
+        assert!(newest.is_some_and(|summary| summary != "old work"));
+    });
+}
+
+#[gpui::test]
+fn settings_scroll_resets_when_reopening_settings(cx: &mut TestAppContext) {
+    let fx = Fixture::new();
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+
+    view.update_in(cx, |app, window, cx| {
+        app.on_open_settings(&OpenSettings, window, cx);
+        // The one page that is longer than the sheet.
+        app.show_settings_page(settings::SettingsPage::Shortcuts, cx);
+        app.settings_scroll
+            .set_offset(gpui::point(px(0.0), px(-180.0)));
+    });
+    view.read_with(cx, |app, _| {
+        assert!(app.settings_open);
+        assert_eq!(app.settings_scroll.offset().y, px(-180.0));
+    });
+
+    view.update_in(cx, |app, window, cx| {
+        app.settings_open = false;
+        app.on_open_settings(&OpenSettings, window, cx);
+        // Before the next frame: GPUI would also move a short page to the top.
+        assert_eq!(app.settings_scroll.offset().y, px(0.0));
+    });
+    view.read_with(cx, |app, _| {
+        assert!(app.settings_open);
+        assert_eq!(app.settings_scroll.offset().y, px(0.0));
+    });
+}
+
+#[gpui::test]
+fn switching_worktrees_on_changes_or_files_tab_skips_details_load_and_loads_on_return(
+    cx: &mut TestAppContext,
+) {
+    let fx = Fixture::new();
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+
+    let feature_ix = view.read_with(cx, |app, _| {
+        app.rows
+            .iter()
+            .position(|r| r.display_name() == "feature-x")
+            .unwrap()
+    });
+
+    // Switch to Changes tab while on main, then select uncached feature-x.
+    cx.simulate_keystrokes(&ui::keystroke("cmd-3"));
+    cx.run_until_parked();
+    view.update_in(cx, |app, _window, cx| app.select(feature_ix, cx));
+    cx.run_until_parked();
+
+    view.read_with(cx, |app, _| {
+        assert_eq!(app.detail_tab, DetailTab::Changes);
+        assert!(matches!(app.changes, ChangesState::Loaded(_)));
+        assert!(
+            !app.details_loaded && app.details.is_none(),
+            "selecting a worktree on the Changes tab must not redundantly load Overview details"
+        );
+    });
+
+    // Returning to Overview loads details immediately.
+    cx.simulate_keystrokes(&ui::keystroke("cmd-1"));
+    cx.run_until_parked();
+    view.read_with(cx, |app, _| {
+        assert_eq!(app.detail_tab, DetailTab::Details);
+        assert!(app.details_loaded && app.details.is_some());
+    });
+}
+
+#[gpui::test]
+fn apply_rows_with_status_clears_stale_details_when_selection_becomes_empty(
+    cx: &mut TestAppContext,
+) {
+    let fx = Fixture::new();
+    let (view, cx) = open_app(cx, Some(fx.open()));
+    cx.run_until_parked();
+
+    view.read_with(cx, |app, _| {
+        assert!(app.details.is_some(), "initial worktree details loaded");
+    });
+
+    view.update_in(cx, |app, _window, cx| {
+        let gen = app.generation;
+        app.apply_rows(gen, Ok(Vec::new()), true, cx);
+    });
+    cx.run_until_parked();
+
+    view.read_with(cx, |app, _| {
+        assert!(app.selected.is_none());
+        assert!(app.details_path.is_none());
+        assert!(
+            app.details.is_none(),
+            "stale details must be cleared when a with-status reload leaves no selection"
+        );
     });
 }

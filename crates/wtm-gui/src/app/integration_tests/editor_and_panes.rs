@@ -157,11 +157,11 @@ fn files_and_changes_open_at_the_smallest_window(cx: &mut TestAppContext) {
     let (view, cx) = open_app(cx, Some(fx.open()));
     cx.simulate_resize(size(px(820.0), px(520.0)));
     cx.run_until_parked();
-    assert_eq!(shown(&view, cx), (true, None), "Details has no room at 820");
+    assert_eq!(shown(&view, cx), (true, Some(320.0)));
 
     cx.simulate_keystrokes(&ui::keystroke("cmd-3"));
     cx.run_until_parked();
-    assert_eq!(shown(&view, cx), (false, Some(528.0)));
+    assert_eq!(shown(&view, cx), (false, Some(520.0)));
     view.read_with(cx, |app, _| {
         assert!(matches!(app.changes, ChangesState::Loaded(_)));
         assert!(app.sidebar_visible, "the user's own choice must not change");
@@ -169,10 +169,10 @@ fn files_and_changes_open_at_the_smallest_window(cx: &mut TestAppContext) {
 
     cx.simulate_resize(size(px(1000.0), px(520.0)));
     cx.simulate_keystrokes(&ui::keystroke("cmd-2"));
-    assert_eq!(shown(&view, cx), (false, Some(640.0)));
+    assert_eq!(shown(&view, cx), (false, Some(688.0)));
 
     cx.simulate_resize(size(px(1180.0), px(520.0)));
-    assert_eq!(shown(&view, cx), (true, Some(640.0)), "all three fit again");
+    assert_eq!(shown(&view, cx), (true, Some(656.0)), "all three fit again");
 }
 
 #[gpui::test]
@@ -181,32 +181,25 @@ fn the_sidebar_shortcut_brings_the_sidebar_back_from_a_wide_tab(cx: &mut TestApp
     let (view, cx) = open_app(cx, Some(fx.open()));
     cx.simulate_resize(size(px(1000.0), px(520.0)));
     cx.simulate_keystrokes(&ui::keystroke("cmd-3"));
-    assert_eq!(shown(&view, cx), (false, Some(640.0)));
+    assert_eq!(shown(&view, cx), (false, Some(688.0)));
 
     cx.simulate_keystrokes(&ui::keystroke("cmd-b"));
-    assert_eq!(shown(&view, cx), (true, Some(320.0)));
+    assert_eq!(shown(&view, cx), (true, Some(476.0)));
     cx.simulate_keystrokes(&ui::keystroke("cmd-b"));
-    assert_eq!(shown(&view, cx), (false, Some(320.0)));
+    assert_eq!(shown(&view, cx), (false, Some(688.0)));
 }
 
 #[gpui::test]
-fn one_press_opens_and_closes_the_panel_in_a_narrow_window(cx: &mut TestAppContext) {
+fn one_press_closes_and_opens_the_page_in_a_narrow_window(cx: &mut TestAppContext) {
     let fx = Fixture::new();
     let (view, cx) = open_app(cx, Some(fx.open()));
     cx.simulate_resize(size(px(820.0), px(520.0)));
     cx.run_until_parked();
 
     cx.simulate_keystrokes(&ui::keystroke("cmd-i"));
-    assert_eq!(shown(&view, cx), (true, Some(320.0)));
-    cx.simulate_keystrokes(&ui::keystroke("cmd-2"));
-    cx.simulate_keystrokes(&ui::keystroke("cmd-1"));
-    assert_eq!(
-        shown(&view, cx),
-        (true, Some(320.0)),
-        "going back to Details must not hide the panel"
-    );
-    cx.simulate_keystrokes(&ui::keystroke("cmd-i"));
     assert_eq!(shown(&view, cx), (true, None));
+    cx.simulate_keystrokes(&ui::keystroke("cmd-i"));
+    assert_eq!(shown(&view, cx), (true, Some(320.0)));
 }
 
 #[gpui::test]
@@ -324,12 +317,12 @@ fn sidebar_shortcut_opens_sidebar_in_one_press_when_hidden_behind_wide_tab(
     cx.run_until_parked();
 
     cx.simulate_keystrokes(&ui::keystroke("cmd-3"));
-    assert_eq!(shown(&view, cx), (false, Some(640.0)));
+    assert_eq!(shown(&view, cx), (false, Some(688.0)));
 
     cx.simulate_keystrokes(&ui::keystroke("cmd-b"));
     assert_eq!(
         shown(&view, cx),
-        (true, Some(320.0)),
+        (true, Some(476.0)),
         "first Cmd+B must show the sidebar by leaving the wide tab"
     );
 
@@ -337,9 +330,9 @@ fn sidebar_shortcut_opens_sidebar_in_one_press_when_hidden_behind_wide_tab(
     cx.simulate_resize(size(px(1200.0), px(520.0)));
     cx.simulate_keystrokes(&ui::keystroke("cmd-b"));
     cx.simulate_keystrokes(&ui::keystroke("cmd-3"));
-    assert_eq!(shown(&view, cx), (false, Some(640.0)));
+    assert_eq!(shown(&view, cx), (false, Some(888.0)));
     cx.simulate_keystrokes(&ui::keystroke("cmd-b"));
-    assert_eq!(shown(&view, cx), (true, Some(640.0)));
+    assert_eq!(shown(&view, cx), (true, Some(676.0)));
 }
 
 #[gpui::test]
@@ -364,7 +357,7 @@ fn hidden_detail_panel_and_host_view_keep_sidebar_visible(cx: &mut TestAppContex
     // sidebar must come back because Host view has no detail panel.
     cx.simulate_resize(size(px(1000.0), px(520.0)));
     cx.simulate_keystrokes(&ui::keystroke("cmd-i"));
-    assert_eq!(shown(&view, cx), (false, Some(640.0)));
+    assert_eq!(shown(&view, cx), (false, Some(688.0)));
 
     view.update_in(cx, |app, _window, cx| app.select_host(host, cx));
     cx.run_until_parked();

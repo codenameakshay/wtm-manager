@@ -22,7 +22,7 @@ by a raw `git worktree add`), compute status (dirty/ahead/behind/merged) in
 parallel, and stay out of your way.
 
 <p align="center">
-  <img src="assets/app.png" alt="wtm's desktop app: a sidebar of repositories, a worktree list with status pills and dirty file counts, and a detail panel" width="840">
+  <img src="assets/app.png" alt="wtm's desktop app: a sidebar of repositories, a list of worktrees with a mark for the state of each, and the page of the selected worktree" width="840">
 </p>
 
 - **Registry-based, location-agnostic.** `wtm` doesn't keep its own database
@@ -164,7 +164,7 @@ and exits `0`; it never opens a window any more than it opens a full-screen
 UI.
 
 <p align="center">
-  <img src="assets/app.png" alt="wtm's main window: a sidebar listing three repositories, a worktree list with New Worktree/Fetch/Prune…/Filter controls, ten worktree rows showing dirty, ahead, merged and gone status pills, and a detail panel open on the Details tab showing path, HEAD, upstream, remote, ahead/behind, and recent commits" width="840">
+  <img src="assets/app.png" alt="wtm's main window: repositories and hosts on the left, a list of worktrees with a mark and words for the state of each, and the selected worktree's page with what to do next, its changed files, recent commits and branch" width="840">
 </p>
 
 **Installing it.** macOS, Linux and Windows are supported.
@@ -249,14 +249,14 @@ next to the `wtm` binary itself; on Linux, `~/.local/bin/wtm-gui`,
 `%LOCALAPPDATA%\Programs\wtm\wtm-gui.exe`; and finally `wtm-gui` on
 `$PATH`.
 
-**Adding a repository.** Use the sidebar's **Add Repository** row, press
+**Adding a repository.** Use the **+** beside Repositories, press
 `⌘⇧O`, use the first screen's **Choose Folder…** button, or drop folders on
 the window. Choosing a repository (or a folder inside one) opens it; choosing
 a parent folder searches up to four levels down and lets you add the
 repositories it finds together.
 
 **Remote hosts.** The sidebar's Hosts section lists machines you reach
-over SSH, such as a VPS. Click **Add Host…** and give a name, an SSH
+over SSH, such as a VPS. Click the **+** beside Hosts and give a name, an SSH
 destination (an `~/.ssh/config` alias, `user@host`, or
 `ssh://user@host:port`), and optional root directories (default: the
 remote home). Select a host to see every repository under those roots and
@@ -270,19 +270,20 @@ launch or on window focus. The same hosts work from the CLI through
 [`wtm host`](#wtm-host).
 
 <p align="center">
-  <img src="assets/app-hosts.png" alt="wtm's host view: the sidebar lists two local repositories and two hosts, and the main pane shows the selected host's three repositories, biggest first, each with its worktrees, their status pills, and their disk usage" width="840">
+  <img src="assets/app-hosts.png" alt="wtm's host view: the selected host's repositories, biggest first, each with its worktrees, their state and their disk usage" width="840">
 </p>
 
 **What it does:** a sidebar of every repository you've opened (sorted
 alphabetically, and stable — it doesn't reorder itself when you select a
 repo), a worktree list with live status — sortable by Name, Recent, or
-Status, each row showing its last-commit age and a dirty file count, main
-always pinned first — that stays current via a filesystem watcher without a
+Status, each row with a mark and words for its state and the age of its last
+commit, main always pinned first — that stays current via a filesystem watcher without a
 manual reload, create/remove/prune dialogs, a Fetch button/`⌘⇧F` that runs
 `git fetch --prune` and refreshes ahead/behind counts and "upstream gone"
-detection, a detail panel with Details/Files/Changes tabs (upstream, path,
-HEAD, dirty files, recent commits; a gitignore-aware file tree; an inline
-diff of uncommitted changes) that adapts to narrow windows, a searchable base-ref picker for
+detection, a page for the selected worktree with Overview/Files/Changes tabs
+(its state and the next step, changed files, recent commits, upstream and HEAD; a
+gitignore-aware file tree; an inline diff of uncommitted changes) that adapts to
+narrow windows, a searchable base-ref picker for
 new worktrees (local and remote-tracking refs, tagged `current`/`default`/
 `worktree`/`remote`), running an arbitrary command in a worktree with live
 streamed output and per-repository recent-command suggestions (`⌘E`),
@@ -333,10 +334,10 @@ checked, but not yet with the screen readers themselves. See
 | `⌘⇧T` | Open in Terminal |
 | `⌘⇧R` | Reveal in Finder |
 | `⎋` | Close Dialog or Menu |
-| `⌘I` | Toggle Detail Panel |
-| `⌘1` | Detail Panel: Details Tab |
-| `⌘2` | Detail Panel: Files Tab |
-| `⌘3` | Detail Panel: Changes Tab |
+| `⌘I` | Toggle Worktree Page |
+| `⌘1` | Show Overview |
+| `⌘2` | Show Files |
+| `⌘3` | Show Changes |
 | `⌘,` | Settings |
 | `⌘K` | Command Palette |
 | `⌘F` | Filter Worktrees |

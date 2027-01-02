@@ -17,10 +17,10 @@
 //!
 //! # Light is designed, not inverted
 //!
-//! 1. **Surface order flips.** In dark, the content plane (`bg`) is the
-//!    *deepest* plane and chrome (`surface`) sits one step up. In light, the
-//!    content plane is pure white and chrome goes *grey* — chrome recedes in
-//!    both appearances, which is the direction a naive invert gets backwards.
+//! 1. **The desk and the sheet.** The window is a desk (`surface`): the
+//!    sidebar, the toolbar and the list lie on it. The open worktree is a
+//!    sheet (`bg`) on top, so `bg` is the lighter of the two in both
+//!    appearances. The selected row is a piece of the same sheet.
 //! 2. **The card/dialog/overlay elevation ladder can't reuse the dark trick.**
 //!    Dark distinguishes floating planes by small lightness steps. Light has
 //!    nothing lighter than white to climb to, so all three land on white and
@@ -127,7 +127,7 @@ pub const SCRIM_ALPHA_DARK: f32 = 0.55;
 /// vibrancy). Opaque elsewhere: Linux/Windows get no compositor-blur
 /// guarantee, and a merely transparent window would show raw desktop through
 /// the sidebar.
-pub const GLASS_ALPHA: f32 = if cfg!(target_os = "macos") { 0.82 } else { 1.0 };
+pub const GLASS_ALPHA: f32 = if cfg!(target_os = "macos") { 0.90 } else { 1.0 };
 /// Light-mode frost alpha. Runs heavier than dark's: a light tint controls
 /// the blur less, so the desktop's color bleeds through more readily.
 pub const GLASS_ALPHA_LIGHT: f32 = if cfg!(target_os = "macos") { 0.85 } else { 1.0 };
@@ -140,6 +140,8 @@ pub const GLASS_ALPHA_LIGHT: f32 = if cfg!(target_os = "macos") { 0.85 } else { 
 pub const RADIUS_DIALOG: f32 = 14.0;
 /// Panels, popovers, inline cards.
 pub const RADIUS_PANEL: f32 = 10.0;
+/// The sheet the open worktree lies on.
+pub const RADIUS_SHEET: f32 = 12.0;
 /// List rows, action rows.
 pub const RADIUS_ROW: f32 = 8.0;
 /// Buttons, inputs, chips.
@@ -160,18 +162,18 @@ pub const SPACE_24: f32 = 24.0;
 pub const SPACE_32: f32 = 32.0;
 
 /// Height of the window's title bar strip.
-pub const TITLEBAR_HEIGHT: f32 = 44.0;
+pub const TITLEBAR_HEIGHT: f32 = 48.0;
 /// Horizontal room the macOS traffic lights need before content may start.
 pub const TRAFFIC_LIGHT_CLEARANCE: f32 = 78.0;
 /// Single-line action row height.
 pub const ROW_HEIGHT: f32 = 32.0;
 /// Two-line worktree card height.
-pub const LIST_ROW_HEIGHT: f32 = 56.0;
+pub const LIST_ROW_HEIGHT: f32 = 50.0;
 /// The list wraps each row in 2px of bottom padding, so keyboard-scroll math
 /// must step by this, not by [`LIST_ROW_HEIGHT`] alone.
 pub const LIST_ROW_PITCH: f32 = LIST_ROW_HEIGHT + 2.0;
 /// Sidebar width.
-pub const SIDEBAR_WIDTH: f32 = 248.0;
+pub const SIDEBAR_WIDTH: f32 = 212.0;
 /// Footer strip height.
 pub const FOOTER_HEIGHT: f32 = 28.0;
 /// Square icon-button hit area (titlebar, sidebar, toolbars): a macOS
@@ -190,13 +192,12 @@ pub const TEXT_XS: f32 = 11.0;
 pub const TEXT_SM: f32 = 12.0;
 /// Row labels, body.
 pub const TEXT_BASE: f32 = 13.0;
-/// Section titles, dialog field labels; `detail_panel.rs`'s branch name (one
-/// step heavier than the list row) is this scale's real call site today.
-pub const TEXT_MD: f32 = 14.0;
 /// Dialog titles.
 pub const TEXT_LG: f32 = 16.0;
 /// Empty-state headlines.
 pub const TEXT_XL: f32 = 20.0;
+/// The name of the open worktree.
+pub const TEXT_TITLE: f32 = 22.0;
 
 // ---------------------------------------------------------------------------
 // Fonts
@@ -452,6 +453,8 @@ pub struct Theme {
     pub surface: Hsla,
     /// Opaque pills/chips proud of the panel.
     pub surface_raised: Hsla,
+    /// A button that is not the main one. Its border sets it off the sheet.
+    pub control: Hsla,
     /// Hover for an opaque plate — *brighten* it (dark) or *darken* it
     /// (light); never swap it for a translucent wash.
     pub surface_raised_hover: Hsla,
@@ -468,6 +471,8 @@ pub struct Theme {
     /// selection stays legible next to hover, unfocused, and with the
     /// pointer elsewhere, without reaching for a tinted fill.
     pub element_active: Hsla,
+    /// A selected row.
+    pub element_selected: Hsla,
     /// Hairline border.
     pub border: Hsla,
     /// Stronger border for focused/raised edges.
@@ -486,10 +491,10 @@ pub struct Theme {
     // ---- accent: identity and focus only, never structural ----
     /// wtm's brand orange.
     pub accent: Hsla,
-    /// Stronger accent for fills that carry [`Self::on_accent`] text.
-    pub accent_strong: Hsla,
-    /// Label/icon color on top of [`Self::accent_strong`].
+    /// Label/icon color on top of [`Self::accent`].
     pub on_accent: Hsla,
+    /// Text on `danger_strong`.
+    pub on_danger: Hsla,
 
     // ---- selection & caret: also identity/focus only, never structural ----
     /// Text-selection highlight band: a translucent `accent`-family wash.
@@ -560,13 +565,14 @@ impl Theme {
     /// Build the dark theme.
     pub fn dark() -> Self {
         let appearance = Appearance::Dark;
-        let bg = neutral(0.145);
-        let surface = neutral(0.185);
-        let text_muted = neutral(0.708);
+        let bg = neutral(0.215);
+        // Darker than it looks: the blurred desktop behind it is lighter.
+        let surface = neutral(0.125);
+        let text_muted = neutral(0.735);
         // `text_faint`/`text_ghost` are tuned up slightly from the SPEC's
         // suggested 0.556/0.470 — see `Theme::dark`'s doc note below.
-        let text_faint = neutral(0.575);
-        let text_ghost = neutral(0.505);
+        let text_faint = neutral(0.635);
+        let text_ghost = neutral(0.560);
         // Amber-400 (`oklch(0.828, 0.189, 84.429)`) paints only ~29° from
         // `accent`'s painted hue (52.0°) in OKLab space, which reads as "two
         // oranges" on a dense list row. Retuned to yellow-400
@@ -584,24 +590,26 @@ impl Theme {
             appearance,
             bg,
             surface,
-            surface_raised: neutral(0.245),
-            surface_raised_hover: neutral(0.295),
-            surface_inset: neutral(0.120),
-            surface_dialog: neutral(0.205),
-            surface_overlay: neutral(0.235),
+            surface_raised: neutral(0.290),
+            control: neutral(0.280),
+            surface_raised_hover: neutral(0.335),
+            surface_inset: neutral(0.165),
+            surface_dialog: neutral(0.240),
+            surface_overlay: neutral(0.260),
             element_hover: hsla(0.0, 0.0, 0.92, 0.06),
             element_active: hsla(0.0, 0.0, 0.92, 0.16),
+            element_selected: hsla(0.0, 0.0, 0.92, 0.12),
             border: hsla(0.0, 0.0, 1.0, 0.08),
             border_strong: hsla(0.0, 0.0, 1.0, 0.14),
 
-            text: neutral(0.922),
+            text: neutral(0.970),
             text_muted,
             text_faint,
             text_ghost,
 
             accent,
-            accent_strong: oklch(0.700, 0.180, 48.0),
             on_accent: neutral(0.145),
+            on_danger: neutral(0.985),
 
             // 0.28 keeps the band clearly visible against `surface_inset`
             // (a text field's usual backing) without dropping `text`'s
@@ -637,10 +645,10 @@ impl Theme {
     pub fn light() -> Self {
         let appearance = Appearance::Light;
         let bg = neutral(1.0);
-        let surface = neutral(0.968);
+        let surface = neutral(0.948);
         let text_muted = neutral(0.439);
-        let text_faint = neutral(0.535);
-        let text_ghost = neutral(0.620);
+        let text_faint = neutral(0.520);
+        let text_ghost = neutral(0.600);
         // The real Tailwind amber-700/red-600 values paint too close to
         // `accent`'s painted OKLab hue (~37.0°, after the sRGB gamut clamp
         // bends its authored 45.0° down — see `oklch_hue`'s doc) to read as
@@ -661,12 +669,14 @@ impl Theme {
             // A real grey, not white: this plate sits directly on the white
             // content plane with no border to save it.
             surface_raised: neutral(0.940),
+            control: bg,
             surface_raised_hover: neutral(0.900),
             surface_inset: neutral(0.955),
             surface_dialog: bg,
             surface_overlay: bg,
             element_hover: hsla(0.0, 0.0, 0.10, 0.06),
             element_active: hsla(0.0, 0.0, 0.10, 0.16),
+            element_selected: hsla(0.0, 0.0, 0.10, 0.09),
             border: hsla(0.0, 0.0, 0.0, 0.10),
             border_strong: hsla(0.0, 0.0, 0.0, 0.17),
 
@@ -679,8 +689,8 @@ impl Theme {
             text_ghost,
 
             accent,
-            accent_strong: oklch(0.553, 0.195, 45.0),
             on_accent: neutral(0.985),
+            on_danger: neutral(0.985),
 
             // Lower than dark's 0.28: light's `accent` is darker/more
             // saturated (`oklch(0.553, ..)` vs dark's `oklch(0.750, ..)`),
@@ -761,6 +771,21 @@ impl Theme {
             // doc, whose reasoning still holds).
             gpui::WindowBackgroundAppearance::Transparent
         }
+    }
+
+    /// The selected row, a small piece of the sheet lying on the desk.
+    pub fn shadow_row(&self) -> Vec<BoxShadow> {
+        let alpha = match self.appearance {
+            Appearance::Light => 0.12,
+            Appearance::Dark => 0.30,
+        };
+        vec![BoxShadow {
+            color: hsla(0.0, 0.0, 0.0, alpha),
+            offset: point(px(0.0), px(1.0)),
+            blur_radius: px(2.0),
+            spread_radius: px(0.0),
+            inset: false,
+        }]
     }
 
     /// Menu / palette / context menu: a tight contact shadow plus a soft
@@ -1051,10 +1076,10 @@ mod tests {
     #[test]
     fn elevation_ladder_is_ordered() {
         let d = Theme::dark();
-        assert!(d.bg.l < d.surface.l, "dark: bg should sit under surface");
+        assert!(d.surface.l < d.bg.l, "dark: the sheet lies on the desk");
         assert!(
-            d.surface.l < d.surface_dialog.l,
-            "dark: surface should sit under surface_dialog"
+            d.bg.l < d.surface_dialog.l,
+            "dark: the sheet should sit under surface_dialog"
         );
         assert!(
             d.surface_dialog.l < d.surface_overlay.l,

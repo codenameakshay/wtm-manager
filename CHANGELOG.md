@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The app has a new design, on every system.** The selected worktree is now a
+  page of its own: its state in plain sentences with a button for the next step,
+  its changed files, its commits, and how far it and its remote have gone apart.
+  The list beside it marks the state of each worktree, so you can see at a
+  glance which one needs you. One toolbar replaces the buttons that were there
+  twice. Settings is split into four pages, and the command palette shows
+  worktrees with their state.
+- "Dirty" is now "changed", and "ahead" and "behind" are "to push" and "to pull",
+  in the app. The command line tool has not changed.
+- The button at the foot of the list shows how many worktrees are finished, and
+  opens Prune with those already ticked.
+- The focus ring shows only while you use the keyboard.
+
 - **On Apple silicon Macs, [Coffee](https://instant.coffee) draws the app**
   instead of GPUI. It looks and works the same. Text fields now have the
   system's editing keys and undo, tooltips are the system's, and headings are
