@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2027-01-02
+
 ### Changed
 
 - **The app has a new design, on every system.** The selected worktree is now a
@@ -16,24 +18,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   glance which one needs you. One toolbar replaces the buttons that were there
   twice. Settings is split into four pages, and the command palette shows
   worktrees with their state.
+- **On Apple silicon the app needs macOS 14 or later.** Intel Macs still need
+  macOS 12. If you have macOS 12 or 13 on Apple silicon, stay on 0.13.1. The
+  command line tool has not changed.
+- **On Apple silicon Macs, [Coffee](https://instant.coffee) draws the app**
+  instead of GPUI. The app is smaller, text fields have the system's editing
+  keys and undo, and tooltips are the system's. Intel Macs, Linux and Windows
+  keep GPUI.
 - "Dirty" is now "changed", and "ahead" and "behind" are "to push" and "to pull",
-  in the app. The command line tool has not changed.
+  in the app. The command line tool still uses the old words.
 - The button at the foot of the list shows how many worktrees are finished, and
   opens Prune with those already ticked.
 - The focus ring shows only while you use the keyboard.
 
-- **On Apple silicon Macs, [Coffee](https://instant.coffee) draws the app**
-  instead of GPUI. It looks and works the same. Text fields now have the
-  system's editing keys and undo, tooltips are the system's, and headings are
-  drawn in the weight they were designed in. Intel Macs, Linux and Windows
-  keep GPUI.
-- **On Apple silicon the app needs macOS 14 or later.** Intel Macs still need
-  macOS 12. The command line tool has not changed.
-
 ### Fixed
 
-- The highlight of a selected worktree fills the whole row on Apple silicon
-  Macs.
+- Prune in the app no longer lists locked worktrees. Removing them always
+  failed.
+- The Linux app uses versions of zbus and zgvariant without two known security
+  problems (RUSTSEC-2026-0751, RUSTSEC-2026-0752).
 
 ## [0.13.1] - 2026-12-30
 

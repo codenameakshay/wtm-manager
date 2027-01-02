@@ -1,6 +1,6 @@
 [package]
 name = "wtm-coffee"
-version = "0.13.1"
+version = "0.14.0"
 edition = "2021"
 description = "Runs the wtm app's interface on Coffee on Apple silicon Macs"
 repository = "https://github.com/codenameakshay/wtm-manager"
