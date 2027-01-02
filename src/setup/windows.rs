@@ -18,10 +18,11 @@ pub(super) fn materialize_at(
     main_root: &Path,
     worktree: &Path,
     rel: &Path,
+    dest: &Path,
     display: &str,
     mode: CopyMode,
 ) -> Result<bool> {
-    let components: Vec<&OsStr> = rel
+    let components: Vec<&OsStr> = dest
         .components()
         .filter_map(|component| match component {
             Component::Normal(name) => Some(name),

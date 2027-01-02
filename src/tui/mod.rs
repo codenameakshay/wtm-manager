@@ -300,6 +300,7 @@ fn run_effect(
                     path_override: None,
                     cd: false,
                     run_setup: true,
+                    hydrate: false,
                     ask_env_copy: add::can_prompt(),
                     announce: false,
                     quiet: false,

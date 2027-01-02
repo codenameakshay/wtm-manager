@@ -69,6 +69,14 @@ pub enum Command {
     #[command(visible_alias = "clean")]
     Prune(PruneArgs),
 
+    /// Free disk space: delete build caches that Flutter, Dart, Xcode and
+    /// JavaScript tools can make again. Never touches files git tracks.
+    Sweep(SweepArgs),
+
+    /// Get a Flutter or Dart worktree ready without `pub get`: reuse another
+    /// worktree's package config, compiled caches and local files.
+    Hydrate(HydrateArgs),
+
     /// Fetch from the default remote (or `--remote`) so ahead/behind and
     /// upstream-gone status are current. Runs `git fetch --prune`, which
     /// deletes local remote-tracking refs for branches gone on the remote.
@@ -153,6 +161,11 @@ pub struct AddArgs {
     /// Skip the configured post-create setup (copy entries and commands).
     #[arg(long)]
     pub no_setup: bool,
+
+    /// Reuse the main worktree's Dart package config and compiled caches, as
+    /// `wtm hydrate` does. `auto_hydrate = true` in the config always does.
+    #[arg(long)]
+    pub hydrate: bool,
 
     /// Print one JSON object on stdout (git/setup chatter is silenced).
     #[arg(long)]
@@ -244,6 +257,79 @@ pub struct PruneArgs {
     /// Also prune linked worktrees whose HEAD is detached.
     #[arg(long)]
     pub detached: bool,
+
+    /// Print one JSON object on stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `wtm sweep`.
+#[derive(Debug, Clone, Args)]
+pub struct SweepArgs {
+    /// Show what would be deleted, and its size, without touching anything.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Leave worktrees alone that were used more recently than this, such as
+    /// `90m`, `24h` or `7d`. `0s` sweeps everything.
+    #[arg(long, value_name = "DURATION", default_value = "24h", value_parser = crate::commands::sweep::parse_duration)]
+    pub min_age: std::time::Duration,
+
+    /// Sweep the main worktree too.
+    #[arg(long)]
+    pub include_main: bool,
+
+    /// Sweep worktrees with uncommitted changes. On by default, because sweep
+    /// never touches those changes; `--include-dirty=false` leaves them alone.
+    #[arg(
+        long,
+        value_name = "BOOL",
+        num_args = 0..=1,
+        require_equals = true,
+        default_value_t = true,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set
+    )]
+    pub include_dirty: bool,
+
+    /// Sweep every repository the wtm app knows, not only this one.
+    #[arg(long)]
+    pub all: bool,
+
+    /// Also delete `node_modules`, `.turbo` and `.next` next to a tracked
+    /// `package.json`. `js = true` under `[sweep]` in the config does the same.
+    #[arg(long)]
+    pub js: bool,
+
+    /// Also delete Xcode DerivedData of these worktrees when it is older than
+    /// `--min-age`, or when its worktree is gone. macOS only.
+    #[arg(long)]
+    pub derived_data: bool,
+
+    /// Print one JSON object on stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `wtm hydrate`.
+#[derive(Debug, Clone, Args)]
+pub struct HydrateArgs {
+    /// Worktree to get ready, as a path or a name. Default: the one you are in.
+    #[arg(value_name = "WORKTREE")]
+    pub worktree: Option<String>,
+
+    /// Worktree to copy from, as a path or a name. Default: the main worktree.
+    #[arg(long, value_name = "WORKTREE")]
+    pub from: Option<String>,
+
+    /// Replace a package config and local files that are already there. Files
+    /// git tracks are never replaced.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Show what would be copied without touching anything.
+    #[arg(long)]
+    pub dry_run: bool,
 
     /// Print one JSON object on stdout.
     #[arg(long)]

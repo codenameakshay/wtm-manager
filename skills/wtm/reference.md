@@ -45,7 +45,8 @@ optional.
 | `--path <path>` | Explicit destination path, overriding the path template. |
 | `--cd` | cd into the new worktree after creation (requires the shell wrapper; writes to `$WTM_CD_FILE` when active). |
 | `--open` | Open the new worktree in the configured editor after creation. |
-| `--no-setup` | Skip `setup.commands`/`setup.copy` for this worktree. |
+| `--no-setup` | Skip `setup.commands`/`setup.copy`, and `auto_hydrate`, for this worktree. |
+| `--hydrate` | Reuse the main worktree's Dart package config and compiled caches, as `wtm hydrate` does. Adds its report as `hydrate` to the JSON. A failure there never fails `add`. |
 | `--json` | Print one object on stdout (`ok`, `action`, `name`, `branch`, `path`, `detached`, `base`, `upstream`, `last_fetch`; plus `failed_step` and `error` when setup failed). Silences git; setup output goes to stderr. |
 
 Refuses if the destination path already exists. `base` is the ref the new
@@ -198,6 +199,96 @@ The main worktree and `protected_branches` are never candidates. Branches
 for merged/gone candidates are deleted as part of pruning; missing-directory
 entries only lose their registry entry. Always finishes with
 `git worktree prune`.
+
+### `wtm sweep`
+
+Delete regenerable build caches in the linked worktrees: `build`, `.dart_tool`,
+`ios/Pods`, `ios/.symlinks`, `macos/Pods`, `android/.gradle`, `android/build` and
+`android/app/build` next to each tracked `pubspec.yaml`. Never asks.
+
+| Flag | Description |
+|---|---|
+| `--dry-run` | Show what would be deleted, and its size, without touching anything. |
+| `--min-age <duration>` | Leave worktrees alone that were used more recently (`90m`, `24h`, `7d`; default `24h`; `0s` sweeps everything). |
+| `--include-main` | Sweep the main worktree too. |
+| `--include-dirty=false` | Leave worktrees with uncommitted changes alone. They are swept by default, because sweep never touches those changes. |
+| `--js` | Also delete `node_modules`, `.turbo` and `.next` next to a tracked `package.json`. Same as `js = true` under `[sweep]`. |
+| `--derived-data` | macOS: also delete Xcode DerivedData built from these worktrees, when it is older than `--min-age` or the worktree is gone. |
+| `--all` | Every repository in the app's sidebar, and the one you are in. |
+| `--json` | Print one object. |
+
+A cache is skipped when git tracks a file in it or does not ignore it, when a
+symlink leads to it, or when another git checkout is in it. Secrets (`.env*`,
+Firebase configs, key stores) stay, also inside a cache, and are listed in
+`kept_files`.
+
+```json
+{
+  "ok": true,
+  "action": "sweep",
+  "dry_run": false,
+  "min_age_seconds": 86400,
+  "reclaimed_bytes": 1288490188,
+  "reclaimable_bytes": 0,
+  "worktrees": [
+    {
+      "repo": "/src/app",
+      "name": "feature/login",
+      "path": "/src/app-worktrees/feature/login",
+      "bytes": 1288490188,
+      "skipped": null,
+      "caches": [
+        { "path": "build", "status": "removed", "bytes": 1288490188, "reason": null, "kept_files": [] },
+        { "path": "ios/Pods", "status": "skipped", "bytes": 0, "reason": "git tracks ios/Pods/Podfile.lock", "kept_files": [] }
+      ]
+    }
+  ],
+  "derived_data": [],
+  "failures": []
+}
+```
+
+- `status` is `removed`, `would_remove` (dry run), `skipped` or `failed`.
+- `skipped` of a worktree says why all of it was left alone, such as
+  `used 2 hours ago`; otherwise it is `null`.
+- A dry run reports its total as `reclaimable_bytes`, a real run as
+  `reclaimed_bytes`.
+- `derived_data` has the fields of a cache plus `workspace` and `kind`
+  (`orphaned` or `stale`).
+- With failures the exit code is 1, and the object is still printed.
+
+### `wtm hydrate [worktree]`
+
+Copy the Dart package config, compiled `build_runner` script and native
+libraries from the main worktree, when `pubspec.lock` is the same, so that no
+`pub get` or compile is needed. Also copies `setup.copy` files. `worktree` is a
+path or a name (default: the current one).
+
+| Flag | Description |
+|---|---|
+| `--from <worktree>` | Copy from this worktree (path or name) instead of the main one. |
+| `--force` | Replace a package config and local files that are already there. Never files git tracks, nor compiled caches. |
+| `--dry-run` | Show what would be copied without touching anything. |
+| `--json` | Print one object. |
+
+```json
+{
+  "ok": true,
+  "action": "hydrate",
+  "dry_run": false,
+  "source": "/src/app",
+  "target": "/src/app-worktrees/feature/login",
+  "items": [
+    { "path": ".dart_tool/package_config.json", "kind": "package_config", "status": "copied", "bytes": 53746, "reason": null },
+    { "path": ".env", "kind": "local_file", "status": "skipped", "bytes": 0, "reason": "already there" }
+  ],
+  "failures": []
+}
+```
+
+`kind` is `package_config`, `build_runner`, `native_assets` or `local_file`, and
+`status` is `copied`, `would_copy`, `skipped` or `failed`. When the package
+config is skipped for another reason than `already there`, run `pub get`.
 
 ### `wtm fetch`
 
@@ -490,6 +581,10 @@ editor = "code"
 # only; `WTM_NO_UPDATE_CHECK=1` also turns it off.
 update_check = true
 
+# Run `wtm hydrate` on every worktree wtm creates. wtm 0.14.0 and older refuse to
+# remove or prune while a config file has this key or `[sweep]`.
+auto_hydrate = true
+
 [setup]
 # Shell commands run via `sh -c`, in cwd = new worktree, right after
 # creation. First failure stops the rest; the worktree is kept either way.
@@ -506,6 +601,10 @@ mode = "symlink"
 [prune]
 # Never deleted, never selected as prune candidates.
 protected_branches = ["main", "master", "develop"]
+
+[sweep]
+# `wtm sweep` deletes node_modules, .turbo and .next too.
+js = true
 ```
 
 ## TUI

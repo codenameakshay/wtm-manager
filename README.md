@@ -136,6 +136,8 @@ wtm open feature/login             # open a worktree in $EDITOR
 wtm remove hotfix                  # remove a worktree (refuses if dirty)
 wtm prune --merged --gone          # clean up merged / upstream-gone worktrees
 wtm fetch                          # update remote-tracking refs (ahead/behind, gone)
+wtm sweep --dry-run                # see what old build caches take, then delete them
+wtm add --hydrate feature/pay      # a Flutter worktree that needs no `pub get`
 
 wtm                                 # opens the desktop app on a terminal
 wtm tui                             # or launch the terminal UI directly
@@ -356,7 +358,8 @@ bound.
 `$XDG_CONFIG_HOME` overrides): `~/.config/wtm/repos.json` (the sidebar's
 repository list) and `~/.config/wtm/gui.json` (appearance, panel visibility,
 window frame, last-opened repo, editor, terminal app, sort mode, and recent
-Run Command suggestions). Neither is read by the CLI. Saved hosts live in
+Run Command suggestions). The CLI reads only `repos.json`, for
+`wtm sweep --all`. Saved hosts live in
 `~/.config/wtm/hosts.json`, which the app and `wtm host` share. On Windows
 `~` is your user profile, so these are under `%USERPROFILE%\.config\wtm`. The app never
 writes to `.worktree.toml` or `config.toml` — those stay exactly what the
@@ -530,7 +533,8 @@ fresh worktree:
 | `--path <path>` | Explicit destination path, overriding the path template. |
 | `--cd` | After creating, `cd` into the new worktree (shell wrapper required — see above). |
 | `--open` | Open the new worktree in your editor after creation. |
-| `--no-setup` | Skip running `setup.commands`/`setup.copy` for this worktree. |
+| `--no-setup` | Skip running `setup.commands`/`setup.copy`, and `auto_hydrate`, for this worktree. |
+| `--hydrate` | Reuse the main worktree's Dart package config and compiled caches, before any setup command runs. See [`wtm hydrate`](#wtm-hydrate-worktree). |
 | `--json` | Print one JSON object on stdout (`ok`, `action`, `name`, `branch`, `path`, `detached`, `base`, `upstream`, `last_fetch`). Git output is silenced and setup output goes to stderr. If a setup step fails, `ok` is `false`, `failed_step` and `error` say why, and the exit code is 1. |
 
 Refuses if the destination path already exists. Setup automation failures
@@ -632,6 +636,78 @@ Branches for merged/gone candidates are deleted as part of pruning (that's
 the point); missing-directory entries only have their registry entry
 cleaned up — their branch, if any, is left alone. Always finishes with
 `git worktree prune`.
+
+### `wtm sweep`
+
+Free disk space by deleting build caches, in every linked worktree of this
+repository.
+
+```sh
+wtm sweep --dry-run                         # what would go, and how much it frees
+wtm sweep                                   # worktrees not used for 24 hours
+wtm sweep --all --derived-data --min-age 7d # every repository, and Xcode's data
+```
+
+| Flag | Description |
+| --- | --- |
+| `--dry-run` | Show what would be deleted, and its size, without touching anything. |
+| `--min-age <duration>` | Leave worktrees alone that were used more recently (`90m`, `24h`, `7d`; default `24h`; `0s` sweeps everything). |
+| `--include-main` | Sweep the main worktree too. |
+| `--include-dirty=false` | Leave worktrees with uncommitted changes alone. They are swept by default, because sweep never touches those changes. |
+| `--js` | Also delete `node_modules`, `.turbo` and `.next` next to a tracked `package.json`. Same as `js = true` under `[sweep]`. |
+| `--derived-data` | macOS: also delete Xcode DerivedData built from these worktrees, when it is older than `--min-age` or the worktree is gone. |
+| `--all` | Every repository in the app's sidebar, and the one you are in. |
+| `--json` | Print one JSON object. See [`reference.md`](skills/wtm/reference.md). |
+
+Next to each tracked `pubspec.yaml` it deletes `build`, `.dart_tool`,
+`ios/Pods`, `ios/.symlinks`, `macos/Pods`, `android/.gradle`, `android/build`
+and `android/app/build`, and nothing else. It skips a folder, and says why, when
+
+- git tracks a file in it, or does not ignore it;
+- a symlink leads to it, or another git checkout is in it.
+
+Files that look like secrets stay, also inside a cache: `.env*`,
+`GoogleService-Info.plist`, `google-services.json`, `firebase_options.dart`,
+`key.properties`, `*.jks`, `*.keystore`, `*.p12` and `*.p8`. DerivedData folders
+are deleted whole, since Xcode only keeps copies there.
+
+A worktree counts as used when a file in one of its caches changed, or when it
+was checked out or committed in. DerivedData of a deleted worktree goes at any
+age, if its folder was one where only this repository keeps worktrees. A custom
+DerivedData location is not searched. On APFS, files cloned from another
+worktree count in full, although deleting one copy frees less.
+
+### `wtm hydrate [worktree]`
+
+Get a Flutter or Dart worktree ready without `pub get` and without compiling
+again, from what another worktree already has. `worktree` is a path or a name;
+the default is the one you are in.
+
+| Flag | Description |
+| --- | --- |
+| `--from <worktree>` | Copy from this worktree (path or name) instead of the main one. |
+| `--force` | Replace a package config and local files that are already there. Never files git tracks, nor compiled caches. |
+| `--dry-run` | Show what would be copied without touching anything. |
+| `--json` | Print one JSON object. See [`reference.md`](skills/wtm/reference.md). |
+
+For each package whose `pubspec.lock` is the same in both worktrees, it copies
+
+- `.dart_tool/package_config.json` and the files pub writes next to it;
+- the compiled `build_runner` script (`.dart_tool/build/entrypoint`);
+- native libraries (`.dart_tool/hooks_runner` and `build/native_assets`).
+
+Paths in them that lead into the old worktree are changed to the new one. Files
+are cloned where the file system can (APFS, Btrfs, XFS), so they take no extra
+space. `build_runner` and Flutter still compare the contents of every input, and
+compile again after a change. Older versions of `build_runner`, such as 2.4,
+always compile again in a new worktree.
+
+It copies no package config or cache, and says why, when the Flutter version
+pinned in `.fvmrc`, `.fvm/fvm_config.json` or `.tool-versions` or a package's SDK
+constraint is different, or when the other worktree needs a `pub get` itself.
+
+It also copies the files in [`[[setup.copy]]`](#configuration), or the env files
+you agreed to have copied. List Firebase configs there if git ignores them.
 
 ### `wtm fetch`
 
@@ -804,7 +880,17 @@ mode = "symlink"
 # Branches that `wtm prune` and `wtm remove --with-branch` will never
 # delete, and that are never selected as prune candidates.
 protected_branches = ["main", "master", "develop"]
+
+[sweep]
+# Let `wtm sweep` delete node_modules, .turbo and .next as well.
+js = false
 ```
+
+`auto_hydrate = true`, above the first `[section]`, runs
+[`wtm hydrate`](#wtm-hydrate-worktree) on every worktree that wtm creates.
+wtm 0.14.0 and older don't know `auto_hydrate` and `[sweep]`, and refuse to
+remove or prune while a config file has them. Until your whole team has
+updated, keep them out of the shared `.worktree.toml`.
 
 Executable values (`editor` and setup commands) in the checked-in
 `.worktree.toml` are ignored with a warning: cloning or checking out a
@@ -895,6 +981,8 @@ wtm runs on Windows as a CLI, a TUI and the desktop app. A few things differ:
   changes merged detection or creates a branch from an unintended `HEAD`.
 - Setup copy paths cannot escape the main worktree, traverse through
   symlinks, or write through symlinked destination parents.
+- `wtm sweep` deletes only folders on a fixed list that git ignores and tracks
+  nothing in. It never follows symlinks, and keeps files that look like secrets.
 - Pruning continues past independent failures, always refreshes Git's
   registry, and returns a combined failure report.
 

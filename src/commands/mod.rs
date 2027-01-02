@@ -7,6 +7,7 @@ pub mod completions;
 pub mod config_cmd;
 pub mod fetch;
 pub mod host;
+pub mod hydrate;
 pub mod init;
 pub mod list;
 pub mod open;
@@ -14,6 +15,7 @@ pub mod path;
 pub mod prune;
 pub mod remove;
 pub mod share;
+pub mod sweep;
 pub mod switch;
 pub mod upgrade;
 
@@ -37,6 +39,8 @@ pub fn dispatch(cli: &Cli) -> Result<()> {
         Command::Remove(args) => remove::run(args, &cli.global),
         Command::Switch(args) => switch::run(args, &cli.global),
         Command::Prune(args) => prune::run(args, &cli.global),
+        Command::Sweep(args) => sweep::run(args, &cli.global),
+        Command::Hydrate(args) => hydrate::run(args, &cli.global),
         Command::Fetch(args) => fetch::run(args, &cli.global),
         Command::Open(args) => open::run(args, &cli.global),
         Command::Path(args) => path::run(args, &cli.global),

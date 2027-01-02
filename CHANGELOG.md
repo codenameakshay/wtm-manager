@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`wtm sweep` frees disk space.** It deletes the build caches of Flutter, Dart
+  and CocoaPods in every linked worktree that was not used for a day, and with
+  `--js` those of JavaScript tools. A folder goes only if git ignores it and
+  tracks nothing in it, and files that look like secrets stay. `--dry-run`
+  shows the size first, `--all` covers every repository the app knows, and
+  `--derived-data` adds Xcode's DerivedData of stale and deleted worktrees.
+- **`wtm hydrate` gets a Flutter or Dart worktree ready without `pub get`.** When
+  `pubspec.lock` is the same, it copies the package config, the compiled
+  `build_runner` script and the native libraries from the main worktree, and
+  makes them point at the new one. It also copies the files in `setup.copy`.
+  `wtm add --hydrate` does it on creation, and `auto_hydrate = true` in the
+  config does it every time, in the app and the TUI too.
+
 ## [0.14.0] - 2027-01-02
 
 ### Changed
