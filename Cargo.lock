@@ -7842,7 +7842,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "wtm"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "assert_cmd",
  "assert_fs",
@@ -7869,7 +7869,7 @@ dependencies = [
 
 [[package]]
 name = "wtm-coffee"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -7882,11 +7882,11 @@ dependencies = [
 
 [[package]]
 name = "wtm-coffee-macros"
-version = "0.13.1"
+version = "0.14.0"
 
 [[package]]
 name = "wtm-gui"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "embed-resource",

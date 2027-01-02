@@ -1,6 +1,6 @@
 [package]
 name = "wtm-gui"
-version = "0.13.1"
+version = "0.14.0"
 edition = "2021"
 description = "The wtm desktop app: a native Git worktree manager"
 repository = "https://github.com/codenameakshay/wtm-manager"
