@@ -438,6 +438,7 @@ pub fn create_worktree_streaming(
         path_override: None,
         cd: false,
         run_setup,
+        hydrate: false,
         ask_env_copy: false,
         announce: false,
         quiet: true,

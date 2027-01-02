@@ -19,6 +19,8 @@ cd "$(wtm path <name>)"
 | Remove | `wtm remove <name> --json` (`--force` if dirty) |
 | Preview leftovers | `wtm prune --merged --gone --detached --json --dry-run` |
 | Sweep leftovers | `wtm prune --merged --gone --detached --json` |
+| Get a Flutter/Dart tree ready without `pub get` | `wtm add --unique --hydrate --json`, or `wtm hydrate <path> --json` |
+| Preview freeing build caches | `wtm sweep --dry-run --json` |
 | Refresh remotes first | `wtm fetch` |
 | List a host's repos and worktrees | `wtm host scan <name> --json` (add `--no-size` when sizes are not needed) |
 | Preview remote leftovers | `wtm host prune <name> --merged --gone --json --dry-run` |

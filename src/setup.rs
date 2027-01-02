@@ -372,14 +372,36 @@ fn copy_entry(
         )));
     }
 
-    let created = materialize_at(&main_root, &worktree, rel_path, rel, mode)?;
+    let created = materialize_at(&main_root, &worktree, rel_path, rel_path, rel, mode)?;
     if !created && !quiet {
         eprintln!("wtm: skipping '{rel}': already exists in the new worktree");
     }
     Ok(())
 }
 
-fn validate_relative_path(path: &str) -> Result<&Path> {
+/// Copy `rel` from one worktree to `dest` in another under the rules of
+/// `setup.copy`: cloned where the file system can, never through a symlink,
+/// never over something that exists. `Ok(false)` when `dest` exists.
+pub(crate) fn copy_between(
+    source_root: &Path,
+    worktree: &Path,
+    rel: &str,
+    dest: &str,
+    mode: CopyMode,
+) -> Result<bool> {
+    let (rel_path, dest) = (validate_relative_path(rel)?, validate_relative_path(dest)?);
+    let source_root = crate::platform::canonicalize(source_root)?;
+    let worktree = crate::platform::canonicalize(worktree)?;
+    if !crate::platform::canonicalize(&source_root.join(rel_path))?.starts_with(&source_root) {
+        return Err(Error::Setup(format!(
+            "'{rel}' leads out of {}",
+            source_root.display()
+        )));
+    }
+    materialize_at(&source_root, &worktree, rel_path, dest, rel, mode)
+}
+
+pub(crate) fn validate_relative_path(path: &str) -> Result<&Path> {
     let path = Path::new(path);
     let mut has_normal_component = false;
     for component in path.components() {
@@ -407,12 +429,13 @@ fn materialize_at(
     main_root: &Path,
     worktree: &Path,
     rel: &Path,
+    dest: &Path,
     display: &str,
     mode: CopyMode,
 ) -> Result<bool> {
     use std::ffi::OsStr;
 
-    let components: Vec<&OsStr> = rel
+    let components: Vec<&OsStr> = dest
         .components()
         .filter_map(|component| match component {
             Component::Normal(name) => Some(name),

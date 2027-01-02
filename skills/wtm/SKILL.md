@@ -87,6 +87,10 @@ new terminal for the change to take effect.
 | Remove a worktree | `wtm remove <name> --json` (add `--force` if dirty) |
 | Preview leftover worktrees | `wtm prune --merged --gone --detached --json --dry-run` |
 | Clean up leftover worktrees | `wtm prune --merged --gone --detached --json` |
+| Create a Flutter/Dart worktree that needs no `pub get` | `wtm add --unique --hydrate --json` |
+| Do the same for an existing worktree | `wtm hydrate <path> --json` |
+| Preview freeing disk space (build caches) | `wtm sweep --dry-run --json` |
+| Free disk space | `wtm sweep --json` (`--all --derived-data` for every repository and Xcode's data) |
 | Fetch remotes so ahead/behind and gone are current | `wtm fetch` |
 | Open a worktree in the editor | `wtm open <name>` |
 | List a saved host's repos and worktrees, machine-readable | `wtm host scan <name> --json` |

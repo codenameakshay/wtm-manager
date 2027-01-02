@@ -34,6 +34,8 @@ struct Layer {
     setup_commands: Option<Vec<String>>,
     setup_copy: Option<Vec<CopyEntry>>,
     protected_branches: Option<Vec<String>>,
+    auto_hydrate: Option<bool>,
+    sweep_js: Option<bool>,
 }
 
 /// Who controls a file, which decides what it may set.
@@ -162,6 +164,10 @@ pub struct Config {
     pub editor: Option<String>,
     pub setup: SetupConfig,
     pub prune: PruneConfig,
+    /// Run `wtm hydrate` on every worktree wtm creates.
+    pub auto_hydrate: bool,
+    /// Let `wtm sweep` delete JavaScript caches (`node_modules` and others) too.
+    pub sweep_js: bool,
     /// Look for a new wtm version once a day. Global config only.
     pub update_check: bool,
     /// Every entry that was skipped, in the order the files were read.
@@ -248,6 +254,8 @@ impl Default for Config {
             editor: None,
             setup: SetupConfig::default(),
             prune: PruneConfig::default(),
+            auto_hydrate: false,
+            sweep_js: false,
             update_check: true,
             problems: Vec::new(),
         }
@@ -372,6 +380,8 @@ impl Config {
         }
         set(&mut self.path_template, layer.path_template);
         set(&mut self.update_check, layer.update_check);
+        set(&mut self.auto_hydrate, layer.auto_hydrate);
+        set(&mut self.sweep_js, layer.sweep_js);
         set(&mut self.setup.commands, layer.setup_commands);
         set(&mut self.setup.copy, layer.setup_copy);
         set(&mut self.prune.protected_branches, layer.protected_branches);
@@ -405,6 +415,7 @@ impl<'a> LayerReader<'a> {
                 "path_template" => layer.path_template = self.value("path_template", at, value),
                 "default_base" => layer.default_base = self.value("default_base", at, value),
                 "editor" => layer.editor = self.code("editor", at, value),
+                "auto_hydrate" => layer.auto_hydrate = self.value("auto_hydrate", at, value),
                 "update_check" if self.scope == Scope::Global => {
                     layer.update_check = self.value("update_check", at, value);
                 }
@@ -435,10 +446,19 @@ impl<'a> LayerReader<'a> {
                         }
                     }
                 }
+                "sweep" => {
+                    for (key, value) in self.table("sweep", at, value) {
+                        let at = key.span().start;
+                        match key.get_ref().as_ref() {
+                            "js" => layer.sweep_js = self.value("sweep.js", at, value),
+                            other => self.unknown(&format!("sweep.{other}"), at, "js"),
+                        }
+                    }
+                }
                 other => self.unknown(
                     other,
                     at,
-                    "path_template, default_base, editor, update_check, [setup], [prune]",
+                    "path_template, default_base, editor, auto_hydrate, update_check, [setup], [prune], [sweep]",
                 ),
             }
         }
@@ -652,6 +672,10 @@ const SAMPLE_CONFIG: &str = r#"# wtm repository configuration.
 # origin/main, origin/master, then HEAD. It does not fetch.
 # default_base = "origin/main"
 
+# Run `wtm hydrate` on every worktree wtm creates: reuse the main worktree's
+# Dart package config and compiled caches when pubspec.lock is the same.
+# auto_hydrate = true
+
 # Executable values are intentionally excluded from shared repository config.
 # Put `editor` and [setup].commands in `.worktree.local.toml` or the global
 # config instead.
@@ -666,6 +690,10 @@ const SAMPLE_CONFIG: &str = r#"# wtm repository configuration.
 # [prune]
 # Branches `wtm prune` will never touch, even with --merged/--gone.
 # protected_branches = ["main", "master", "develop"]
+
+# [sweep]
+# Let `wtm sweep` delete node_modules, .turbo and .next as well.
+# js = true
 "#;
 
 #[cfg(test)]
@@ -775,20 +803,25 @@ path_template = "../x/{branch}"
 default_base  = "origin/main"
 editor        = "cursor"
 update_check  = false
+auto_hydrate  = true
 [setup]
 commands = ["mise install", "npm install"]
 [[setup.copy]]
 path = ".env"
 [prune]
 protected_branches = ["main", "release"]
+[sweep]
+js = true
 "#,
         );
         let cfg = load_global();
         assert_eq!(problems(&cfg), [""; 0]);
+        assert!(cfg.sweep_js);
         assert_eq!(cfg.path_template, "../x/{branch}");
         assert_eq!(cfg.default_base.as_deref(), Some("origin/main"));
         assert_eq!(cfg.editor.as_deref(), Some("cursor"));
         assert!(!cfg.update_check);
+        assert!(cfg.auto_hydrate);
         assert_eq!(cfg.setup.commands, ["mise install", "npm install"]);
         assert_eq!(
             cfg.setup.copy,
@@ -1139,6 +1172,27 @@ protected_branches = ["main", "release"]
 
         let contents = std::fs::read_to_string(&path).unwrap();
         assert_eq!(shared(&contents), Config::default());
+    }
+
+    /// A key below a `[section]` belongs to it, so the order matters.
+    #[test]
+    fn every_setting_in_the_sample_works_when_uncommented() {
+        let (_dir, _guard) = no_global_config();
+        let is_setting = |line: &str| {
+            let key = line.split(" = ").next().unwrap_or(line);
+            line.starts_with('[')
+                || (key != line && key.chars().all(|c| c.is_ascii_lowercase() || c == '_'))
+        };
+        let uncommented: String = SAMPLE_CONFIG
+            .lines()
+            .filter_map(|line| line.strip_prefix("# ").filter(|line| is_setting(line)))
+            .flat_map(|line| [line, "\n"])
+            .collect();
+        let cfg = shared(&uncommented);
+        assert_eq!(problems(&cfg), [""; 0], "{uncommented}");
+        assert!(cfg.auto_hydrate && cfg.sweep_js, "{uncommented}");
+        assert_eq!(cfg.setup.copy.len(), 1);
+        assert_eq!(cfg.default_base.as_deref(), Some("origin/main"));
     }
 
     #[test]

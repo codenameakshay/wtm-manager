@@ -24,6 +24,36 @@ pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
     Ok(canonical)
 }
 
+/// A symlink or, on Windows, a junction. `is_symlink` alone may miss a
+/// junction, which redirects reads, writes and deletions the same way.
+/// `meta` must come from `symlink_metadata` or a directory entry.
+pub(crate) fn is_link(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
+}
+
+/// Delete a file or a link, never what a link leads to. Windows deletes a
+/// link to a folder the way it deletes an empty folder.
+pub(crate) fn remove_file_or_link(path: &Path, meta: &std::fs::Metadata) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+        if is_link(meta) && meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            return std::fs::remove_dir(path);
+        }
+    }
+    let _ = meta;
+    std::fs::remove_file(path)
+}
+
 /// A path read from git's own files. Git writes `C:/dir/file` on Windows;
 /// this returns it with native separators.
 pub fn native_path(raw: &str) -> PathBuf {

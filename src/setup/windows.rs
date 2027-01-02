@@ -9,6 +9,7 @@ use std::path::{Component, Path};
 
 use crate::config::CopyMode;
 use crate::error::{Error, Result};
+use crate::platform::is_link;
 
 /// `ERROR_PRIVILEGE_NOT_HELD`: creating symlinks needs Developer Mode or an
 /// elevated process.
@@ -18,10 +19,11 @@ pub(super) fn materialize_at(
     main_root: &Path,
     worktree: &Path,
     rel: &Path,
+    dest: &Path,
     display: &str,
     mode: CopyMode,
 ) -> Result<bool> {
-    let components: Vec<&OsStr> = rel
+    let components: Vec<&OsStr> = dest
         .components()
         .filter_map(|component| match component {
             Component::Normal(name) => Some(name),
@@ -76,15 +78,6 @@ pub(super) fn materialize_at(
         }
     }
     Ok(true)
-}
-
-/// A symlink or a junction. Rust reports only symlinks as `is_symlink`, but a
-/// junction redirects reads and writes the same way.
-fn is_link(meta: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    meta.file_type().is_symlink()
-        || (meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
 }
 
 fn copy_recursive(source: &Path, dest: &Path) -> Result<()> {

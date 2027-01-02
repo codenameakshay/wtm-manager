@@ -68,6 +68,8 @@ pub struct CreateRequest<'a> {
     pub cd: bool,
     /// Run the configured post-create setup (copy entries and commands).
     pub run_setup: bool,
+    /// Hydrate the worktree even when `auto_hydrate` is off.
+    pub hydrate: bool,
     /// Ask on the terminal whether to copy env files when nothing is
     /// configured. Callers pass [`can_prompt`]; [`create_streaming`] never asks.
     pub ask_env_copy: bool,
@@ -97,6 +99,9 @@ pub struct Created {
     pub base: Option<String>,
     /// The branch's upstream, such as `origin/fix`.
     pub upstream: Option<String>,
+    /// What hydrating did, when it ran. Its failures never fail the creation:
+    /// the tools make everything again that is missing.
+    pub hydrated: Option<super::hydrate::Report>,
     /// The step after creation that failed, if any.
     pub failed_step: Option<StepFailed>,
 }
@@ -537,6 +542,7 @@ pub fn run(args: &AddArgs, global: &GlobalArgs) -> Result<()> {
         path_override: args.path.as_deref(),
         cd: args.cd,
         run_setup: !args.no_setup,
+        hydrate: args.hydrate,
         ask_env_copy: !global.quiet && !json && can_prompt(),
         announce: !global.quiet && !json,
         quiet: global.quiet || json,
@@ -574,6 +580,9 @@ pub fn run(args: &AddArgs, global: &GlobalArgs) -> Result<()> {
                 .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
                 .map(|age| age.as_secs()),
         });
+        if let Some(report) = &created.hydrated {
+            object["hydrate"] = report.to_json();
+        }
         if let Some(failed) = &created.failed_step {
             object["failed_step"] = failed.step.clone().into();
             object["error"] = failed.error.to_string().into();
@@ -682,6 +691,15 @@ fn finish(
     mut created: Created,
     run_setup: impl FnOnce(&Config, &Path) -> std::result::Result<(), StepFailed>,
 ) -> Created {
+    // Before the setup commands, so that a `flutter pub get` among them has
+    // nothing left to do. The setup itself copies the local files.
+    if req.hydrate || (req.run_setup && config.auto_hydrate) {
+        let report = super::hydrate::caches(&ctx.main_root, &created.path);
+        if !req.quiet {
+            report.print_summary();
+        }
+        created.hydrated = Some(report);
+    }
     let steps = || {
         if req.run_setup {
             run_setup(&with_env_copy(ctx, config), &created.path)?;
@@ -697,7 +715,7 @@ fn finish(
 
 /// `config`, plus the env files a person agreed to have copied when it
 /// configures no copies of its own.
-fn with_env_copy<'a>(ctx: &RepoContext, config: &'a Config) -> Cow<'a, Config> {
+pub(super) fn with_env_copy<'a>(ctx: &RepoContext, config: &'a Config) -> Cow<'a, Config> {
     if config.setup.copy.is_empty() {
         if let setup::EnvCopy::Files(files) = setup::env_copy(ctx) {
             let mut config = config.clone();
@@ -853,6 +871,7 @@ fn create_detached(
         detached: true,
         base: Some(base.label().to_string()),
         upstream: None,
+        hydrated: None,
         failed_step: None,
     })
 }
@@ -985,6 +1004,7 @@ fn checkout_or_create(
         detached: false,
         base: base.map(|base| base.label().to_string()),
         upstream,
+        hydrated: None,
         failed_step: None,
     })
 }
