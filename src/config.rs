@@ -672,6 +672,10 @@ const SAMPLE_CONFIG: &str = r#"# wtm repository configuration.
 # origin/main, origin/master, then HEAD. It does not fetch.
 # default_base = "origin/main"
 
+# Run `wtm hydrate` on every worktree wtm creates: reuse the main worktree's
+# Dart package config and compiled caches when pubspec.lock is the same.
+# auto_hydrate = true
+
 # Executable values are intentionally excluded from shared repository config.
 # Put `editor` and [setup].commands in `.worktree.local.toml` or the global
 # config instead.
@@ -686,10 +690,6 @@ const SAMPLE_CONFIG: &str = r#"# wtm repository configuration.
 # [prune]
 # Branches `wtm prune` will never touch, even with --merged/--gone.
 # protected_branches = ["main", "master", "develop"]
-
-# Run `wtm hydrate` on every worktree wtm creates: reuse the main worktree's
-# Dart package config and compiled caches when pubspec.lock is the same.
-# auto_hydrate = true
 
 # [sweep]
 # Let `wtm sweep` delete node_modules, .turbo and .next as well.
@@ -1172,6 +1172,27 @@ js = true
 
         let contents = std::fs::read_to_string(&path).unwrap();
         assert_eq!(shared(&contents), Config::default());
+    }
+
+    /// A key below a `[section]` belongs to it, so the order matters.
+    #[test]
+    fn every_setting_in_the_sample_works_when_uncommented() {
+        let (_dir, _guard) = no_global_config();
+        let is_setting = |line: &str| {
+            let key = line.split(" = ").next().unwrap_or(line);
+            line.starts_with('[')
+                || (key != line && key.chars().all(|c| c.is_ascii_lowercase() || c == '_'))
+        };
+        let uncommented: String = SAMPLE_CONFIG
+            .lines()
+            .filter_map(|line| line.strip_prefix("# ").filter(|line| is_setting(line)))
+            .flat_map(|line| [line, "\n"])
+            .collect();
+        let cfg = shared(&uncommented);
+        assert_eq!(problems(&cfg), [""; 0], "{uncommented}");
+        assert!(cfg.auto_hydrate && cfg.sweep_js, "{uncommented}");
+        assert_eq!(cfg.setup.copy.len(), 1);
+        assert_eq!(cfg.default_base.as_deref(), Some("origin/main"));
     }
 
     #[test]

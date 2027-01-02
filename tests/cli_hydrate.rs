@@ -199,7 +199,11 @@ fn compiled_caches_are_cloned_and_their_paths_moved() {
         main.display().to_string(),
         feat.join("app").display().to_string(),
     );
-    let deps = |root: &str| format!("{root}/{script}.dill: {root}/{script} /pub/build.dart\n");
+    // Dart tools write Windows paths with either slash.
+    let deps = |root: &str| {
+        let forward = root.replace('\\', "/");
+        format!("{root}/{script}.dill: {root}/{script} {forward}/lib/x.dart /pub/build.dart\n")
+    };
     put(&main, &script, "void main() {}");
     put(&main, &format!("{script}.dill"), [0u8, 159, 146, 150]);
     put(&main, &format!("{script}.dill.deps"), deps(&from));
@@ -214,6 +218,9 @@ fn compiled_caches_are_cloned_and_their_paths_moved() {
         "build/native_assets/macos/native_assets.json",
         assets(&from).to_string(),
     );
+    let yaml = "build/native_assets/macos/native_assets.yaml";
+    let library = |root: &str| format!("x:\n  - absolute\n  - '{root}/build/libx.dylib'\n");
+    put(&main, yaml, library(&from));
     let hook = ".dart_tool/hooks_runner/sqlite3/8eadb9ea24";
     put(&main, &format!("{hook}/hook.dill.d"), deps(&from));
     let old = SystemTime::now() - Duration::from_secs(7200);
@@ -234,18 +241,15 @@ fn compiled_caches_are_cloned_and_their_paths_moved() {
         fs::read(app.join(format!("{script}.dill"))).unwrap(),
         [0u8, 159, 146, 150]
     );
-    if cfg!(unix) {
-        assert_eq!(read(&app, &format!("{script}.dill.deps")), deps(&to));
-        assert_eq!(read(&app, &format!("{hook}/hook.dill.d")), deps(&to));
-    }
+    assert_eq!(read(&app, &format!("{script}.dill.deps")), deps(&to));
+    assert_eq!(read(&app, &format!("{hook}/hook.dill.d")), deps(&to));
+    assert_eq!(read(&app, yaml), library(&to));
     let moved = read(&app, "build/native_assets/macos/native_assets.json");
-    if cfg!(unix) {
-        assert_eq!(
-            serde_json::from_str::<Value>(&moved).unwrap(),
-            assets(&to),
-            "the new worktree must not load the old one's libraries"
-        );
-    }
+    assert_eq!(
+        serde_json::from_str::<Value>(&moved).unwrap(),
+        assets(&to),
+        "the new worktree must not load the old one's libraries"
+    );
     // build_runner compares times, so they have to survive.
     let time = fs::metadata(app.join(format!("{script}.dill.digest")))
         .unwrap()
@@ -373,6 +377,76 @@ fn local_files_never_go_through_a_symlink() {
         .failure();
     assert_eq!(read(&outside, "a.json"), "outside");
     assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+}
+
+/// macOS and Windows open `README.md` when asked for `readme.md`.
+#[test]
+fn a_tracked_file_is_safe_however_its_path_is_written() {
+    let (repo, feat) = repo();
+    repo.write_repo_config(
+        "[[setup.copy]]\npath = \"readme.md\"\n[[setup.copy]]\npath = \"./README.md\"\n",
+    );
+    put(repo.root(), "README.md", "changed in main");
+
+    let report = hydrate(&repo, &feat, &["--force"]);
+    assert_eq!(item(&report, "readme.md")["status"], "skipped");
+    assert_eq!(item(&report, "./README.md")["reason"], "git tracks it here");
+    assert_eq!(read(&feat, "README.md"), "seed\n");
+}
+
+/// Without its package config a worktree has no use for the caches.
+#[cfg(unix)]
+#[test]
+fn a_linked_dart_tool_folder_stops_the_package_and_its_caches() {
+    let (repo, feat) = repo();
+    let outside = repo.base().join("outside");
+    fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, feat.join("app/.dart_tool")).unwrap();
+    put(repo.root(), "app/build/native_assets/x/a.so", "a");
+
+    for args in [&["--dry-run"][..], &[]] {
+        let report = hydrate(&repo, &feat, args);
+        assert_eq!(config_reason(&report), "a symlink leads to it");
+        assert_eq!(report["items"].as_array().unwrap().len(), 1, "{report:#}");
+    }
+    assert!(!feat.join("app/build").exists());
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn no_folder_is_made_behind_a_symlink() {
+    let (repo, feat) = repo();
+    let reference = "app/packages/ui/.dart_tool/pub/workspace_ref.json";
+    put(
+        repo.root(),
+        reference,
+        r#"{"workspaceRoot": "../../../.."}"#,
+    );
+    let outside = repo.base().join("outside");
+    fs::create_dir(&outside).unwrap();
+    let link = feat.join("app/packages/ui/.dart_tool");
+    std::os::unix::fs::symlink(&outside, link).unwrap();
+
+    hydrate(&repo, &feat, &[]);
+    assert_eq!(roots(&feat).len(), 3);
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_cache_with_a_junction_is_not_copied() {
+    let (repo, feat) = repo();
+    let outside = repo.base().join("outside");
+    put(&outside, "precious.txt", "x");
+    let source = repo.root().join("app").join(ENTRYPOINT);
+    put(&source, "build.dart", "x");
+    common::junction(&source.join("link"), &outside);
+
+    let report = hydrate(&repo, &feat, &[]);
+    let cache = item(&report, "app/.dart_tool/build/entrypoint");
+    assert!(cache["reason"].as_str().unwrap().contains("symlink"));
+    assert!(!feat.join("app").join(ENTRYPOINT).exists());
 }
 
 #[test]

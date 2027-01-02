@@ -287,6 +287,36 @@ fn symlinks_are_never_followed() {
     }
 }
 
+/// pnpm links packages with junctions, and they can lead to tracked files.
+#[cfg(windows)]
+#[test]
+fn junctions_are_never_followed() {
+    use common::junction;
+    let (repo, feat) = flutter_repo();
+    repo.commit_file_in(&feat, "packages/ui/index.js", "tracked");
+    repo.commit_file_in(&feat, "package.json", "{}");
+    let outside = repo.base().join("outside");
+    put(&outside, "precious.txt", "x");
+    put(&outside, "Pods/precious.txt", "x");
+    junction(&feat.join("build"), &outside);
+    junction(&feat.join("ios"), &outside);
+    put(&feat, "node_modules/file", "x");
+    junction(&feat.join("node_modules/ui"), &feat.join("packages/ui"));
+    junction(&feat.join("node_modules/out"), &outside);
+
+    let report = sweep_now(&repo, &["--js"]);
+    assert!(feat.join("packages/ui/index.js").exists());
+    assert!(outside.join("precious.txt").exists());
+    assert!(outside.join("Pods/precious.txt").exists());
+    for path in ["build", "ios/Pods"] {
+        let reason = &cache(&report, "feat", path)["reason"];
+        assert_eq!(reason, "a symlink leads to it", "{path}");
+    }
+    // The links themselves are part of the cache, and go with it.
+    assert_eq!(cache(&report, "feat", "node_modules")["status"], "removed");
+    assert!(!feat.join("node_modules").exists());
+}
+
 /// Make everything under `path` look `hours` old. Folders too, last.
 #[cfg(unix)]
 fn age(path: &Path, hours: u64) {
@@ -522,6 +552,42 @@ mod derived_data {
         let report = sweep(&repo, &["--derived-data"]);
         assert!(entry(&report, &data).is_none());
         assert!(data.exists());
+    }
+
+    /// The folder of the path template may hold anybody's worktrees. With none
+    /// of ours in it there is no telling.
+    #[test]
+    fn an_empty_worktree_folder_proves_nothing() {
+        let repo = TestRepo::new();
+        repo.write_repo_config("path_template = \"../shared/{branch}\"\n");
+        let shared = repo.base().join("shared");
+        let workspace = shared.join("gone/ios/Runner.xcworkspace");
+        let data = derived(&repo, "Runner-x", &workspace);
+
+        sweep(&repo, &["--derived-data"]);
+        fs::create_dir(&shared).unwrap();
+        sweep(&repo, &["--derived-data"]);
+        assert!(data.exists());
+
+        repo.wtm().args(["add", "ours"]).assert().success();
+        sweep(&repo, &["--derived-data"]);
+        assert!(!data.exists());
+    }
+
+    #[test]
+    fn dirty_worktrees_keep_their_data_when_asked() {
+        let (repo, feat) = flutter_repo();
+        let data = derived(&repo, "Runner-x", &feat.join("ios/Runner.xcworkspace"));
+        put(&feat, "pubspec.yaml", "name: edited\n");
+
+        let report = sweep_now(&repo, &["--derived-data", "--include-dirty=false"]);
+        let kept = entry(&report, &data).unwrap();
+        assert_eq!(kept["status"], "skipped");
+        assert_eq!(kept["reason"], "uncommitted changes");
+        assert!(data.exists());
+
+        sweep_now(&repo, &["--derived-data"]);
+        assert!(!data.exists());
     }
 
     /// A deleted worktree that was inside the main one.

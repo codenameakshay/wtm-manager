@@ -306,6 +306,20 @@ pub fn entry_path(entry: &serde_json::Value) -> PathBuf {
     PathBuf::from(entry["path"].as_str().expect("entry.path is a string"))
 }
 
+/// Make `link` an NTFS junction to the folder `target`. Unlike a symlink, that
+/// needs no special rights.
+#[cfg(windows)]
+pub fn junction(link: &Path, target: &Path) {
+    // `mklink` takes a `/` for the start of an option.
+    let native = |path: &Path| path.to_string_lossy().replace('/', "\\");
+    let made = StdCommand::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([native(link), native(target)])
+        .output()
+        .expect("run mklink");
+    assert!(made.status.success(), "{made:?}");
+}
+
 /// Captured stdout of a finished assert as UTF-8.
 pub fn stdout_str(assert: &assert_cmd::assert::Assert) -> String {
     String::from_utf8(assert.get_output().stdout.clone()).expect("stdout is UTF-8")

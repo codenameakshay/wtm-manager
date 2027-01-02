@@ -13,10 +13,11 @@ use std::path::{Component, Path, PathBuf};
 
 use serde_json::{json, Value};
 
-use super::sweep::{join_rel, tracked_dirs};
+use super::sweep::{join_rel, tracked_dirs, tracked_in};
 use crate::cli::{GlobalArgs, HydrateArgs};
 use crate::config::{Config, CopyEntry, CopyMode};
 use crate::error::{Error, Result};
+use crate::platform::is_link;
 use crate::remote::format_size;
 use crate::repo::{canonicalize_lossy, RepoContext};
 use crate::setup;
@@ -316,8 +317,14 @@ impl Hydration<'_> {
                 match self.package_config(&root) {
                     Ok(contents) => {
                         let wrote = self.write_package_config(&root, &contents);
+                        // The caches are of no use without a package config.
+                        let usable = match &wrote {
+                            Ok(_) => true,
+                            Err(Problem::Skip(reason)) => reason == ALREADY_THERE,
+                            Err(Problem::Fail(_)) => false,
+                        };
                         report.add(rel, "package_config", wrote);
-                        true
+                        usable
                     }
                     Err(problem) => {
                         report.add(rel, "package_config", Err(problem));
@@ -469,6 +476,7 @@ impl Hydration<'_> {
         contents: &[u8],
     ) -> std::result::Result<u64, Problem> {
         let rel = join_rel(root, PACKAGE_CONFIG);
+        self.folders(&rel, false)?;
         if self.exists(&rel) && !self.force {
             return skip(ALREADY_THERE);
         }
@@ -491,10 +499,11 @@ impl Hydration<'_> {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error.into()),
         };
-        let source = self.source.to_string_lossy();
-        if String::from_utf8_lossy(&contents).contains(source.as_ref())
-            || (self.exists(rel) && !self.force)
-        {
+        let text = String::from_utf8_lossy(&contents);
+        let names_source = spellings(self.source)
+            .iter()
+            .any(|path| text.contains(path));
+        if names_source || (self.exists(rel) && !self.force) {
             return Ok(());
         }
         if !self.dry_run {
@@ -507,15 +516,33 @@ impl Hydration<'_> {
         self.target.join(rel).symlink_metadata().is_ok()
     }
 
-    /// Write a file of the target worktree in one step, creating its folders.
-    /// Refuses to go through a symlink, which could lead anywhere.
-    fn write(&self, rel: &str, contents: &[u8]) -> std::result::Result<(), Problem> {
-        let path = self.target.join(rel);
-        let parent = path.parent().unwrap_or(self.target);
-        fs::create_dir_all(parent)?;
-        if crate::platform::canonicalize(parent)? != parent {
-            return skip("a symlink leads to it");
+    /// Check the folders that `rel` is in, and with `create` make the missing
+    /// ones. Stops at a link, which could lead anywhere, before it makes
+    /// anything behind it.
+    fn folders(&self, rel: &str, create: bool) -> std::result::Result<(), Problem> {
+        let mut folder = self.target.to_path_buf();
+        for part in Path::new(rel)
+            .parent()
+            .into_iter()
+            .flat_map(Path::components)
+        {
+            folder.push(part);
+            match fs::symlink_metadata(&folder) {
+                Ok(meta) if is_link(&meta) => return skip("a symlink leads to it"),
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => return skip(format!("{} is not a folder", folder.display())),
+                Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
+                Err(_) if create => fs::create_dir(&folder)?,
+                Err(_) => break,
+            }
         }
+        Ok(())
+    }
+
+    /// Write a file of the target worktree in one step, creating its folders.
+    fn write(&self, rel: &str, contents: &[u8]) -> std::result::Result<(), Problem> {
+        self.folders(rel, true)?;
+        let path = self.target.join(rel);
         let staged = staging(&path);
         let written = fs::write(&staged, contents).and_then(|()| fs::rename(&staged, &path));
         if written.is_err() {
@@ -527,6 +554,7 @@ impl Hydration<'_> {
     /// Clone a cache directory. It is made under another name and renamed when
     /// complete, so a tool never finds half of one.
     fn cache(&self, rel: &str) -> std::result::Result<u64, Problem> {
+        self.folders(rel, false)?;
         if self.exists(rel) {
             return skip(ALREADY_THERE);
         }
@@ -575,10 +603,12 @@ impl Hydration<'_> {
     /// inputs that `build_runner` and the native build hooks check before they
     /// reuse what they compiled, and Flutter's list of native libraries.
     fn move_paths(&self, file: &Path) -> std::result::Result<(), Problem> {
-        if !file
-            .extension()
-            .is_some_and(|ending| ending == "deps" || ending == "d" || ending == "json")
-        {
+        // Older Flutter versions write `native_assets.yaml`.
+        let holds_paths = file.ends_with("native_assets.yaml")
+            || file
+                .extension()
+                .is_some_and(|ending| ending == "deps" || ending == "d" || ending == "json");
+        if !holds_paths {
             return Ok(());
         }
         let Ok(text) = fs::read_to_string(file) else {
@@ -606,12 +636,17 @@ impl Hydration<'_> {
             return;
         }
         let index = git2::Repository::open(self.target).and_then(|repo| repo.index());
+        let tracked: Option<Vec<Vec<u8>>> = index
+            .ok()
+            .map(|index| index.iter().map(|entry| entry.path).collect());
         for entry in &config.setup.copy {
             // Replacing a folder would delete what only it has, so go file by file.
             let source = self.source.join(&entry.path);
-            let is_dir = source.symlink_metadata().is_ok_and(|meta| meta.is_dir());
+            let is_dir = source
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.is_dir() && !is_link(&meta));
             if !(self.force && is_dir && self.exists(&entry.path)) {
-                let copied = self.local_file(entry, index.as_ref().ok());
+                let copied = self.local_file(entry, tracked.as_deref());
                 report.add(entry.path.clone(), "local_file", copied);
                 continue;
             }
@@ -628,7 +663,7 @@ impl Hydration<'_> {
                     path: join_rel(entry.path.trim_end_matches('/'), &file),
                     mode: entry.mode,
                 };
-                let copied = self.local_file(&file, index.as_ref().ok());
+                let copied = self.local_file(&file, tracked.as_deref());
                 report.add(file.path, "local_file", copied);
             }
         }
@@ -637,7 +672,7 @@ impl Hydration<'_> {
     fn local_file(
         &self,
         entry: &CopyEntry,
-        index: Option<&git2::Index>,
+        tracked: Option<&[Vec<u8>]>,
     ) -> std::result::Result<u64, Problem> {
         let rel = setup::validate_relative_path(&entry.path)?;
         let meta = match fs::symlink_metadata(self.source.join(rel)) {
@@ -664,7 +699,12 @@ impl Hydration<'_> {
                 return skip("a folder and a file have the same name");
             }
             // An index that can't be read protects everything.
-            if index.is_none_or(|index| index.get_path(rel, 0).is_some()) {
+            let plain: PathBuf = rel
+                .components()
+                .filter(|c| *c != Component::CurDir)
+                .collect();
+            let plain = plain.to_string_lossy().replace('\\', "/");
+            if tracked.is_none_or(|tracked| tracked_in(tracked, &plain).is_some()) {
                 return skip("git tracks it here");
             }
         }
@@ -729,17 +769,20 @@ fn files_in(dir: &Path) -> std::result::Result<Vec<(PathBuf, fs::Metadata)>, Pro
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let (meta, rel) = (entry.metadata()?, rel.join(entry.file_name()));
-            if meta.is_dir() {
+            if is_link(&meta) {
+                return skip(format!("{} is a symlink", entry.path().display()));
+            } else if meta.is_dir() {
                 visit(&entry.path(), &rel, files)?;
             } else if meta.is_file() {
                 files.push((rel, meta));
             } else {
-                return skip(format!("{} is a symlink", entry.path().display()));
+                return skip(format!("{} is not a file", entry.path().display()));
             }
         }
         Ok(())
     }
-    if !fs::symlink_metadata(dir)?.is_dir() {
+    let meta = fs::symlink_metadata(dir)?;
+    if is_link(&meta) || !meta.is_dir() {
         return skip("not a directory in the source worktree");
     }
     let mut files = Vec::new();
@@ -760,21 +803,31 @@ fn environment(pubspec: &str) -> Vec<String> {
         .collect()
 }
 
+/// The ways a generated file can spell `path`, always in the same order: as a
+/// `file://` URI, plain, in JSON, and in a dependency file, which escapes
+/// spaces as well. The last three also with the `/` that many tools write on
+/// Windows.
+fn spellings(path: &Path) -> Vec<String> {
+    let plain = path.to_string_lossy().into_owned();
+    let forward = match cfg!(windows) || crate::platform::is_foreign_path(path) {
+        true => plain.replace('\\', "/"),
+        false => plain.clone(),
+    };
+    let json = plain.replace('\\', r"\\");
+    vec![
+        uri_from_path(path),
+        json.replace(' ', r"\ "),
+        json,
+        plain,
+        forward.replace(' ', r"\ "),
+        forward,
+    ]
+}
+
 /// Replace the directory `from` with `to` wherever a path in `text` starts
-/// with it. Covers the three spellings in use: plain, as a `file://` URI, and
-/// with the backslash escapes of a dependency file or JSON.
+/// with it, in any of its [`spellings`].
 fn relocate(text: &str, from: &Path, to: &Path) -> String {
-    let plain = |path: &Path| path.to_string_lossy().into_owned();
-    let escaped = |path: &Path| plain(path).replace('\\', r"\\").replace(' ', r"\ ");
-    let json = |path: &Path| plain(path).replace('\\', r"\\");
-    let mut spellings = vec![
-        (uri_from_path(from), uri_from_path(to)),
-        (escaped(from), escaped(to)),
-        (json(from), json(to)),
-        (plain(from), plain(to)),
-    ];
-    // Without spaces and backslashes some are the same.
-    spellings.dedup();
+    let spellings: Vec<_> = spellings(from).into_iter().zip(spellings(to)).collect();
 
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -784,7 +837,7 @@ fn relocate(text: &str, from: &Path, to: &Path) -> String {
         if !before.is_some_and(|c: char| c.is_alphanumeric() || "/\\._-:".contains(c)) {
             for (from, to) in &spellings {
                 if let Some(after) = rest.strip_prefix(from.as_str()) {
-                    if after.starts_with(['/', '\\', '"']) {
+                    if after.starts_with(['/', '\\', '"', '\'']) {
                         out.push_str(to);
                         rest = after;
                         before = Some('/');
@@ -879,6 +932,21 @@ mod tests {
         // A sibling with a longer name, and the same path inside another.
         for other in ["/w/my app-old/x", "/mnt/w/my app/x"] {
             assert_eq!(moved(other), other);
+        }
+    }
+
+    #[test]
+    fn relocate_knows_both_slashes_of_a_windows_path() {
+        let moved = |text: &str| relocate(text, Path::new(r"C:\w\my app"), Path::new(r"D:\new"));
+        for (text, expected) in [
+            (r"C:\w\my app\x.dll", r"D:\new\x.dll"),
+            (r#""C:\\w\\my app\\x.dll""#, r#""D:\\new\\x.dll""#),
+            (r"C:\\w\\my\ app\\x.dart", r"D:\\new\\x.dart"),
+            ("C:/w/my app/x.dll", "D:/new/x.dll"),
+            (r"C:/w/my\ app/x.dart", "D:/new/x.dart"),
+            ("C:/w/my app-old/x.dll", "C:/w/my app-old/x.dll"),
+        ] {
+            assert_eq!(moved(text), expected);
         }
     }
 

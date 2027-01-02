@@ -19,6 +19,7 @@ use crate::cli::{GlobalArgs, SweepArgs};
 use crate::config::{self, Config};
 use crate::error::{Error, Result};
 use crate::model::WorktreeInfo;
+use crate::platform::is_link;
 use crate::remote::format_size;
 use crate::repo::{self, canonicalize_lossy, RepoContext};
 use crate::template::{self, TemplateContext};
@@ -144,14 +145,26 @@ impl Tally {
 }
 
 /// Measure the directory `dir` or, with `delete`, delete it. One function does
-/// both, so a dry run can't promise something else than what happens. Symlinks
+/// both, so a dry run can't promise something else than what happens. Links
 /// are never followed. With `keep_secrets`, secrets and the folders they are in stay.
 fn walk(dir: &Path, delete: bool, keep_secrets: bool) -> Tally {
     let mut tally = Tally::default();
     let fail = |error: io::Error| format!("{}: {error}", dir.display());
-    let (meta, entries) = match fs::symlink_metadata(dir).and_then(|m| Ok((m, fs::read_dir(dir)?)))
-    {
-        Ok(read) => read,
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(error) => {
+            tally.errors.push(fail(error));
+            return tally;
+        }
+    };
+    if is_link(&meta) {
+        tally
+            .errors
+            .push(format!("{}: it is a link", dir.display()));
+        return tally;
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
         Err(error) => {
             tally.errors.push(fail(error));
             return tally;
@@ -176,7 +189,7 @@ fn walk(dir: &Path, delete: bool, keep_secrets: bool) -> Tally {
                 tally.kept.push(path);
                 return tally;
             }
-            if meta.is_dir() {
+            if meta.is_dir() && !is_link(&meta) {
                 return walk(&path, delete, keep_secrets);
             }
             if name == ".git" && meta.is_file() {
@@ -186,7 +199,7 @@ fn walk(dir: &Path, delete: bool, keep_secrets: bool) -> Tally {
             }
             tally.saw(&meta);
             if delete {
-                if let Err(error) = fs::remove_file(&path) {
+                if let Err(error) = crate::platform::remove_file_or_link(&path, &meta) {
                     tally.errors.push(format!("{}: {error}", path.display()));
                     return tally;
                 }
@@ -229,7 +242,7 @@ pub(super) fn join_rel(dir: &str, name: &str) -> String {
 /// A tracked path in the way of deleting `rel`: in it, equal to it, or a
 /// submodule around it. Letter case is ignored, because macOS and Windows
 /// open `Build` when asked for `build`.
-fn tracked_in(tracked: &[Vec<u8>], rel: &str) -> Option<String> {
+pub(super) fn tracked_in(tracked: &[Vec<u8>], rel: &str) -> Option<String> {
     let under = |path: &[u8], dir: &[u8]| {
         path.len() >= dir.len()
             && path[..dir.len()].eq_ignore_ascii_case(dir)
@@ -310,6 +323,18 @@ impl Options {
         (age < self.min_age).then(|| format!("used {}", super::add::ago(used)))
     }
 
+    /// Why the changes in the worktree at `path` keep it from being swept.
+    fn dirty(&self, path: &Path) -> Option<String> {
+        if self.include_dirty {
+            return None;
+        }
+        match super::remove::is_dirty(path) {
+            Ok(false) => None,
+            Ok(true) => Some("uncommitted changes".into()),
+            Err(error) => Some(format!("could not check for changes: {error}")),
+        }
+    }
+
     /// Delete `dir`, or only say what deleting it would free.
     fn delete(&self, dir: &Path, found: Tally, keep_secrets: bool) -> (&'static str, Tally) {
         if self.dry_run {
@@ -370,12 +395,8 @@ fn sweep_caches(
     if info.is_missing {
         return Err("its folder is missing".into());
     }
-    if !options.include_dirty {
-        match super::remove::is_dirty(root) {
-            Ok(false) => {}
-            Ok(true) => return Err("uncommitted changes".into()),
-            Err(error) => return Err(format!("could not check for changes: {error}")),
-        }
+    if let Some(reason) = options.dirty(root) {
+        return Err(reason);
     }
 
     // No index, no proof that nothing in a cache is tracked: leave it all.
@@ -405,7 +426,8 @@ fn sweep_caches(
         // A link anywhere on the way would lead the deletion out of here.
         let linked = Path::new(&rel)
             .ancestors()
-            .any(|part| root.join(part).is_symlink() && part != Path::new(""));
+            .filter(|part| *part != Path::new(""))
+            .any(|part| fs::symlink_metadata(root.join(part)).is_ok_and(|meta| is_link(&meta)));
         let reason = if linked {
             Some("a symlink leads to it".to_string())
         } else if !meta.is_dir() {
@@ -567,32 +589,36 @@ fn worktree_homes(ctx: &RepoContext, config: &Config, worktrees: &[PathBuf]) -> 
                 .is_some_and(|user| user.starts_with(home))
         })
         .filter(|home| {
-            // Any checkout of another repository makes the folder shared.
+            // A checkout of ours shows that we use the folder, and one of any
+            // other repository that we share it. An empty one shows nothing.
             let entries = fs::read_dir(home).into_iter().flatten().flatten();
-            entries
+            let mut ours = entries
                 .map(|entry| entry.path())
                 .filter(|dir| dir.join(".git").exists())
-                .all(|dir| repo::discover(Some(&dir)).is_ok_and(|c| c.git_dir == ctx.git_dir))
+                .map(|dir| repo::discover(Some(&dir)).is_ok_and(|c| c.git_dir == ctx.git_dir))
+                .peekable();
+            ours.peek().is_some() && ours.all(|ours| ours)
         })
         .collect()
 }
 
-enum Owner {
+enum Owner<'a> {
     /// Built from a worktree that is still there.
     Worktree {
         is_main: bool,
+        path: &'a Path,
     },
     Gone,
     /// Not ours, or not certain.
     Unknown,
 }
 
-fn owner(
+fn owner<'a>(
     workspace: &Path,
     items: &[WorktreeInfo],
-    worktrees: &[PathBuf],
+    worktrees: &'a [PathBuf],
     homes: &[PathBuf],
-) -> Owner {
+) -> Owner<'a> {
     // The deepest match wins: worktrees can be inside the main one.
     let holder = items
         .iter()
@@ -617,6 +643,7 @@ fn owner(
             } else {
                 Owner::Worktree {
                     is_main: info.is_main,
+                    path,
                 }
             }
         }
@@ -647,20 +674,26 @@ fn sweep_derived_data(
 ) -> Vec<SweptData> {
     let mut ours = Vec::new();
     all.retain(|data| {
-        let why = match owner(&data.workspace, items, worktrees, homes) {
-            Owner::Worktree { is_main } if !is_main || options.include_main => "stale",
-            Owner::Gone => "orphaned",
+        let (why, worktree) = match owner(&data.workspace, items, worktrees, homes) {
+            Owner::Worktree { is_main, path } if !is_main || options.include_main => {
+                ("stale", Some(path))
+            }
+            Owner::Gone => ("orphaned", None),
             _ => return true,
         };
-        ours.push((data.clone(), why));
+        ours.push((data.clone(), why, worktree));
         false
     });
     ours.into_par_iter()
-        .map(|(data, why)| {
+        .map(|(data, why, worktree)| {
             let path = data.dir.to_string_lossy().into_owned();
             let found = walk(&data.dir, false, false);
-            let fresh = options.too_fresh(found.newest).filter(|_| why == "stale");
-            let result = match fresh {
+            // Data of a worktree that is gone is of no use, however new it is.
+            let keep = worktree.and_then(|path| {
+                let dirty = options.dirty(path);
+                dirty.or_else(|| options.too_fresh(found.newest))
+            });
+            let result = match keep {
                 Some(reason) => Cache::skipped(path, reason),
                 None => {
                     let (status, done) = options.delete(&data.dir, found, false);

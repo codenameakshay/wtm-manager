@@ -673,8 +673,8 @@ are deleted whole, since Xcode only keeps copies there.
 
 A worktree counts as used when a file in one of its caches changed, or when it
 was checked out or committed in. DerivedData of a deleted worktree goes at any
-age, if its folder was one where only this repository keeps worktrees. A custom
-DerivedData location is not searched. On APFS, files cloned from another
+age, if its folder was one where only this repository keeps worktrees and still
+has one. A custom DerivedData location is not searched. On APFS, files cloned from another
 worktree count in full, although deleting one copy frees less.
 
 ### `wtm hydrate [worktree]`
