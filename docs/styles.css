@@ -162,8 +162,8 @@ footer :focus-visible { outline-color: var(--manila); }
 .no-webgl .hero { padding-block: 96px; pointer-events: auto; }
 .no-webgl .hero .go { visibility: visible; pointer-events: auto; }
 .no-webgl .shot { display: block; min-height: 0; padding-block: 72px; }
-.no-webgl :is(.pile, .list, .shot > div) { width: min(100%, 1080px); margin-inline: auto; padding-inline: 0; }
-.no-webgl .shot > div { padding: 0; }
+.no-webgl :is(.pile, .list, .shot > div) { margin-inline: auto; padding-inline: 0; }
+.no-webgl .shot > div { width: min(100%, 1080px); padding: 0; }
 .no-webgl :is(.pile, .list) { width: min(100% - 2 * var(--gutter), 1080px); }
 .no-webgl .shot.long > div { position: static; }
 .no-webgl :is(.list, .shot) :is(h2, p) { max-width: 52ch; }

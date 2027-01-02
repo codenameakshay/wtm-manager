@@ -59,7 +59,7 @@ const NEW_BUTTON = { x: 2140, y: 48 }; // app.webp
 const DIALOG_ROW = { x: 1180, y: 690, pitch: 82 }; // app-hosts-cleanup.webp: the first worktree to go
 const textures = new THREE.TextureLoader();
 let ready = false;
-const load = (file) => { const t = textures.load(new URL(`media/${file}`, import.meta.url).href, () => { renderer.initTexture(t); if (reduced && ready) redraw(); }); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = renderer.capabilities.getMaxAnisotropy(); return t; };
+const load = (file) => { const t = textures.load(new URL(`media/${file}?v=2`, import.meta.url).href, () => { renderer.initTexture(t); if (reduced && ready) redraw(); }); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = renderer.capabilities.getMaxAnisotropy(); return t; };
 
 function roundedRect(w, h, r) {
   const x = w / 2, y = h / 2, shape = new THREE.Shape();
